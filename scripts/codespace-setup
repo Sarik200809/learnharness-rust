@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Create and prepare the build Codespace that scripts/remote uses.
+#
+#   scripts/codespace-setup            # create on amosblomqvist/learnharness, install tools
+#   scripts/codespace-setup <name>     # only install tools on an existing codespace
+#
+# Free quota: 4-core machine = 4 core-hours per hour (180/month). Delete it when done:
+#   gh cs delete -c <name> --force
+# Needs network (run unsandboxed). Takes ~10 minutes.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+NAME="${1:-}"
+if [[ -z "$NAME" ]]; then
+  gh cs create -R amosblomqvist/learnharness -b main -m standardLinux32gb \
+    --idle-timeout 30m --retention-period 2h -d lhrs-build --default-permissions
+  sleep 20
+  NAME="$(gh cs list --json name,displayName -q '.[] | select(.displayName=="lhrs-build") | .name' | head -1)"
+fi
+mkdir -p "$ROOT/.scratch"
+gh cs ssh --config -c "$NAME" > "$ROOT/.scratch/ssh_config"
+HOST="$(awk '/^Host /{print $2; exit}' "$ROOT/.scratch/ssh_config")"
+ssh -F "$ROOT/.scratch/ssh_config" "$HOST" bash -s <<'EOF'
+set -e
+[ -x ~/.cargo/bin/cargo ] || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy,rustfmt
+if [ ! -x /opt/node-v24.11.1-linux-x64/bin/node ]; then
+  cd /tmp && curl -sSfLO https://nodejs.org/dist/v24.11.1/node-v24.11.1-linux-x64.tar.xz
+  sudo tar -xJf node-v24.11.1-linux-x64.tar.xz -C /opt
+fi
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
+  libfontconfig-dev libfreetype-dev libssl-dev pkg-config clang mold libasound2-dev libgtk-3-dev \
+  libwebkit2gtk-4.1-dev libxdo-dev xvfb mesa-vulkan-drivers libzstd-dev imagemagick x11-apps
+mkdir -p /workspaces/lhrs
+echo SETUP_DONE
+EOF
+echo "ready: $NAME (scripts/remote now targets it)"

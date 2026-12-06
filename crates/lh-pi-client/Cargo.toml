@@ -1,0 +1,18 @@
+[package]
+name = "lh-pi-client"
+description = "Spawns and drives the Pi sidecar (sidecar/pi-host) over NDJSON stdio."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lh-pi-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

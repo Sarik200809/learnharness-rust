@@ -1,0 +1,22 @@
+[package]
+name = "lh-server"
+description = "LearnHarness composition root: sessions, turns, events. Used in-process by lh-app and lh-cli."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lh-core.workspace = true
+lh-store.workspace = true
+lh-agent.workspace = true
+lh-pi-protocol.workspace = true
+lh-pi-client.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

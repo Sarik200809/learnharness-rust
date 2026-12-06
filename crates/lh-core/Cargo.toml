@@ -1,0 +1,15 @@
+[package]
+name = "lh-core"
+description = "LearnHarness domain types and pure logic. No IO, no async, no UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+regex.workspace = true

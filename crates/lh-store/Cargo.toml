@@ -1,0 +1,21 @@
+[package]
+name = "lh-store"
+description = "Filesystem adapters for LearnHarness data (chats, settings, auth). Byte-compatible with the TS app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lh-core.workspace = true
+# float_roundtrip: numbers must parse to the same f64 as JSON.parse, or a
+# read → write round trip changes bytes.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+dirs.workspace = true
+# ECMAScript number formatting.
+ryu-js = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Capture visual-parity screenshots of the Rust GPUI app (`lh-app`) on the
+# Codespace at 1440x900 under Xvfb, using the same golden data + pending chats
+# as `scripts/ts-screens.mjs`.
+#
+# Usage (on the build Codespace):
+#   scripts/rs-screens [out_dir]
+set -euo pipefail
+
+if [[ -z "${LH_UNDER_XVFB:-}" ]]; then
+  export LH_UNDER_XVFB=1
+  exec xvfb-run -a -s "-screen 0 1440x900x24" "$0" "$@"
+fi
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="${1:-/tmp/rs-screens}"
+DATA_DIR="${LH_DATA_DIR:-/tmp/tsdata}"
+AUTH_FILE="${LH_AUTH_FILE:-/tmp/tsdata/empty-auth.json}"
+BIN="${LH_BIN:-}"
+
+if [[ -z "$BIN" ]]; then
+  if [[ -x "$ROOT/target/release/learnharness" ]]; then
+    BIN="$ROOT/target/release/learnharness"
+  elif [[ -x "$ROOT/target/debug/learnharness" ]]; then
+    BIN="$ROOT/target/debug/learnharness"
+  else
+    echo "error: learnharness binary not found; build with cargo build -p lh-app" >&2
+    exit 1
+  fi
+fi
+
+# Ensure golden data and pending chats exist.
+if [[ ! -d "$DATA_DIR/chats" ]]; then
+  mkdir -p "$DATA_DIR"
+  cp -r "$ROOT/learnharness/tests/fixtures/golden-data/"* "$DATA_DIR/"
+fi
+if [[ ! -f "$DATA_DIR/chats/chat_pendingprobe_00000001.json" ]]; then
+  python3 "$ROOT/scripts/ts-pending-chats.py" \
+    "$DATA_DIR/chats/chat_mv27rrra_feff23b6.json" \
+    "$DATA_DIR/chats"
+fi
+if [[ ! -f "$AUTH_FILE" ]]; then
+  echo '{}' > "$AUTH_FILE"
+fi
+
+mkdir -p "$OUT"
+
+export LH_DATA_DIR="$DATA_DIR"
+export LH_AUTH_FILE="$AUTH_FILE"
+export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
+
+TEACH="chat_mv27rrra_feff23b6"
+PRACTICE="chat_mv293wv5_10656952"
+
+capture() {
+  local name="$1"
+  shift
+  "$BIN" --size 1440x900 "$@" >/tmp/rs-shot-"$name".log 2>&1 &
+  local pid=$!
+  sleep 3.5
+  import -window root "$OUT/$name.png"
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  echo "shot $name -> $OUT/$name.png"
+}
+
+capture "home"
+capture "new-teach" --new teach
+capture "new-practice" --new practice
+capture "teach-0" --open "$TEACH"
+capture "practice-0" --open "$PRACTICE"
+capture "pending-probe" --open "chat_pendingprobe_00000001"
+capture "pending-quiz" --open "chat_pendingquiz_00000001"
+capture "pending-recall" --open "chat_pendingrecall_00000001"
+capture "pending-explain" --open "chat_pendingexplain_00000001"
+capture "pending-ask" --open "chat_pendingask_00000001"
+capture "settings-0" --open "$TEACH" --settings --settings-tab providers
+capture "settings-2" --open "$TEACH" --settings --settings-tab agent
+
+echo "Done: $(ls -1 "$OUT"/*.png | wc -l) screenshots in $OUT"

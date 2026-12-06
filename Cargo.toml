@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+default-members = [
+    "crates/lh-core",
+    "crates/lh-store",
+    "crates/lh-pi-protocol",
+    "crates/lh-pi-client",
+    "crates/lh-agent",
+    "crates/lh-server",
+    "crates/lh-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+rust-version = "1.89"
+
+[workspace.dependencies]
+lh-core = { path = "crates/lh-core" }
+lh-store = { path = "crates/lh-store" }
+lh-pi-protocol = { path = "crates/lh-pi-protocol" }
+lh-pi-client = { path = "crates/lh-pi-client" }
+lh-agent = { path = "crates/lh-agent" }
+lh-server = { path = "crates/lh-server" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "fs"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.9"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tempfile = "3"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1

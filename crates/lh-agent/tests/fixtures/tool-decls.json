@@ -1,0 +1,1024 @@
+{
+	"cases": [
+		{
+			"kind": "prober",
+			"explain": false,
+			"claudeFamily": false,
+			"tools": [
+				"probe",
+				"ask_user_question",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"research",
+				"pdf",
+				"list_sessions",
+				"list_propositions",
+				"probe_done"
+			]
+		},
+		{
+			"kind": "prober",
+			"explain": false,
+			"claudeFamily": true,
+			"tools": [
+				"probe",
+				"ask_user_question",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"research",
+				"pdf",
+				"list_sessions",
+				"list_propositions",
+				"probe_done",
+				"send_to_user"
+			]
+		},
+		{
+			"kind": "prober",
+			"explain": true,
+			"claudeFamily": false,
+			"tools": [
+				"recall",
+				"ask_user_question",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"research",
+				"pdf",
+				"list_sessions",
+				"list_propositions",
+				"probe_done"
+			]
+		},
+		{
+			"kind": "prober",
+			"explain": true,
+			"claudeFamily": true,
+			"tools": [
+				"recall",
+				"ask_user_question",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"research",
+				"pdf",
+				"list_sessions",
+				"list_propositions",
+				"probe_done",
+				"send_to_user"
+			]
+		},
+		{
+			"kind": "teacher",
+			"explain": false,
+			"claudeFamily": false,
+			"tools": [
+				"quiz",
+				"ask_user_question",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"show_image",
+				"plan_init",
+				"research",
+				"demo",
+				"visual",
+				"pdf"
+			]
+		},
+		{
+			"kind": "teacher",
+			"explain": false,
+			"claudeFamily": true,
+			"tools": [
+				"quiz",
+				"ask_user_question",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"show_image",
+				"plan_init",
+				"research",
+				"demo",
+				"visual",
+				"pdf",
+				"send_to_user"
+			]
+		},
+		{
+			"kind": "teacher",
+			"explain": true,
+			"claudeFamily": false,
+			"tools": [
+				"explain",
+				"ask_user_question",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"show_image",
+				"plan_init",
+				"research",
+				"demo",
+				"visual",
+				"pdf"
+			]
+		},
+		{
+			"kind": "teacher",
+			"explain": true,
+			"claudeFamily": true,
+			"tools": [
+				"explain",
+				"ask_user_question",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"show_image",
+				"plan_init",
+				"research",
+				"demo",
+				"visual",
+				"pdf",
+				"send_to_user"
+			]
+		},
+		{
+			"kind": "practice",
+			"explain": false,
+			"claudeFamily": false,
+			"tools": [
+				"problem",
+				"conclude",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"research",
+				"pdf",
+				"list_sessions",
+				"list_propositions"
+			]
+		},
+		{
+			"kind": "practice",
+			"explain": false,
+			"claudeFamily": true,
+			"tools": [
+				"problem",
+				"conclude",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"research",
+				"pdf",
+				"list_sessions",
+				"list_propositions"
+			]
+		},
+		{
+			"kind": "practice",
+			"explain": true,
+			"claudeFamily": false,
+			"tools": [
+				"problem",
+				"conclude",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"research",
+				"pdf",
+				"list_sessions",
+				"list_propositions"
+			]
+		},
+		{
+			"kind": "practice",
+			"explain": true,
+			"claudeFamily": true,
+			"tools": [
+				"problem",
+				"conclude",
+				"read",
+				"ls",
+				"find",
+				"grep",
+				"research",
+				"pdf",
+				"list_sessions",
+				"list_propositions"
+			]
+		}
+	],
+	"defs": {
+		"probe": {
+			"name": "probe",
+			"label": "probe",
+			"description": "Ask the learner a GRADED question with a known correct answer, then instantly grade and give feedback. Unlike ask_user_question (which collects preferences/decisions with no right answer), probe always has a correct answer supplied by you, marks the learner's selection right/wrong, reveals the correct answer, and can show an explanation. Options-only: single-select or multi-select, plus an automatic 'I don't know' choice so the learner can signal a genuine gap instead of guessing. An always-present optional thinking field lets the learner attach his reasoning to ANY answer; it reaches you only when non-empty. No free-text answers — for non-graded questions use ask_user_question instead. When single-select options are lettered, the result’s `optionOrder` maps each displayed letter to its one-based position in your original `options` array, and each selected answer includes its displayed `letter`. \nExample arguments — copy the escaping exactly: inside JSON strings a LaTeX backslash is \\\\ and a newline is \\n.\n```json\n{\n  \"question\": \"A signal is $y=\\\\sin(2x)$ and $\\\\frac{dx}{dt}=3$. What is $\\\\frac{dy}{dt}$?\",\n  \"options\": [\n    {\n      \"label\": \"$6\\\\cos(2x)$\",\n      \"value\": \"a\"\n    },\n    {\n      \"label\": \"$2\\\\cos(2x)$\",\n      \"value\": \"b\"\n    },\n    {\n      \"label\": \"$3\\\\cos(2x)$\",\n      \"value\": \"c\"\n    }\n  ],\n  \"explanation\": \"The phase changes twice as fast as $x$; multiply by the sine's slope:\\n$$\\n\\\\frac{dy}{dt}=\\\\cos(2x)\\\\cdot2\\\\cdot3=6\\\\cos(2x)\\n$$\",\n  \"correctAnswer\": \"a\"\n}\n```",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"question",
+					"options",
+					"explanation",
+					"correctAnswer"
+				],
+				"properties": {
+					"question": {
+						"type": "string",
+						"description": "The single quiz question to ask."
+					},
+					"options": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": [
+								"label"
+							],
+							"properties": {
+								"label": {
+									"type": "string",
+									"description": "Display label for the answer option — a bare claim, no reasoning"
+								},
+								"value": {
+									"type": "string",
+									"description": "Optional machine-readable value returned for the option. Defaults to the label."
+								}
+							}
+						},
+						"minItems": 2,
+						"description": "REQUIRED. The answer options (2 or more) as a JSON ARRAY of option objects — never a JSON-encoded string. Options only — there is no free-text mode. Give each option a stable `value`; you reference the correct one by that value in correctAnswer. Never add your own 'I don't know' option — that choice is added for you."
+					},
+					"multiSelect": {
+						"type": "boolean",
+						"description": "Set to true when more than one option is correct and the learner must select all of them."
+					},
+					"explanation": {
+						"type": "string",
+						"description": "REQUIRED. Explanation revealed AFTER the learner answers (shown whether they got it right or wrong). Use it to reinforce why the correct answer is correct. It is written BEFORE correctAnswer by design: reason it out first, then commit the answer the reasoning supports."
+					},
+					"correctAnswer": {
+						"anyOf": [
+							{
+								"type": "string"
+							},
+							{
+								"type": "array",
+								"items": {
+									"type": "string"
+								}
+							}
+						],
+						"description": "REQUIRED. The correct answer as the option value(s) — the `value` field of the option you intend. Single-select: a single string (e.g. \"mercury\"). Multi-select: an array of strings (e.g. [\"belize\", \"niue\"]); the learner is only correct if their selection matches this set exactly. Always pass the value, not a position number — this is self-checking and prevents miscounting. A value that matches no option fails validation and the call is returned to you to fix."
+					},
+					"details": {
+						"type": "string",
+						"description": "Optional extra context or instructions shown under the question."
+					}
+				}
+			},
+			"executionMode": "sequential"
+		},
+		"ask_user_question": {
+			"name": "ask_user_question",
+			"label": "ask_user_question",
+			"description": "Ask the learner a single question. NOT graded — there is no correct answer. Use when requirements are ambiguous, preferences are needed, a decision would materially affect the lesson, or you need an open-ended response. When single-select options are lettered, the result’s `optionOrder` maps each displayed letter to its one-based position in your original `options` array, and each selected answer includes its displayed `letter`.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"question"
+				],
+				"properties": {
+					"question": {
+						"type": "string",
+						"description": "The single question to ask the learner."
+					},
+					"details": {
+						"type": "string",
+						"description": "Optional extra context or instructions shown under the question."
+					},
+					"options": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": [
+								"label"
+							],
+							"properties": {
+								"label": {
+									"type": "string",
+									"description": "Display label for the answer option — a bare claim, no reasoning"
+								},
+								"value": {
+									"type": "string",
+									"description": "Optional machine-readable value returned for the option. Defaults to the label."
+								},
+								"description": {
+									"type": "string",
+									"description": "Optional extra detail shown below the option"
+								}
+							}
+						},
+						"minItems": 2,
+						"description": "Optional multiple-choice options. Omit for free-form text input. The learner can always choose 'Other' and type a custom answer when options are provided."
+					},
+					"multiSelect": {
+						"type": "boolean",
+						"description": "Set to true to allow multiple answers to the same question."
+					}
+				}
+			},
+			"executionMode": "sequential"
+		},
+		"read": {
+			"name": "read",
+			"label": "read",
+			"description": "Read the contents of a file. Supports text files and images (jpg, png, gif, webp, bmp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50.0KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete. File access settings and protected-location denials apply; use ls without a path to discover allowed folders when restricted.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"path"
+				],
+				"properties": {
+					"path": {
+						"type": "string",
+						"minLength": 1,
+						"description": "Path to the file to read (relative or absolute)"
+					},
+					"offset": {
+						"type": "integer",
+						"minimum": 1,
+						"description": "Line number to start reading from (1-indexed)"
+					},
+					"limit": {
+						"type": "integer",
+						"minimum": 1,
+						"description": "Maximum number of lines to read"
+					}
+				}
+			}
+		},
+		"ls": {
+			"name": "ls",
+			"label": "ls",
+			"description": "List directory contents, or list the allowed folder paths when restriction is enabled and no path is supplied. Inspect a listed folder by supplying its path. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 50.0KB (whichever is hit first).",
+			"parameters": {
+				"type": "object",
+				"properties": {
+					"path": {
+						"type": "string",
+						"description": "Directory to list. Default: home when unrestricted, the allowed folder paths when restricted. Explicit relative paths are home-relative."
+					},
+					"limit": {
+						"type": "integer",
+						"minimum": 1,
+						"description": "Maximum number of entries to return (default: 500)"
+					}
+				}
+			}
+		},
+		"find": {
+			"name": "find",
+			"label": "find",
+			"description": "Search for files by glob pattern. Returns paths relative to an explicit search directory, or absolute paths when searching the allowed folders by default. Use ls without a path to discover allowed roots. Ignores node_modules, .git, and Library directories, and skips known sensitive locations (including agent transcripts, credential stores and browser profiles), plus .env/.env.* files. Output is truncated to 1000 total results or 50.0KB (whichever is hit first).",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"pattern"
+				],
+				"properties": {
+					"pattern": {
+						"type": "string",
+						"minLength": 1,
+						"description": "Glob pattern, e.g. '*.ts', '**/*.json', or 'src/**/*.spec.ts'; matched relative to each search root"
+					},
+					"path": {
+						"type": "string",
+						"description": "Directory to search. Default: home when unrestricted, all allowed folders when restricted. Explicit relative paths are home-relative."
+					},
+					"limit": {
+						"type": "integer",
+						"minimum": 1,
+						"description": "Maximum total results across all roots (default: 1000)"
+					}
+				}
+			}
+		},
+		"grep": {
+			"name": "grep",
+			"label": "grep",
+			"description": "Search file contents for a pattern. Returns matching lines with file paths and line numbers; default searches of allowed folders use absolute paths. Use ls without a path to discover allowed roots. Ignores node_modules, .git, and Library directories, and skips known sensitive locations (e.g. ~/.ssh, ~/.aws, ~/.claude, browser profiles and LearnHarness credential stores), plus .env/.env.* files. Output is truncated to 100 matches or 50.0KB (whichever is hit first). Long lines are truncated to 500 chars.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"pattern"
+				],
+				"properties": {
+					"pattern": {
+						"type": "string",
+						"minLength": 1,
+						"description": "Search pattern (regex or literal string)"
+					},
+					"path": {
+						"type": "string",
+						"description": "Directory or file to search. Default: home when unrestricted, all allowed folders when restricted. Explicit relative paths are home-relative."
+					},
+					"glob": {
+						"type": "string",
+						"description": "Filter files by glob pattern, e.g. '*.ts' or '**/*.spec.ts'"
+					},
+					"ignoreCase": {
+						"type": "boolean",
+						"description": "Case-insensitive search (default: false)"
+					},
+					"literal": {
+						"type": "boolean",
+						"description": "Treat pattern as literal string instead of regex (default: false)"
+					},
+					"context": {
+						"type": "integer",
+						"minimum": 0,
+						"description": "Number of lines to show before and after each match (default: 0)"
+					},
+					"limit": {
+						"type": "integer",
+						"minimum": 1,
+						"description": "Maximum number of matches to return (default: 100)"
+					}
+				}
+			}
+		},
+		"research": {
+			"name": "research",
+			"label": "research",
+			"description": "Dispatch a background web-research agent: fact verification, current data, or niche specifics you are not certain about. The call is ASYNC and fire-and-forget — it resolves immediately and your turn continues; the research brief arrives later as a new message and the lesson resumes from it. Cite the brief's sources when you use them. NEVER use it for things you know cold, internal reasoning, or math.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"question"
+				],
+				"properties": {
+					"question": {
+						"type": "string",
+						"description": "The single research question to answer. Make it specific — the researcher sees nothing else of the lesson."
+					},
+					"context": {
+						"type": "string",
+						"description": "Why you need this / what the lesson needs it for — focuses the brief. One or two sentences."
+					}
+				}
+			}
+		},
+		"pdf": {
+			"name": "pdf",
+			"label": "pdf",
+			"description": "Dispatch a background sub-agent that READS a learner-provided PDF on your behalf (triage, targeted extraction, visual page reading for equations and diagrams) and returns a brief with page citations. Use it when the learner gives you a PDF path and you need its CONTENT for the lesson. The call is ASYNC and fire-and-forget — it resolves immediately and your turn continues; the brief arrives later as a new message. For quick looks at plain text or image files, use the read tool directly instead of dispatching. Local PDF paths follow File access settings; use ls to discover allowed folders.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"path",
+					"question"
+				],
+				"properties": {
+					"path": {
+						"type": "string",
+						"description": "Path to the learner's PDF (relative or absolute), exactly as they gave it."
+					},
+					"question": {
+						"type": "string",
+						"description": "What you need from the document — the specific content, explanation, or answer to extract and brief. The reader sees NOTHING else of the lesson."
+					}
+				}
+			}
+		},
+		"list_sessions": {
+			"name": "list_sessions",
+			"label": "list_sessions",
+			"description": "List the sessions of the learner's persistent knowledge graph — every chat or imported-notes file that ever contributed a proposition, most recent first. The map is organized into birth-session clusters (propositions grouped by the session they were first learned in), and session names are those clusters' labels. Each line: the session's name, kind (chat/file), how many propositions were born in it, its dates, and its id — use that id with list_propositions. Reading this first shows what he has already covered and when, before you probe anything.",
+			"parameters": {
+				"type": "object",
+				"properties": {}
+			}
+		},
+		"list_propositions": {
+			"name": "list_propositions",
+			"label": "list_propositions",
+			"description": "List the propositions BORN in one knowledge-graph session — what was covered there. Names only — no statement text, no session contents (owner ruling 2026-09-23: the map's ORGANIZATION is your business, its prose is not).",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"session"
+				],
+				"properties": {
+					"session": {
+						"type": "string",
+						"minLength": 1,
+						"description": "The session's id exactly as list_sessions reported it (a chat id or a notes source id)"
+					}
+				}
+			}
+		},
+		"probe_done": {
+			"name": "probe_done",
+			"label": "probe_done",
+			"description": "Conclude the probing phase and hand off to the teaching phase. Call this ONCE, when the learner's goal is clear and the evidence about their understanding is sufficient to choose a starting point and plan a path. A topic request alone isn't that evidence. The input IS the learner assessment: for the strands the lesson depends on, report what the learner can reason from, how they connect the ideas, where their reasoning ran out, and what still needs checking. Report bounds supported by the evidence; don't force a miss once the learner has demonstrated what the lesson needs. The assessment streams to the learner live and becomes the handoff artifact the teacher plans from. Refused while a question is still open, and after the probe is already concluded. Calling it cleanly ends your turn immediately and hands off to the teaching phase — do not send a duplicate closing summary.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"assessment"
+				],
+				"properties": {
+					"assessment": {
+						"type": "object",
+						"required": [
+							"strands"
+						],
+						"properties": {
+							"strands": {
+								"type": "array",
+								"items": {
+									"type": "object",
+									"required": [
+										"strand",
+										"assessment"
+									],
+									"properties": {
+										"strand": {
+											"type": "string",
+											"description": "The dependency strand (e.g. 'the derivative as a limit') — a name the plan can hang a node on."
+										},
+										"assessment": {
+											"type": "string",
+											"description": "Describe what the learner reliably reasons from (the floor) and where their reasoning runs out (the ceiling), as supported by the evidence. Include relevant misconceptions and distinguish untested bounds from observed gaps."
+										}
+									}
+								},
+								"minItems": 1,
+								"description": "The strands the lesson depends on, with what the evidence shows and what still needs checking."
+							},
+							"summary": {
+								"type": "string",
+								"description": "Optional overall synthesis: the learner's goal and where teaching should start."
+							}
+						},
+						"description": "The learner assessment — the probe's distilled output."
+					}
+				}
+			}
+		},
+		"send_to_user": {
+			"name": "send_to_user",
+			"label": "send_to_user",
+			"description": "## REQUIRED OUTPUT CHANNEL — ALWAYS USE THIS TOOL\n\n**ALL learner-facing messages MUST be sent using this tool.** This includes explanations, teaching, feedback, corrections, hints, introductions, progress messages, and final responses. There is no exception for short messages or the end of a turn.\n\nOrdinary response text may be converted into summarized thinking instead of reaching the learner. **Never rely on ordinary response text to communicate with the learner. Thinking is not delivery.**\n\nPut the complete message in `message`. Markdown and LaTeX are supported. Do not duplicate it in ordinary response text.\n\nQuestion content still belongs in the appropriate question tool; send any accompanying teaching or commentary through this tool before calling that tool.\n\nThis tool does not pause or end your turn. Continue with other tools when needed. After delivering your final message, end the turn without additional ordinary response text.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"message"
+				],
+				"properties": {
+					"message": {
+						"type": "string",
+						"minLength": 1,
+						"pattern": "\\S",
+						"description": "The complete content to display to the learner. Markdown and LaTeX are supported."
+					}
+				}
+			},
+			"executionMode": "sequential"
+		},
+		"recall": {
+			"name": "recall",
+			"label": "recall",
+			"description": "Ask the learner to EXPLAIN something in his own words — a graded check with NO options: he types a free-text answer. Unlike ask_user_question (no right answer), recall always has one. THE COMMITMENT RULE: correctAnswer is the FULL correct answer in your own words, reasoning included, COMMITTED before he ever sees the question. When his answer returns, grade it strictly against the commitment — never revise it after seeing his words. He sees the committed answer on submit. ",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"question",
+					"correctAnswer"
+				],
+				"properties": {
+					"question": {
+						"type": "string",
+						"description": "The single question to ask."
+					},
+					"correctAnswer": {
+						"type": "string",
+						"description": "REQUIRED. The full correct answer in your own words, reasoning included — COMMITTED before the learner ever sees the question. The commitment is immutable: when his answer returns, grade it strictly against this text — never revise the commitment after seeing his words, and never mark a wrong answer right to be kind. It is shown to him on submit; your next reply grades the nuance of what he wrote."
+					},
+					"details": {
+						"type": "string",
+						"description": "Optional extra context or instructions shown under the question."
+					}
+				}
+			},
+			"executionMode": "sequential"
+		},
+		"quiz": {
+			"name": "quiz",
+			"label": "quiz",
+			"description": "Ask the learner a GRADED question with a known correct answer, then instantly grade and give feedback. Unlike ask_user_question (which collects preferences/decisions with no right answer), quiz always has a correct answer supplied by you, marks the learner's selection right/wrong, reveals the correct answer, and can show an explanation. Options-only: single-select or multi-select, plus an automatic 'I don't know' choice so the learner can signal a genuine gap instead of guessing. An always-present optional thinking field lets the learner attach his reasoning to ANY answer; it reaches you only when non-empty. No free-text answers — for non-graded questions use ask_user_question instead. When single-select options are lettered, the result’s `optionOrder` maps each displayed letter to its one-based position in your original `options` array, and each selected answer includes its displayed `letter`. Every call declares `type` — the question's role in the teaching cycle; the field's own description says when each kind fires. Set `nodeId` (required) to the plan node this question is about — validated at call time against the session's plan map. For off-map checks use ask_user_question. \nExample arguments — copy the escaping exactly: inside JSON strings a LaTeX backslash is \\\\ and a newline is \\n.\n```json\n{\n  \"type\": \"check\",\n  \"nodeId\": \"chain-rule\",\n  \"question\": \"A signal is $y=\\\\sin(2x)$ and $\\\\frac{dx}{dt}=3$. What is $\\\\frac{dy}{dt}$?\",\n  \"options\": [\n    {\n      \"label\": \"$6\\\\cos(2x)$\",\n      \"value\": \"a\"\n    },\n    {\n      \"label\": \"$2\\\\cos(2x)$\",\n      \"value\": \"b\"\n    },\n    {\n      \"label\": \"$3\\\\cos(2x)$\",\n      \"value\": \"c\"\n    }\n  ],\n  \"explanation\": \"The phase changes twice as fast as $x$; multiply by the sine's slope:\\n$$\\n\\\\frac{dy}{dt}=\\\\cos(2x)\\\\cdot2\\\\cdot3=6\\\\cos(2x)\\n$$\",\n  \"correctAnswer\": \"a\"\n}\n``` The example's nodeId is illustrative — copy an exact id from this session's plan_init.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"type",
+					"nodeId",
+					"question",
+					"options",
+					"explanation",
+					"correctAnswer"
+				],
+				"properties": {
+					"type": {
+						"anyOf": [
+							{
+								"type": "string",
+								"const": "predict"
+							},
+							{
+								"type": "string",
+								"const": "check"
+							}
+						],
+						"description": "REQUIRED — the question's role in the teaching cycle, as a bare word (no quotes): predict = posed BEFORE you teach the step (arrives open, never collapsed); check = posed AFTER the step's teaching is complete (arrives collapsed behind the Check your understanding reveal)."
+					},
+					"nodeId": {
+						"type": "string",
+						"description": "REQUIRED plan-tree node id this question is about — must EXACTLY match one of this session's plan_init node slugs (validated at call time; a mismatched id is rejected back to you). The lesson's position on the map derives from these tags (the node the latest tagged question is about is where the map stands; earlier ones count as visited). A node takes as many questions as it deserves: stay on one node for as many turns as the understanding needs — one reasoning step at a time, never rush forward. For off-map checks use ask_user_question."
+					},
+					"question": {
+						"type": "string",
+						"description": "The single quiz question to ask."
+					},
+					"options": {
+						"type": "array",
+						"items": {
+							"type": "object",
+							"required": [
+								"label"
+							],
+							"properties": {
+								"label": {
+									"type": "string",
+									"description": "Display label for the answer option — a bare claim, no reasoning"
+								},
+								"value": {
+									"type": "string",
+									"description": "Optional machine-readable value returned for the option. Defaults to the label."
+								}
+							}
+						},
+						"minItems": 2,
+						"description": "REQUIRED. The answer options (2 or more) as a JSON ARRAY of option objects — never a JSON-encoded string. Options only — there is no free-text mode. Give each option a stable `value`; you reference the correct one by that value in correctAnswer. Never add your own 'I don't know' option — that choice is added for you."
+					},
+					"multiSelect": {
+						"type": "boolean",
+						"description": "Set to true when more than one option is correct and the learner must select all of them."
+					},
+					"explanation": {
+						"type": "string",
+						"description": "REQUIRED. Explanation revealed AFTER the learner answers (shown whether they got it right or wrong). Use it to reinforce why the correct answer is correct. It is written BEFORE correctAnswer by design: reason it out first, then commit the answer the reasoning supports."
+					},
+					"correctAnswer": {
+						"anyOf": [
+							{
+								"type": "string"
+							},
+							{
+								"type": "array",
+								"items": {
+									"type": "string"
+								}
+							}
+						],
+						"description": "REQUIRED. The correct answer as the option value(s) — the `value` field of the option you intend. Single-select: a single string (e.g. \"mercury\"). Multi-select: an array of strings (e.g. [\"belize\", \"niue\"]); the learner is only correct if their selection matches this set exactly. Always pass the value, not a position number — this is self-checking and prevents miscounting. A value that matches no option fails validation and the call is returned to you to fix."
+					},
+					"details": {
+						"type": "string",
+						"description": "Optional extra context or instructions shown under the question."
+					}
+				}
+			},
+			"executionMode": "sequential"
+		},
+		"show_image": {
+			"name": "show_image",
+			"label": "show_image",
+			"description": "Show one of the learner's image files (jpg, png, gif, webp, bmp) in the lesson as-is, with an optional caption. Instant. The result only confirms what was shown — the image is not sent back to you; use read to look at it. To draw marks on the image, call visual with its path instead. Visual results display automatically: do not repeat a newly delivered result. Show a picture again only when resurfacing it meaningfully helps the current explanation. Local paths follow File access settings; use ls to discover allowed folders.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"path"
+				],
+				"properties": {
+					"path": {
+						"type": "string",
+						"minLength": 1,
+						"description": "Path to the learner's image file (relative or absolute)"
+					},
+					"caption": {
+						"type": "string",
+						"description": "One short line shown under the image"
+					}
+				}
+			}
+		},
+		"plan_init": {
+			"name": "plan_init",
+			"label": "plan_init",
+			"description": "Write or REWRITE this session's plan map — the dependency graph the learner follows live in the plan window. Call once right after the probe concludes, to present the map; re-call whenever the map is wrong (the new block replaces the old tree). A mermaid graph block (any direction): one node per line (`slug[Short Title]` — slugs are permanent lowercase ids: a-z, 0-9, hyphens/underscores), `-->` edges meaning 'from must be understood before to' (chains fine). 5–15 nodes: a map, not a syllabus — one reasoning step per node, compress. Every check you fire names the node it assesses via `nodeId`; where the lesson stands derives from those tags.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"mermaid"
+				],
+				"properties": {
+					"mermaid": {
+						"type": "string",
+						"minLength": 1,
+						"description": "A mermaid graph block (any direction), e.g.:\ngraph TD\n  primitives[Number primitives] --> operators[Arithmetic operators] --> expressions[Evaluating expressions]\nThe only strict rule: ids are permanent lowercase slugs (a-z, 0-9, hyphens/underscores) — checks reference them via nodeId. Titles are free single-line text; `-->` means 'from = prerequisite' (chains fine); no subgraphs, styles, or classes."
+					}
+				}
+			}
+		},
+		"demo": {
+			"name": "demo",
+			"label": "demo",
+			"description": "Dispatch a background sub-agent that BUILDS and headlessly TESTS an interactive teaching instrument — a single-file HTML demo (parameter sweep, simulation, animation, sampling) rendered live in the lesson. Use it when the concept is DYNAMIC: something to sweep, animate, or sample is better experienced than described. The call is ASYNC and fire-and-forget — it resolves immediately and your turn continues; the tested demo arrives later as a new message. Write a precise brief: concept, controls, interactions, style.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"title",
+					"brief"
+				],
+				"properties": {
+					"title": {
+						"type": "string",
+						"description": "Short title for the demo card, e.g. 'Damped harmonic oscillator'."
+					},
+					"brief": {
+						"type": "string",
+						"description": "Precise brief for the builder: the concept, the parameters/controls and what each does, the interactions, and the visual style. The builder sees NOTHING else of the lesson — include everything it needs, including necessary formulas and constants."
+					}
+				}
+			}
+		},
+		"visual": {
+			"name": "visual",
+			"label": "visual",
+			"description": "Dispatch a background sub-agent that hand-authors ONE precise SVG figure, renders it, LOOKS at the render, and iterates until correct. Use it for exact spatial pictures auto-layout diagrams can't do: coordinate geometry, number lines, vectors, function plots, physical layouts. For flows/relations/taxonomies write mermaid inline instead. Pass `image` (a learner image file) to have the maker annotate that picture — arrows, outlines, labels — instead. Pass `pdf` ({ path, page }) to annotate a figure on one page of a learner's PDF: the maker crops it from that page itself; name the exact page and describe the figure in the brief so the maker can find it. Local image and PDF paths follow File access settings; use ls to discover allowed folders. The call is ASYNC and fire-and-forget — it resolves immediately and your turn continues; the verified figure arrives later as a new message.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"brief"
+				],
+				"properties": {
+					"brief": {
+						"type": "string",
+						"description": "Precise brief for ONE static figure: exactly what it must show — coordinates, labels, proportions, orientation. The maker sees NOTHING else of the lesson; a wrong or vague brief produces a wrong figure. With an image: which features to mark and what each label says."
+					},
+					"image": {
+						"type": "string",
+						"description": "Path to one of the learner's image files (jpg, png, gif, webp, bmp) to annotate — the maker draws on top of it instead of drawing from scratch."
+					},
+					"pdf": {
+						"type": "object",
+						"required": [
+							"path",
+							"page"
+						],
+						"properties": {
+							"path": {
+								"type": "string",
+								"minLength": 1,
+								"description": "Path to the learner's PDF (relative or absolute), exactly as they gave it."
+							},
+							"page": {
+								"type": "integer",
+								"minimum": 1,
+								"description": "The 1-based page that holds the figure."
+							}
+						},
+						"description": "A figure on one page of the learner's PDF (lecture slides, a textbook chapter) to annotate — the maker crops it from that page and draws on the crop. Never together with image."
+					}
+				}
+			}
+		},
+		"explain": {
+			"name": "explain",
+			"label": "explain",
+			"description": "Ask the learner to EXPLAIN something in his own words — a graded check with NO options: he types a free-text answer. Unlike ask_user_question (no right answer), explain always has one. THE COMMITMENT RULE: correctAnswer is the FULL correct answer in your own words, reasoning included, COMMITTED before he ever sees the question. When his answer returns, grade it strictly against the commitment — never revise it after seeing his words. He sees the committed answer on submit. Set `nodeId` (required) to the plan node this question is about — validated at call time against the session's plan map. ",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"type",
+					"nodeId",
+					"question",
+					"correctAnswer"
+				],
+				"properties": {
+					"type": {
+						"anyOf": [
+							{
+								"type": "string",
+								"const": "predict"
+							},
+							{
+								"type": "string",
+								"const": "check"
+							}
+						],
+						"description": "REQUIRED — the question's role in the teaching cycle, as a bare word (no quotes): predict = posed BEFORE you teach the step (arrives open, never collapsed); check = posed AFTER the step's teaching is complete (arrives collapsed behind the Check your understanding reveal)."
+					},
+					"nodeId": {
+						"type": "string",
+						"description": "REQUIRED plan-tree node id this question is about — must EXACTLY match one of this session's plan_init node slugs (validated at call time; a mismatched id is rejected back to you). The lesson's position on the map derives from these tags (the node the latest tagged question is about is where the map stands; earlier ones count as visited). A node takes as many questions as it deserves: stay on one node for as many turns as the understanding needs — one reasoning step at a time, never rush forward. For off-map checks use ask_user_question."
+					},
+					"question": {
+						"type": "string",
+						"description": "The single question to ask."
+					},
+					"correctAnswer": {
+						"type": "string",
+						"description": "REQUIRED. The full correct answer in your own words, reasoning included — COMMITTED before the learner ever sees the question. The commitment is immutable: when his answer returns, grade it strictly against this text — never revise the commitment after seeing his words, and never mark a wrong answer right to be kind. It is shown to him on submit; your next reply grades the nuance of what he wrote."
+					},
+					"details": {
+						"type": "string",
+						"description": "Optional extra context or instructions shown under the question."
+					}
+				}
+			},
+			"executionMode": "sequential"
+		},
+		"problem": {
+			"name": "problem",
+			"label": "problem",
+			"description": "Pose one practice problem. Ends the turn — the learner works in the thinking field; their thinking traces and answer commits arrive back as labeled messages. The modelSolution rides this call's arguments and stays hidden from the learner until you conclude (conclude shows it verbatim — the reveal needs no new field). Only one problem may be active — conclude it before posing the next.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"statement",
+					"mode",
+					"modelSolution"
+				],
+				"properties": {
+					"statement": {
+						"type": "string",
+						"description": "REQUIRED — the problem as the learner sees it (markdown + LaTeX). Must be self-contained and solvable from the session's material. NEVER announces the target proposition."
+					},
+					"mode": {
+						"anyOf": [
+							{
+								"type": "string",
+								"const": "recall"
+							},
+							{
+								"type": "string",
+								"const": "discrimination"
+							},
+							{
+								"type": "string",
+								"const": "composition"
+							}
+						],
+						"description": "REQUIRED — the demand mode: recall, discrimination, or composition (bare words, no quotes)."
+					},
+					"target": {
+						"type": "array",
+						"items": {
+							"type": "string"
+						},
+						"minItems": 1,
+						"description": "The proposition id(s) this problem exercises, from the session context's [id] list — include when the material is in the map; OMIT entirely when it is not (a topic session poses untagged problems). Names are normalized to ids at the seam; an unknown proposition is rejected."
+					},
+					"modelSolution": {
+						"type": "string",
+						"description": "REQUIRED — the full solution, moves in order, committed BEFORE the learner sees the problem. This IS the reveal — conclude shows it verbatim; never re-author it."
+					}
+				}
+			},
+			"executionMode": "sequential"
+		},
+		"conclude": {
+			"name": "conclude",
+			"label": "conclude",
+			"description": "Conclude the active problem: records the outcome + verdict, reveals the committed solution, and frees the learner's composer. After the result, say your closing words about the learner's work if useful, then END YOUR TURN — no further tool calls. The next problem is NEVER posed here: it waits for the learner's explicit go-ahead (a *Next problem* message, or their own words asking for the next one). Between problems, answer their questions about the concluded one. Nothing may conclude unless a problem is active.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"outcome",
+					"verdict",
+					"rung",
+					"missClass",
+					"retest"
+				],
+				"properties": {
+					"outcome": {
+						"anyOf": [
+							{
+								"type": "string",
+								"const": "solved"
+							},
+							{
+								"type": "string",
+								"const": "solvedWithHints"
+							},
+							{
+								"type": "string",
+								"const": "movedOn"
+							},
+							{
+								"type": "string",
+								"const": "surrendered"
+							},
+							{
+								"type": "string",
+								"const": "dismissed"
+							}
+						],
+						"description": "REQUIRED — the outcome: solved, solvedWithHints, movedOn, or surrendered — bare words, no quotes (dismissed is synthesized, never yours)."
+					},
+					"verdict": {
+						"type": "string",
+						"description": "REQUIRED — the plain-language verdict: what was credited, where it broke. On a wrong answer: localize the break, do NOT give the correction."
+					},
+					"rung": {
+						"anyOf": [
+							{
+								"type": "string",
+								"const": "R0"
+							},
+							{
+								"type": "string",
+								"const": "R1"
+							},
+							{
+								"type": "string",
+								"const": "R2"
+							},
+							{
+								"type": "string",
+								"const": "R3"
+							},
+							{
+								"type": "string",
+								"const": "R4"
+							},
+							{
+								"type": "string",
+								"const": "R5"
+							},
+							{
+								"type": "null"
+							}
+						],
+						"description": "REQUIRED — the hint-ladder rung the problem needed: R0 through R5, or null = no hint was given (bare, no quotes)."
+					},
+					"missClass": {
+						"anyOf": [
+							{
+								"type": "string",
+								"const": "cue"
+							},
+							{
+								"type": "string",
+								"const": "discrimination"
+							},
+							{
+								"type": "string",
+								"const": "execution"
+							},
+							{
+								"type": "string",
+								"const": "careless"
+							},
+							{
+								"type": "string",
+								"const": "structural"
+							},
+							{
+								"type": "null"
+							}
+						],
+						"description": "REQUIRED — the miss classification: cue, discrimination, execution, careless, or structural — or null = no miss (bare, no quotes)."
+					},
+					"retest": {
+						"type": "boolean",
+						"description": "REQUIRED — true marks the problem for a fresh-surface retest before the session ends."
+					}
+				}
+			},
+			"executionMode": "sequential"
+		}
+	}
+}

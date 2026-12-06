@@ -1,0 +1,320 @@
+//! [`App`]: the in-process LearnHarness service.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use lh_core::chat::ChatRecord;
+use lh_core::question::QuestionAnswer;
+use lh_pi_client::{PiClient, SidecarConfig};
+use lh_pi_protocol::{FauxScript, ModelInfo};
+use serde_json::Value;
+use tokio::sync::broadcast;
+
+use crate::view::{ChatSummary, SessionView};
+
+#[derive(Debug, thiserror::Error)]
+pub enum AppError {
+    /// A turn is already running for this chat (TS: HTTP 409).
+    #[error("a turn is already running for this session")]
+    Busy,
+    #[error("session not found")]
+    NotFound,
+    /// No model configured for the needed slot (TS: `models_not_configured`, 503).
+    #[error("no model is configured; choose one in Settings → Models")]
+    ModelsNotConfigured,
+    #[error("{0}")]
+    Invalid(String),
+    #[error("storage: {0}")]
+    Store(String),
+    #[error("Pi sidecar: {0}")]
+    Pi(String),
+}
+
+/// Where data lives and how to reach Pi.
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    /// `LH_DATA_DIR` (chats/, settings.json, …).
+    pub data_dir: PathBuf,
+    /// `LH_AUTH_FILE` (flat `{ENV_VAR: key}` map).
+    pub auth_file: PathBuf,
+    pub sidecar: SidecarConfig,
+    /// Test seam: when set, every turn uses Pi's faux provider with the next
+    /// script from this queue instead of the configured model.
+    pub faux_scripts: Option<Arc<Mutex<std::collections::VecDeque<FauxScript>>>>,
+}
+
+impl AppConfig {
+    /// `LH_DATA_DIR` / `LH_AUTH_FILE`, defaulting to the Electron app's
+    /// locations so existing users' data is found.
+    pub fn from_env() -> Self {
+        let paths = lh_store::Paths::from_env();
+        Self { data_dir: paths.data_dir, auth_file: paths.auth_file, sidecar: SidecarConfig::discover(), faux_scripts: None }
+    }
+}
+
+/// Events for UIs. Cheap to clone; a UI re-reads [`App::view`] on most of them.
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    /// The chat list changed (created, renamed, deleted, updated).
+    ChatsChanged,
+    TurnStarted { chat_id: String },
+    /// Partial assistant text while streaming (full text so far, not a delta).
+    Streaming { chat_id: String, text: String },
+    /// A message was added or a tool ran; re-read the view.
+    Updated { chat_id: String },
+    /// The turn ended. `error` is set when it failed.
+    TurnSettled { chat_id: String, error: Option<String> },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SettingsSummary {
+    /// `(provider, id, thinking level)` per slot.
+    pub strong: Option<(String, String, Option<String>)>,
+    pub cheap: Option<(String, String, Option<String>)>,
+    pub vision: Option<(String, String, Option<String>)>,
+    /// Env var names that have a saved or environment key.
+    pub keys_present: Vec<String>,
+}
+
+pub(crate) struct ChatRuntime {
+    pub running: bool,
+    pub streaming: Option<String>,
+    pub error: Option<String>,
+    pub run_id: Option<String>,
+}
+
+pub(crate) struct Inner {
+    pub config: AppConfig,
+    pub chats: lh_store::ChatStore,
+    pub settings: lh_store::SettingsStore,
+    pub auth: lh_store::AuthStore,
+    pub pi: PiClient,
+    pub events: broadcast::Sender<AppEvent>,
+    pub runtime: Mutex<HashMap<String, ChatRuntime>>,
+    /// Serializes read-modify-write of one chat file.
+    pub chat_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// The LearnHarness service. Clone freely.
+#[derive(Clone)]
+pub struct App {
+    pub(crate) inner: Arc<Inner>,
+}
+
+impl App {
+    /// Open the data directory and start the Pi sidecar.
+    pub async fn start(config: AppConfig) -> Result<App, AppError> {
+        let chats = lh_store::ChatStore::new(&config.data_dir);
+        let settings = lh_store::SettingsStore::new(&config.data_dir);
+        let auth = lh_store::AuthStore::new(&config.auth_file);
+        let mut sidecar = config.sidecar.clone();
+        sidecar.env.extend(auth.env_for_providers());
+        let pi = PiClient::spawn(sidecar).await.map_err(|e| AppError::Pi(e.to_string()))?;
+        let (events, _) = broadcast::channel(1024);
+        Ok(App {
+            inner: Arc::new(Inner {
+                config,
+                chats,
+                settings,
+                auth,
+                pi,
+                events,
+                runtime: Mutex::new(HashMap::new()),
+                chat_locks: Mutex::new(HashMap::new()),
+            }),
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<AppEvent> {
+        self.inner.events.subscribe()
+    }
+
+    pub(crate) fn emit(&self, e: AppEvent) {
+        let _ = self.inner.events.send(e);
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.inner.config
+    }
+
+    /// Newest first.
+    pub fn list_chats(&self) -> Result<Vec<ChatSummary>, AppError> {
+        let records = self.inner.chats.list().map_err(|e| AppError::Store(e.to_string()))?;
+        Ok(records
+            .iter()
+            .map(|r| {
+                let practice = r.kind() == lh_core::chat::ChatKind::Practice;
+                ChatSummary {
+                    id: r.id().to_string(),
+                    title: r.title().to_string(),
+                    updated_at: r.updated_at().to_string(),
+                    practice,
+                    pending_question: crate::project::has_pending_question(r.messages()),
+                    pending_problem: practice && crate::project::has_pending_problem(r.messages()),
+                    busy: self.is_running(r.id()),
+                }
+            })
+            .collect())
+    }
+
+    pub fn load_chat(&self, chat_id: &str) -> Result<ChatRecord, AppError> {
+        self.inner.chats.load(chat_id).map_err(|e| AppError::Store(e.to_string()))?.ok_or(AppError::NotFound)
+    }
+
+    pub fn view(&self, chat_id: &str) -> Result<SessionView, AppError> {
+        let record = self.load_chat(chat_id)?;
+        let rt = self.inner.runtime.lock().unwrap();
+        let state = rt.get(chat_id);
+        Ok(crate::project::project_view(
+            &record,
+            state.map(|s| s.running).unwrap_or(false),
+            state.and_then(|s| s.streaming.clone()),
+            state.and_then(|s| s.error.clone()),
+        ))
+    }
+
+    pub fn is_running(&self, chat_id: &str) -> bool {
+        self.inner.runtime.lock().unwrap().get(chat_id).map(|s| s.running).unwrap_or(false)
+    }
+
+    pub fn delete_chat(&self, chat_id: &str) -> Result<(), AppError> {
+        if self.is_running(chat_id) {
+            return Err(AppError::Busy);
+        }
+        self.inner.chats.delete(chat_id).map_err(|e| match e {
+            lh_store::StoreError::NotFound(_) => AppError::NotFound,
+            e => AppError::Store(e.to_string()),
+        })?;
+        self.emit(AppEvent::ChatsChanged);
+        Ok(())
+    }
+
+    /// Rename a session's title on disk (TS `PUT /api/chats/:id {title}`).
+    pub async fn rename_chat(&self, chat_id: &str, title: &str) -> Result<(), AppError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::Invalid("title cannot be empty".into()));
+        }
+        // updatedAt is deliberately not bumped: a rename must not reorder the
+        // sidebar (TS `app/api/chats/[id]/route.ts` PUT).
+        let lock = self.chat_lock(chat_id);
+        let _g = lock.lock().await;
+        let mut record = self.load_chat(chat_id)?;
+        record.0.insert("title".to_string(), Value::String(trimmed.to_string()));
+        self.inner.chats.save(&record).map_err(|e| AppError::Store(e.to_string()))?;
+        self.emit(AppEvent::ChatsChanged);
+        self.emit(AppEvent::Updated { chat_id: chat_id.to_string() });
+        Ok(())
+    }
+
+    /// Update a session's bound model / thinking level (TS `PUT /api/chats/:id/settings`:
+    /// replace-whole, so a cleared level never comes back). The level is not
+    /// clamped here; the sidecar clamps it to the model at run time.
+    pub async fn set_chat_model(
+        &self,
+        chat_id: &str,
+        provider: &str,
+        id: &str,
+        thinking_level: Option<&str>,
+    ) -> Result<(), AppError> {
+        let lock = self.chat_lock(chat_id);
+        let _g = lock.lock().await;
+        let mut record = self.load_chat(chat_id)?;
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "model".to_string(),
+            serde_json::json!({ "provider": provider, "id": id }),
+        );
+        if let Some(level) = thinking_level {
+            obj.insert("thinkingLevel".to_string(), Value::String(level.to_string()));
+        }
+        record.0.insert("settings".to_string(), Value::Object(obj));
+        self.inner.chats.save(&record).map_err(|e| AppError::Store(e.to_string()))?;
+        self.emit(AppEvent::Updated { chat_id: chat_id.to_string() });
+        Ok(())
+    }
+
+    /// Create a session and start its first turn with `first_message`.
+    /// Returns the new chat id immediately; the turn runs in the background.
+    pub async fn create_chat(&self, practice: bool, first_message: String) -> Result<String, AppError> {
+        crate::turn::create_chat(self, practice, first_message).await
+    }
+
+    /// Send learner text and start a turn.
+    pub async fn send_message(&self, chat_id: &str, text: String) -> Result<(), AppError> {
+        crate::turn::send_message(self, chat_id, text).await
+    }
+
+    /// Answer a pending question; when no other question is pending, the turn continues.
+    pub async fn answer_question(&self, chat_id: &str, tool_call_id: &str, answer: QuestionAnswer) -> Result<(), AppError> {
+        crate::turn::answer_question(self, chat_id, tool_call_id, answer).await
+    }
+
+    /// Re-run after a failed turn.
+    pub async fn retry(&self, chat_id: &str) -> Result<(), AppError> {
+        crate::turn::retry(self, chat_id).await
+    }
+
+    /// Stop the running turn (partial output is kept).
+    pub async fn abort(&self, chat_id: &str) -> Result<(), AppError> {
+        let run_id = self.inner.runtime.lock().unwrap().get(chat_id).and_then(|s| s.run_id.clone());
+        if let Some(run_id) = run_id {
+            self.inner.pi.abort(&run_id).await.map_err(|e| AppError::Pi(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// The Pi model catalog with key presence.
+    pub async fn models(&self) -> Result<Vec<ModelInfo>, AppError> {
+        self.inner.pi.list_models().await.map_err(|e| AppError::Pi(e.to_string()))
+    }
+
+    /// The active theme (built-in or `<data>/themes/<id>.json`) with the
+    /// settings overrides applied, plus typography settings.
+    pub fn appearance(&self) -> crate::Appearance {
+        let s = self.inner.settings.load().unwrap_or_default();
+        let customs = lh_store::ThemeStore::new(&self.inner.config.data_dir).list();
+        crate::Appearance::resolve(s.0.get("appearance"), &customs)
+    }
+
+    pub fn settings_summary(&self) -> SettingsSummary {
+        let s = self.inner.settings.load().unwrap_or_default();
+        let slot = |name: &str| s.model_slot(name).map(|m| (m.provider, m.id, m.thinking_level));
+        SettingsSummary {
+            strong: slot("strong"),
+            cheap: slot("cheap"),
+            vision: slot("vision"),
+            keys_present: self.inner.auth.present_keys(),
+        }
+    }
+
+    /// Set a model slot (`"strong"`, `"cheap"`, `"vision"`).
+    pub fn set_model_slot(&self, slot: &str, provider: &str, id: &str, thinking_level: Option<&str>) -> Result<(), AppError> {
+        let mut s = self.inner.settings.load().map_err(|e| AppError::Store(e.to_string()))?;
+        s.set_model_slot(slot, provider, id, thinking_level);
+        self.inner.settings.save(&s).map_err(|e| AppError::Store(e.to_string()))
+    }
+
+    /// Save (or with `None`, remove) a provider key, e.g. `("OPENROUTER_API_KEY", Some(..))`,
+    /// and pass it to the sidecar.
+    pub async fn set_api_key(&self, env_var: &str, value: Option<String>) -> Result<(), AppError> {
+        // TS `saveKey`: trim; empty means delete.
+        let value = value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        self.inner.auth.set(env_var, value.clone()).map_err(|e| AppError::Store(e.to_string()))?;
+        // A real environment variable wins over the file: saving or deleting never touches it.
+        if std::env::var_os(env_var).is_some_and(|v| !v.is_empty()) {
+            return Ok(());
+        }
+        self.inner.pi.set_env(&[(env_var.to_string(), value)]).await.map_err(|e| AppError::Pi(e.to_string()))
+    }
+
+    pub(crate) fn chat_lock(&self, chat_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner.chat_locks.lock().unwrap().entry(chat_id.to_string()).or_default().clone()
+    }
+
+    /// Raw record access for the CLI and tests.
+    pub fn raw_record(&self, chat_id: &str) -> Result<Value, AppError> {
+        Ok(Value::Object(self.load_chat(chat_id)?.0))
+    }
+}

@@ -1,0 +1,242 @@
+// pi-host: runs Pi (pi-agent-core + pi-ai) for the LearnHarness Rust app.
+//
+// Transport: newline-delimited JSON on stdin/stdout, both directions.
+//   request      {"id": 7, "method": "agent.run", "params": {...}}
+//   response     {"id": 7, "result": ...}   or   {"id": 7, "error": {"message": "..."}}
+//   notification {"method": "agent.event", "params": {...}}
+// stderr is free-form diagnostics only.
+//
+// RULE: no LearnHarness logic lives here. Tools, hook policy (finishTurn,
+// convertToLlm), persistence and ids all belong to Rust. This file only
+// hosts Pi and forwards callbacks. Protocol types: crates/lh-pi-protocol.
+
+import { createInterface } from "node:readline";
+import { Agent } from "@earendil-works/pi-agent-core";
+import {
+	createModels,
+	createFauxCore,
+	fauxAssistantMessage,
+	getSupportedThinkingLevels,
+	clampThinkingLevel,
+	PI_AI_VERSION,
+} from "@earendil-works/pi-ai";
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+
+const PROTOCOL_VERSION = 1;
+
+// ─── transport ────────────────────────────────────────────────────────────
+const out = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+const log = (...args) => process.stderr.write(`[pi-host] ${args.join(" ")}\n`);
+
+let nextId = 1;
+const pending = new Map(); // id -> {resolve, reject}
+
+/** Call the Rust host and await its response. */
+function callHost(method, params) {
+	const id = nextId++;
+	return new Promise((resolve, reject) => {
+		pending.set(id, { resolve, reject });
+		out({ id, method, params });
+	});
+}
+const notify = (method, params) => out({ method, params });
+
+// ─── models ───────────────────────────────────────────────────────────────
+let models;
+function piModels() {
+	if (!models) {
+		models = createModels({ identity: { userAgent: { custom: "learnharness-rs/0.1" } } });
+		for (const provider of builtinProviders()) models.setProvider(provider);
+	}
+	return models;
+}
+
+/** A scripted fake provider for tests. Steps are plain JSON content blocks. */
+function fauxEngine(spec) {
+	const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });
+	const steps = (spec.steps ?? []).map((step) =>
+		fauxAssistantMessage(step.content ?? [], {
+			stopReason: step.stopReason,
+			errorMessage: step.errorMessage,
+		}),
+	);
+	faux.setResponses(steps);
+	return { model: faux.getModel(), streamFn: faux.streamSimple, level: "off" };
+}
+
+function resolveEngine(spec) {
+	if (spec.provider === "faux") return fauxEngine(spec.faux ?? {});
+	const m = piModels();
+	const model = m.getModel(spec.provider, spec.id);
+	if (!model) throw new Error(`${spec.provider} catalog has no model ${spec.id}`);
+	const supported = getSupportedThinkingLevels(model);
+	const level = spec.thinkingLevel
+		? clampThinkingLevel(model, spec.thinkingLevel)
+		: (["medium", "low", "high", "minimal", "xhigh", "max"].find((l) => supported.includes(l)) ?? supported[0] ?? "off");
+	return {
+		model,
+		level,
+		streamFn: (requestModel, context, options) =>
+			m.streamSimple(requestModel, context, { ...options, reasoning: level === "off" ? undefined : level }),
+	};
+}
+
+// ─── agent runs ───────────────────────────────────────────────────────────
+const runs = new Map(); // runId -> Agent
+
+/** message_update carries the full partial message; drop the duplicate delta event. */
+function slimEvent(event) {
+	if (event.type === "message_update") {
+		return { type: "message_update", message: event.message, delta: event.assistantMessageEvent?.type };
+	}
+	return event;
+}
+
+async function agentRun(p) {
+	const engine = resolveEngine(p.model);
+	const tools = (p.tools ?? []).map((t) => ({
+		name: t.name,
+		label: t.label ?? t.name,
+		description: t.description,
+		parameters: t.parameters,
+		executionMode: t.executionMode,
+		execute: async (toolCallId, args, signal) => {
+			const result = await callHost("tool.execute", { runId: p.runId, toolCallId, toolName: t.name, args });
+			return {
+				content: result.content ?? [],
+				details: result.details,
+				isError: result.isError ?? false,
+				terminate: result.terminate,
+			};
+		},
+	}));
+
+	const agent = new Agent({
+		initialState: {
+			systemPrompt: p.systemPrompt,
+			model: engine.model,
+			thinkingLevel: engine.level ?? "off",
+			tools,
+			messages: p.messages ?? [],
+		},
+		streamFn: engine.streamFn,
+		sessionId: p.sessionId,
+		steeringMode: "all",
+		toolExecution: p.toolExecution ?? "parallel",
+		convertToLlm: async (messages) => {
+			const r = await callHost("hook.convertToLlm", { runId: p.runId, messages });
+			return r.messages;
+		},
+		finishTurn: p.hooks?.finishTurn
+			? async (turn) => {
+					const r = await callHost("hook.finishTurn", {
+						runId: p.runId,
+						message: turn.message,
+						toolResults: turn.toolResults,
+					});
+					return r?.action ? { action: r.action } : undefined;
+				}
+			: undefined,
+	});
+	runs.set(p.runId, agent);
+
+	agent.subscribe((event) => {
+		notify("agent.event", { runId: p.runId, event: slimEvent(event) });
+	});
+
+	try {
+		if (p.prompt && p.prompt.length) await agent.prompt(p.prompt);
+		else await agent.continue();
+		await agent.waitForIdle();
+		const messages = agent.state.messages.filter((m) => m.role !== "system");
+		return { messages, errorMessage: agent.state.errorMessage ?? null };
+	} finally {
+		runs.delete(p.runId);
+	}
+}
+
+// ─── methods ──────────────────────────────────────────────────────────────
+const methods = {
+	async hello() {
+		return { protocolVersion: PROTOCOL_VERSION, piAiVersion: PI_AI_VERSION, node: process.version };
+	},
+	async "env.set"({ vars }) {
+		for (const [k, v] of Object.entries(vars ?? {})) {
+			if (v === null || v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+		return { ok: true };
+	},
+	async "models.list"({ provider } = {}) {
+		const m = piModels();
+		const list = m.getModels(provider);
+		const auth = new Map();
+		for (const pid of new Set(list.map((x) => x.provider))) {
+			try {
+				auth.set(pid, !!(await m.checkAuth(pid)));
+			} catch {
+				auth.set(pid, false);
+			}
+		}
+		return list.map((model) => ({
+			provider: model.provider,
+			id: model.id,
+			name: model.name,
+			api: model.api,
+			reasoning: !!model.reasoning,
+			input: model.input,
+			contextWindow: model.contextWindow,
+			maxTokens: model.maxTokens,
+			thinkingLevels: getSupportedThinkingLevels(model),
+			keyPresent: auth.get(model.provider) ?? false,
+		}));
+	},
+	async "agent.run"(params) {
+		return agentRun(params);
+	},
+	async "agent.abort"({ runId }) {
+		runs.get(runId)?.abort();
+		return { ok: runs.has(runId) };
+	},
+	async "agent.steer"({ runId, message }) {
+		const agent = runs.get(runId);
+		if (!agent) return { ok: false };
+		agent.steer(message);
+		return { ok: true };
+	},
+};
+
+// ─── dispatch ─────────────────────────────────────────────────────────────
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+	if (!line.trim()) return;
+	let msg;
+	try {
+		msg = JSON.parse(line);
+	} catch {
+		log("bad json line");
+		return;
+	}
+	if (msg.method) {
+		const fn = methods[msg.method];
+		if (!fn) {
+			if (msg.id !== undefined) out({ id: msg.id, error: { message: `unknown method ${msg.method}` } });
+			return;
+		}
+		Promise.resolve()
+			.then(() => fn(msg.params ?? {}))
+			.then(
+				(result) => msg.id !== undefined && out({ id: msg.id, result: result ?? null }),
+				(err) => msg.id !== undefined && out({ id: msg.id, error: { message: String(err?.message ?? err) } }),
+			);
+	} else if (msg.id !== undefined) {
+		const waiter = pending.get(msg.id);
+		if (!waiter) return;
+		pending.delete(msg.id);
+		if (msg.error) waiter.reject(new Error(msg.error.message));
+		else waiter.resolve(msg.result);
+	}
+});
+rl.on("close", () => process.exit(0));
+process.stdout.on("error", () => process.exit(0));
+log(`ready protocol=${PROTOCOL_VERSION}`);

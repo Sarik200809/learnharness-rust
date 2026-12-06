@@ -1,0 +1,21 @@
+[package]
+name = "lh-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "learnharness"
+path = "src/main.rs"
+
+[dependencies]
+lh-core.workspace = true
+lh-server.workspace = true
+gpui-kit = "0.12"
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+chrono.workspace = true
+

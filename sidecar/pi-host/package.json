@@ -1,0 +1,17 @@
+{
+  "name": "@learnharness-rs/pi-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Hosts Pi (pi-agent-core + pi-ai) for the LearnHarness Rust app over NDJSON JSON-RPC on stdio. No LearnHarness logic lives here.",
+  "license": "AGPL-3.0-only",
+  "engines": { "node": ">=22.19.0" },
+  "scripts": {
+    "start": "node src/main.mjs",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0"
+  }
+}

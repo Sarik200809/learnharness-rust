@@ -1,0 +1,847 @@
+//! Root GPUI view (`LearnHarnessApp`) coordinating sidebar, Home, New Session,
+//! Session view (top bar, transcript, floating dock, plan popup), Settings modal,
+//! and backend event bridging.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use gpui_kit::component::{
+    h_flex,
+    input::{InputEvent, InputState, TextareaState},
+    v_flex,
+};
+use gpui_kit::{prelude::FluentBuilder as _, *};
+use lh_server::{AppConfig, AppEvent, ChatSummary, ModelInfo, SessionView, SettingsSummary};
+
+use crate::composer::render_session_dock_overlay;
+use crate::home::{render_home_screen, render_new_session_screen};
+use crate::question_card::QuestionDraft;
+use crate::runtime::{BackendBridge, UiEvent};
+use crate::settings::{SettingsSection, SettingsView, render_settings_modal};
+use crate::sidebar::render_sidebar;
+use crate::theme::{LhTheme, sync_appearance};
+use crate::transcript::{
+    latest_unanswered_question, render_plan_popup, render_session_header, render_transcript,
+};
+
+/// Startup status of the in-process [`lh_server::App`].
+#[derive(Debug, Clone)]
+pub enum BackendStatus {
+    Starting,
+    Ready,
+    Failed(String),
+}
+
+/// Active screen inside the main content pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    Home,
+    NewSession { practice: bool },
+    Chat(String),
+}
+
+/// Sidebar segmented session filter (`TEACHING | PRACTICE | ALL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionKindFilter {
+    Teach,
+    Practice,
+    All,
+}
+
+/// Startup options passed from CLI flags (used for `--smoke` and the screenshot harness).
+#[derive(Debug, Clone, Default)]
+pub struct LaunchOptions {
+    pub smoke: bool,
+    pub open_chat: Option<String>,
+    pub new_session: Option<bool>, // Some(false)=teach, Some(true)=practice
+    pub open_settings: bool,
+    pub settings_section: Option<SettingsSection>,
+}
+
+const THINKING_CYCLE: &[&str] = &["off", "minimal", "low", "medium", "high"];
+
+/// Top-level LearnHarness desktop view.
+/// Mirrors `learnharness/components/sidebar.tsx` (`AppShell`) + `home.tsx` + `new-session.tsx` + `chat.tsx`.
+pub struct LearnHarnessApp {
+    pub bridge: BackendBridge,
+    pub backend_status: BackendStatus,
+    pub route: Route,
+    pub sidebar_open: bool,
+    pub sidebar_filter: SessionKindFilter,
+    pub sidebar_search: Entity<InputState>,
+    pub renaming_chat_id: Option<String>,
+    pub rename_input: Entity<InputState>,
+    pub home_practice_mode: bool,
+    pub chats: Vec<ChatSummary>,
+    pub session_view: Option<SessionView>,
+    pub settings: SettingsSummary,
+    pub cached_models: Vec<ModelInfo>,
+    pub models_loading: bool,
+    pub settings_view: Option<Entity<SettingsView>>,
+    pub plan_popup_open: bool,
+    pub composer_input: Entity<TextareaState>,
+    pub question_draft: Option<QuestionDraft>,
+    pub action_error: Option<String>,
+    pub transcript_scroll: ScrollHandle,
+    /// Remaining frames to re-apply `scroll_to_bottom` after layout settles.
+    scroll_bottom_frames: u8,
+    /// Per-message agent thinking toggles (XORed with `LhTheme::expand_agent_thinking`).
+    pub toggled_agent_thinking: HashSet<String>,
+    /// Per-block user thinking toggles (XORed with `LhTheme::expand_user_thinking`).
+    pub toggled_user_thinking: HashSet<String>,
+    /// Answered quiz cards whose "Why" explanation is open.
+    pub open_why: HashSet<String>,
+    launch: LaunchOptions,
+    launch_applied: bool,
+    _subscriptions: Vec<Subscription>,
+    _tasks: Vec<Task<()>>,
+}
+
+impl LearnHarnessApp {
+    pub fn new(launch: LaunchOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = AppConfig::from_env();
+        let (bridge, mut event_rx) =
+            BackendBridge::spawn(config).expect("failed to start Tokio runtime thread");
+
+        let initial_route = if let Some(practice) = launch.new_session {
+            Route::NewSession { practice }
+        } else if let Some(chat_id) = launch.open_chat.clone() {
+            Route::Chat(chat_id)
+        } else {
+            Route::Home
+        };
+
+        let placeholder = composer_placeholder_for(&initial_route, false, false);
+        let composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(placeholder)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+        });
+
+        let sidebar_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
+        let rename_input = cx.new(|cx| InputState::new(window, cx));
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &composer_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => {
+                    this.handle_composer_enter(window, cx);
+                }
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe(&sidebar_search, |_this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.commit_rename_chat(cx);
+                }
+                _ => {}
+            },
+        ));
+
+        let mut tasks = Vec::new();
+
+        // Poll backend UiEvents on GPUI's foreground executor without blocking UI.
+        tasks.push(cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = event_rx.recv().await {
+                let alive = this.update_in(cx, |app, window, cx| {
+                    app.handle_ui_event(event, window, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+
+        // Optional headless CI smoke mode: wait ~2s, report chat count, and exit.
+        if launch.smoke {
+            tasks.push(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+
+                for _ in 0..80 {
+                    let settled = this
+                        .read_with(cx, |app, _| {
+                            !matches!(app.backend_status, BackendStatus::Starting)
+                        })
+                        .unwrap_or(true);
+                    if settled {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                }
+
+                let outcome = this.read_with(cx, |app, _| match &app.backend_status {
+                    BackendStatus::Ready => Ok(app.chats.len()),
+                    BackendStatus::Failed(err) => Err(err.clone()),
+                    BackendStatus::Starting => {
+                        Err("timed out waiting for backend startup".to_string())
+                    }
+                });
+
+                match outcome {
+                    Ok(Ok(n)) => {
+                        println!("SMOKE OK {n} chats");
+                        let _ = cx.update(|cx| cx.quit());
+                    }
+                    Ok(Err(err)) => {
+                        eprintln!("SMOKE ERR {err}");
+                        std::process::exit(1);
+                    }
+                    Err(_) => {
+                        std::process::exit(1);
+                    }
+                }
+            }));
+        }
+
+        let mut app = Self {
+            bridge,
+            backend_status: BackendStatus::Starting,
+            route: initial_route,
+            sidebar_open: true,
+            sidebar_filter: SessionKindFilter::All,
+            sidebar_search,
+            renaming_chat_id: None,
+            rename_input,
+            home_practice_mode: false,
+            chats: Vec::new(),
+            session_view: None,
+            settings: SettingsSummary::default(),
+            cached_models: Vec::new(),
+            models_loading: false,
+            settings_view: None,
+            plan_popup_open: false,
+            composer_input,
+            question_draft: None,
+            action_error: None,
+            transcript_scroll: ScrollHandle::new(),
+            scroll_bottom_frames: 0,
+            toggled_agent_thinking: HashSet::new(),
+            toggled_user_thinking: HashSet::new(),
+            open_why: HashSet::new(),
+            launch,
+            launch_applied: false,
+            _subscriptions: subscriptions,
+            _tasks: tasks,
+        };
+
+        if app.launch.open_settings {
+            let section = app
+                .launch
+                .settings_section
+                .unwrap_or(SettingsSection::Providers);
+            app.open_settings_section(section, window, cx);
+        }
+
+        app
+    }
+
+    fn active_chat_id(&self) -> Option<&str> {
+        match &self.route {
+            Route::Chat(id) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
+    fn handle_ui_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            UiEvent::Ready {
+                chats,
+                settings,
+                appearance,
+            } => {
+                self.backend_status = BackendStatus::Ready;
+                self.chats = chats;
+                self.settings = settings.clone();
+                sync_appearance(&appearance, cx);
+
+                if let Some(sv) = self.settings_view.as_ref() {
+                    sv.update(cx, |view, cx| {
+                        view.set_settings_updated(settings, String::new(), cx);
+                    });
+                }
+
+                if !self.launch_applied {
+                    self.launch_applied = true;
+                    if let Route::Chat(chat_id) = self.route.clone() {
+                        self.select_chat(chat_id, window, cx);
+                    }
+                    if self.launch.open_settings {
+                        self.models_loading = true;
+                        self.bridge.load_models();
+                    }
+                }
+                cx.notify();
+            }
+            UiEvent::StartFailed(err) => {
+                self.backend_status = BackendStatus::Failed(err);
+                cx.notify();
+            }
+            UiEvent::AppEvent(app_event) => match app_event {
+                AppEvent::ChatsChanged => {
+                    self.refresh_chat_list(window, cx);
+                }
+                AppEvent::TurnStarted { chat_id } => {
+                    if self.active_chat_id() == Some(chat_id.as_str()) {
+                        self.refresh_active_view(window, cx);
+                    }
+                }
+                AppEvent::Streaming { chat_id, text } => {
+                    if self.active_chat_id() == Some(chat_id.as_str()) {
+                        if let Some(view) = self.session_view.as_mut() {
+                            view.running = true;
+                            view.streaming = Some(text);
+                            cx.notify();
+                        } else {
+                            self.refresh_active_view(window, cx);
+                        }
+                    }
+                }
+                AppEvent::Updated { chat_id } => {
+                    if self.active_chat_id() == Some(chat_id.as_str()) {
+                        self.refresh_active_view(window, cx);
+                    }
+                }
+                AppEvent::TurnSettled { chat_id, error: _ } => {
+                    self.refresh_chat_list(window, cx);
+                    if self.active_chat_id() == Some(chat_id.as_str()) {
+                        self.refresh_active_view(window, cx);
+                    }
+                }
+            },
+            UiEvent::Resync => {
+                self.refresh_chat_list(window, cx);
+                self.refresh_active_view(window, cx);
+            }
+            UiEvent::ChatCreated(chat_id) => {
+                self.action_error = None;
+                self.refresh_chat_list(window, cx);
+                self.select_chat(chat_id, window, cx);
+            }
+            UiEvent::ActionError(err) => {
+                self.action_error = Some(err);
+                if let Some(draft) = self.question_draft.as_mut() {
+                    draft.submitting = false;
+                }
+                cx.notify();
+            }
+            UiEvent::ModelsLoaded(result) => {
+                self.models_loading = false;
+                if let Ok(list) = &result {
+                    self.cached_models = list.clone();
+                }
+                if let Some(sv) = self.settings_view.as_ref() {
+                    sv.update(cx, |view, cx| {
+                        view.set_models(result, cx);
+                    });
+                }
+                cx.notify();
+            }
+            UiEvent::SettingsUpdated {
+                settings,
+                appearance,
+                message,
+            } => {
+                self.settings = settings.clone();
+                sync_appearance(&appearance, cx);
+                if let Some(sv) = self.settings_view.as_ref() {
+                    sv.update(cx, |view, cx| {
+                        view.set_settings_updated(settings, message, cx);
+                    });
+                }
+                cx.notify();
+            }
+            UiEvent::SettingsError(err) => {
+                if let Some(sv) = self.settings_view.as_ref() {
+                    sv.update(cx, |view, cx| {
+                        view.set_settings_error(err, cx);
+                    });
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn sync_composer_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let practice_pause = self
+            .session_view
+            .as_ref()
+            .map(|v| v.practice_pause)
+            .unwrap_or(false);
+        let ph = composer_placeholder_for(&self.route, self.home_practice_mode, practice_pause);
+        self.composer_input.update(cx, |input, cx| {
+            input.set_placeholder(ph, window, cx);
+        });
+    }
+
+    fn refresh_chat_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(list) = self.bridge.list_chats() {
+            self.chats = list;
+            if let Some(active) = self.active_chat_id().map(str::to_string) {
+                if !self.chats.iter().any(|c| c.id == active) {
+                    self.route = Route::Home;
+                    self.session_view = None;
+                    self.question_draft = None;
+                    self.plan_popup_open = false;
+                }
+            }
+            self.sync_question_draft(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn refresh_active_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.active_chat_id().map(str::to_string) else {
+            return;
+        };
+        match self.bridge.view(&chat_id) {
+            Ok(view) => {
+                self.session_view = Some(view);
+                self.sync_question_draft(window, cx);
+                self.sync_composer_placeholder(window, cx);
+                self.scroll_bottom_frames = 3;
+                self.transcript_scroll.scroll_to_bottom();
+                cx.notify();
+            }
+            Err(err) => {
+                tracing::warn!(chat_id = %chat_id, error = %err, "failed to load session view");
+            }
+        }
+    }
+
+    fn sync_question_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let latest = self
+            .session_view
+            .as_ref()
+            .and_then(latest_unanswered_question)
+            .cloned();
+
+        match latest {
+            Some(q) => {
+                let needs_new = self
+                    .question_draft
+                    .as_ref()
+                    .map(|d| d.tool_call_id != q.tool_call_id)
+                    .unwrap_or(true);
+                if needs_new {
+                    self.question_draft =
+                        Some(QuestionDraft::new(q.tool_call_id.clone(), &q, window, cx));
+                }
+            }
+            None => {
+                self.question_draft = None;
+            }
+        }
+    }
+
+    /// Navigate to Home (`/`).
+    pub fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.route = Route::Home;
+        self.session_view = None;
+        self.question_draft = None;
+        self.plan_popup_open = false;
+        self.action_error = None;
+        self.sync_composer_placeholder(window, cx);
+        cx.notify();
+    }
+
+    /// Navigate to New Session draft (`/chat/new` or `/chat/new?mode=practice`).
+    pub fn open_new_session(&mut self, practice: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.route = Route::NewSession { practice };
+        self.session_view = None;
+        self.question_draft = None;
+        self.plan_popup_open = false;
+        self.action_error = None;
+        self.sync_composer_placeholder(window, cx);
+        self.composer_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Switch the Home screen's `TEACH | PRACTICE` mode pill.
+    pub fn set_home_practice_mode(
+        &mut self,
+        practice: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.home_practice_mode = practice;
+        self.sync_composer_placeholder(window, cx);
+        cx.notify();
+    }
+
+    /// Open an existing session from the sidebar.
+    pub fn select_chat(&mut self, chat_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.route = Route::Chat(chat_id);
+        self.plan_popup_open = false;
+        self.action_error = None;
+        self.refresh_active_view(window, cx);
+    }
+
+    /// Start inline renaming of a sidebar session row.
+    pub fn begin_rename_chat(
+        &mut self,
+        chat_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_title = self
+            .chats
+            .iter()
+            .find(|c| c.id == chat_id)
+            .map(|c| c.title.clone())
+            .unwrap_or_default();
+        self.renaming_chat_id = Some(chat_id);
+        self.rename_input.update(cx, |input, cx| {
+            input.set_value(current_title, window, cx);
+        });
+        self.rename_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Commit inline sidebar rename.
+    pub fn commit_rename_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.renaming_chat_id.take() else {
+            return;
+        };
+        let next = self.rename_input.read(cx).value().trim().to_string();
+        if !next.is_empty() {
+            self.bridge.rename_chat(chat_id, next);
+        }
+        cx.notify();
+    }
+
+    /// Delete a session via sidebar context menu.
+    pub fn delete_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
+        self.action_error = None;
+        if self.active_chat_id() == Some(chat_id.as_str()) {
+            self.route = Route::Home;
+            self.session_view = None;
+            self.question_draft = None;
+            self.plan_popup_open = false;
+        }
+        self.bridge.delete_chat(chat_id);
+        cx.notify();
+    }
+
+    /// Enter in composer: send text, or in practice pause with empty composer request next problem.
+    pub fn handle_composer_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text_empty = self.composer_input.read(cx).value().trim().is_empty();
+        let practice_pause = self
+            .session_view
+            .as_ref()
+            .map(|v| v.practice_pause && !v.running)
+            .unwrap_or(false);
+        if text_empty && practice_pause && matches!(self.route, Route::Chat(_)) {
+            self.send_next_problem(window, cx);
+        } else {
+            self.submit_composer(window, cx);
+        }
+    }
+
+    /// Practice pause: ask the practice agent for the next problem.
+    pub fn send_next_problem(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(chat_id) = self.active_chat_id().map(str::to_string) {
+            self.action_error = None;
+            self.bridge.send_message(chat_id, "Next problem".to_string());
+            cx.notify();
+        }
+    }
+
+    /// Submit text from the bottom composer (creates a chat or appends a turn).
+    pub fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.backend_status, BackendStatus::Ready) {
+            return;
+        }
+        if self
+            .session_view
+            .as_ref()
+            .and_then(latest_unanswered_question)
+            .is_some()
+        {
+            return;
+        }
+        let raw = self.composer_input.read(cx).value().to_string();
+        let text = raw.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+
+        self.action_error = None;
+        self.composer_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+
+        match &self.route {
+            Route::Chat(chat_id) => {
+                self.bridge.send_message(chat_id.clone(), text);
+            }
+            Route::NewSession { practice } => {
+                self.bridge.create_chat(*practice, text);
+            }
+            Route::Home => {
+                self.bridge.create_chat(self.home_practice_mode, text);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Cycle thinking level on the stats bar pill (session settings or Strong slot).
+    pub fn cycle_thinking_level(&mut self, cx: &mut Context<Self>) {
+        let active_chat = self.active_chat_id().map(str::to_string);
+        let current = self
+            .session_view
+            .as_ref()
+            .and_then(|v| v.session_model.clone())
+            .or_else(|| self.settings.strong.clone());
+        let Some((provider, id, level)) = current else {
+            return;
+        };
+        let cur = level.as_deref().unwrap_or("off");
+        let idx = THINKING_CYCLE.iter().position(|&l| l == cur).unwrap_or(0);
+        let next = THINKING_CYCLE[(idx + 1) % THINKING_CYCLE.len()].to_string();
+        if let Some(chat_id) = active_chat {
+            self.bridge
+                .set_chat_model(chat_id, provider, id, Some(next));
+        } else {
+            self.bridge
+                .set_model_slot("strong".into(), provider, id, Some(next));
+        }
+        cx.notify();
+    }
+
+    /// Abort the active chat's running turn.
+    pub fn abort_active_chat(&mut self, cx: &mut Context<Self>) {
+        if let Some(chat_id) = self.active_chat_id().map(str::to_string) {
+            self.bridge.abort(chat_id);
+            cx.notify();
+        }
+    }
+
+    /// Retry the active chat's last failed turn.
+    pub fn retry_active_chat(&mut self, cx: &mut Context<Self>) {
+        if let Some(chat_id) = self.active_chat_id().map(str::to_string) {
+            self.action_error = None;
+            self.bridge.retry(chat_id);
+            cx.notify();
+        }
+    }
+
+    /// Toggle an option on the active question card.
+    pub fn toggle_question_option(
+        &mut self,
+        opt_index: usize,
+        multi_select: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.question_draft.as_mut() else {
+            return;
+        };
+        if draft.submitting {
+            return;
+        }
+        draft.dont_know = false;
+        if multi_select {
+            if let Some(pos) = draft.selected.iter().position(|&i| i == opt_index) {
+                draft.selected.remove(pos);
+            } else {
+                draft.selected.push(opt_index);
+                draft.selected.sort_unstable();
+            }
+        } else {
+            draft.other_selected = false;
+            draft.selected = vec![opt_index];
+        }
+        cx.notify();
+    }
+
+    /// Toggle "I don't know" on the active question card.
+    pub fn toggle_question_dont_know(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.question_draft.as_mut() else {
+            return;
+        };
+        if draft.submitting {
+            return;
+        }
+        draft.dont_know = !draft.dont_know;
+        if draft.dont_know {
+            draft.selected.clear();
+            draft.other_selected = false;
+        }
+        cx.notify();
+    }
+
+    /// Submit the active unanswered question.
+    pub fn submit_active_question(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.active_chat_id().map(str::to_string) else {
+            return;
+        };
+        let Some(q) = self
+            .session_view
+            .as_ref()
+            .and_then(latest_unanswered_question)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(draft) = self.question_draft.as_mut() else {
+            return;
+        };
+        if !draft.can_submit(&q, cx) {
+            return;
+        }
+        let answer = draft.build_answer(&q, cx);
+        draft.submitting = true;
+        self.action_error = None;
+        self.bridge.answer_question(chat_id, q.tool_call_id, answer);
+        cx.notify();
+    }
+
+    /// Open the Settings modal on the default (Providers) section.
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_section(SettingsSection::Providers, window, cx);
+    }
+
+    /// Open the Settings modal on a specific section.
+    pub fn open_settings_section(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings = self.bridge.settings_summary();
+        if matches!(self.backend_status, BackendStatus::Ready) {
+            self.models_loading = true;
+            self.bridge.load_models();
+        }
+        let bridge = self.bridge.clone();
+        let settings = self.settings.clone();
+        let models = self.cached_models.clone();
+        let loading = self.models_loading;
+        let entity =
+            cx.new(|cx| SettingsView::new(bridge, section, settings, models, loading, window, cx));
+        self.settings_view = Some(entity);
+        cx.notify();
+    }
+
+    /// Close the Settings modal.
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_view = None;
+        cx.notify();
+    }
+}
+
+fn composer_placeholder_for(route: &Route, home_practice: bool, practice_pause: bool) -> &'static str {
+    match route {
+        Route::Home => {
+            if home_practice {
+                "What do you want to practice?"
+            } else {
+                "What do you want to learn?"
+            }
+        }
+        Route::NewSession { practice } => {
+            if *practice {
+                "What do you want to practice?"
+            } else {
+                "What do you want to learn?"
+            }
+        }
+        Route::Chat(_) => {
+            if practice_pause {
+                "Ask anything, or press Enter for the next one."
+            } else {
+                "Ask, answer, or steer the lesson…"
+            }
+        }
+    }
+}
+
+impl Render for LearnHarnessApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.scroll_bottom_frames > 0 {
+            self.scroll_bottom_frames -= 1;
+            let scroll = self.transcript_scroll.clone();
+            let entity = cx.entity().clone();
+            window.on_next_frame(move |_, cx| {
+                scroll.scroll_to_bottom();
+                entity.update(cx, |_, cx| cx.notify());
+            });
+        }
+        let lh = LhTheme::global(cx).clone();
+
+        let main_pane: AnyElement = match &self.route {
+            Route::Home => render_home_screen(self, cx).into_any_element(),
+            Route::NewSession { practice } => {
+                render_new_session_screen(self, *practice, cx).into_any_element()
+            }
+            Route::Chat(_) => {
+                if let Some(view) = self.session_view.as_ref() {
+                    v_flex()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .bg(lh.background)
+                        .child(render_session_header(self, view, cx))
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .child(render_transcript(self, view, cx))
+                                .child(render_session_dock_overlay(self, cx)),
+                        )
+                        .when(self.plan_popup_open, |el| {
+                            el.child(render_plan_popup(view, cx))
+                        })
+                        .into_any_element()
+                } else {
+                    // Loading chat placeholder while backend initializes
+                    div()
+                        .flex()
+                        .flex_1()
+                        .h_full()
+                        .items_center()
+                        .justify_center()
+                        .bg(lh.background)
+                        .font_family(lh.mono_font.clone())
+                        .text_size(px(12.5))
+                        .text_color(lh.text_muted)
+                        .child("Loading session…")
+                        .into_any_element()
+                }
+            }
+        };
+
+        div()
+            .relative()
+            .size_full()
+            .bg(lh.background)
+            .text_color(lh.text)
+            .child(
+                h_flex()
+                    .size_full()
+                    .child(render_sidebar(self, cx))
+                    .child(main_pane),
+            )
+            .when_some(self.settings_view.as_ref(), |el, sv| {
+                el.child(render_settings_modal(sv, cx))
+            })
+    }
+}

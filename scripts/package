@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Pull release binaries from the build Codespace and assemble out/learnharness-rs:
+#   learnharness, lh, pi-host/{package.json,src,node_modules}
+# Run `scripts/remote "cargo build --release -p lh-app -p lh-cli"` first.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+OUT="$ROOT/out/learnharness-rs"
+mkdir -p "$OUT/pi-host"
+"$ROOT/scripts/remote" --pull target/release/learnharness "$OUT/learnharness"
+"$ROOT/scripts/remote" --pull target/release/lh "$OUT/lh"
+rsync -a "$ROOT/sidecar/pi-host/package.json" "$ROOT/sidecar/pi-host/package-lock.json" "$ROOT/sidecar/pi-host/src" "$OUT/pi-host/"
+if [[ -d "$ROOT/sidecar/pi-host/node_modules" ]]; then
+  rsync -a --delete "$ROOT/sidecar/pi-host/node_modules" "$OUT/pi-host/"
+else
+  (cd "$OUT/pi-host" && npm ci --omit=dev --no-audit --no-fund)
+fi
+echo "packaged: $OUT"

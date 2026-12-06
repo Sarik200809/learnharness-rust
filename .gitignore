@@ -1,0 +1,7 @@
+/learnharness/
+/target/
+node_modules/
+/sidecar/pi-host/dist/
+*.log
+/.scratch/
+/out/

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Run a command on the build Codespace with the current local tree.
+#
+#   scripts/remote "cargo test -p lh-store"
+#   scripts/remote --no-sync "ls target"
+#   scripts/remote --pull target/release/learnharness out/   # copy a file/dir back
+#
+# Syncs this repo (minus target/, node_modules/, learnharness/, .git/) to
+# /workspaces/lhrs on the Codespace, then runs the command there with Rust,
+# Node 24 and mold on PATH. The laptop is too weak for Rust builds; always
+# build through this script. Needs network (run unsandboxed).
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CFG="$ROOT/.scratch/ssh_config"
+if [[ ! -f "$CFG" ]]; then
+  echo "missing $CFG (run: gh cs ssh --config -c <codespace> > .scratch/ssh_config)" >&2
+  exit 2
+fi
+HOST="$(awk '/^Host /{print $2; exit}' "$CFG")"
+REMOTE=/workspaces/lhrs
+
+if [[ "${1:-}" == "--pull" ]]; then
+  shift
+  rsync -az -e "ssh -F $CFG" "$HOST:$REMOTE/$1" "$2"
+  exit 0
+fi
+
+SYNC=1
+if [[ "${1:-}" == "--no-sync" ]]; then SYNC=0; shift; fi
+
+if [[ $SYNC == 1 ]]; then
+  rsync -az --delete \
+    --exclude '/target/' --exclude 'node_modules/' --exclude '/learnharness' \
+    --exclude '/.git/' --exclude '/.scratch/' --exclude '/out/' \
+    -e "ssh -F $CFG" "$ROOT/" "$HOST:$REMOTE/"
+fi
+
+ssh -F "$CFG" "$HOST" bash -lc "$(printf '%q' "
+set -e
+export PATH=\$HOME/.cargo/bin:/opt/node-v24.11.1-linux-x64/bin:\$PATH
+export CARGO_TERM_COLOR=never
+export RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+export CARGO_INCREMENTAL=1
+[ -e $REMOTE/learnharness ] || ln -s /workspaces/learnharness $REMOTE/learnharness
+cd $REMOTE
+if [ -f sidecar/pi-host/package.json ] && [ ! -d sidecar/pi-host/node_modules/@earendil-works ]; then (cd sidecar/pi-host && npm install --no-audit --no-fund >/dev/null 2>&1); fi
+$*
+")"
