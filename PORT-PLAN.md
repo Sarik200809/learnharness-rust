@@ -128,6 +128,10 @@ TS recovery triggers only (no startup sweep); JobsChanged emitted by lh-server
 wrappers; per-kind faux script queues; practice research/pdf unfiltered exactly
 as TS; App APIs only (lh-http routes later batch).
 
+Status: D1 done. D2 done — runner/wake/abort/recovery/dispatch in lh-server,
+FIFO-8 sidecar pool (12 node tests), probe scans, settlement split; interim
+kind runners + admission subset logged as D18/D19 (decls still hidden).
+
 **Batch E — media (G7).** After D: image snapshots make `show_image` executable
 (currently pinned-but-not-sent, D6); vision slot for attachments.
 

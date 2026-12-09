@@ -288,6 +288,11 @@ impl Summarize for PiSummarizer {
             },
             tool_execution: None,
             session_id: Some(new_id("run")),
+            // Compaction bypasses worker admission (TS
+            // `bypassWorkerRequestAdmission: true`, pi-run.ts:85;
+            // D2a protocol field).
+            worker_concurrency: None,
+            bypass_worker_admission: true,
         };
         // NO timeout: see the type doc (TS parity).
         let result = self

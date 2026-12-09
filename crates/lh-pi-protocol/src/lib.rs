@@ -137,6 +137,17 @@ pub struct AgentRunParams {
     pub tool_execution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Worker-request admission limit for this run (spec 03 §4.2, D2a):
+    /// `workerConcurrency` on the wire. `None` leaves the sidecar pool at
+    /// its current limit (process default 8); `Some` re-limits the shared
+    /// FIFO pool (increase drains, decrease never cancels admitted work).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_concurrency: Option<u32>,
+    /// Compaction and other non-worker runs set this (`bypassWorkerAdmission`)
+    /// so their model requests never queue behind the worker pool (TS:
+    /// `bypassWorkerRequestAdmission` in `subagents/pi-run.ts:85`).
+    #[serde(default)]
+    pub bypass_worker_admission: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,14 +301,24 @@ mod tests {
     fn run_params_use_camel_case() {
         let p = AgentRunParams {
             run_id: "r".into(),
-            model: ModelSpec { provider: "faux".into(), id: "faux".into(), thinking_level: None, faux: None },
+            model: ModelSpec {
+                provider: "faux".into(),
+                id: "faux".into(),
+                thinking_level: None,
+                faux: None,
+            },
             system_prompt: "s".into(),
             tools: vec![],
             messages: vec![],
             prompt: None,
-            hooks: Hooks { finish_turn: true, prepare_arguments: true },
+            hooks: Hooks {
+                finish_turn: true,
+                prepare_arguments: true,
+            },
             tool_execution: None,
             session_id: None,
+            worker_concurrency: Some(3),
+            bypass_worker_admission: true,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["runId"], "r");
@@ -305,9 +326,29 @@ mod tests {
         assert_eq!(v["hooks"]["finishTurn"], true);
         assert_eq!(v["hooks"]["prepareArguments"], true);
         assert!(v.get("prompt").is_none());
+        // D2a admission fields (fixed contract for lh-server, spec 03 §4.2).
+        assert_eq!(v["workerConcurrency"], 3);
+        assert_eq!(v["bypassWorkerAdmission"], true);
         // Older hosts that never set prepareArguments deserialize as false.
         let old: Hooks = serde_json::from_str(r#"{"finishTurn":true}"#).unwrap();
         assert!(!old.prepare_arguments);
+        // Pre-D2a payloads (no admission fields): concurrency stays unset
+        // (sidecar keeps its pool limit) and bypass reads false.
+        let legacy: AgentRunParams = serde_json::from_str(
+            r#"{"runId":"r","model":{"provider":"faux","id":"faux"},"systemPrompt":"s","tools":[],"messages":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.worker_concurrency, None);
+        assert!(!legacy.bypass_worker_admission);
+        // An unset limit is omitted on the wire; bypass always serializes.
+        let bare = AgentRunParams {
+            worker_concurrency: None,
+            bypass_worker_admission: false,
+            ..p.clone()
+        };
+        let v = serde_json::to_value(&bare).unwrap();
+        assert!(v.get("workerConcurrency").is_none());
+        assert_eq!(v["bypassWorkerAdmission"], false);
     }
 
     #[test]
@@ -327,7 +368,10 @@ mod tests {
         assert_eq!(tier.cache_write, 5.0);
 
         let v = serde_json::to_value(&info).unwrap();
-        assert_eq!(v["cost"]["tiers"][0]["inputTokensAbove"].as_f64(), Some(272_000.0));
+        assert_eq!(
+            v["cost"]["tiers"][0]["inputTokensAbove"].as_f64(),
+            Some(272_000.0)
+        );
         assert!(v["cost"].get("imageOutput").is_none());
 
         let bare: ModelInfo =

@@ -37,6 +37,9 @@ pub const DEFAULT_COMPACTION_THRESHOLD_TOKENS: u64 = 150_000;
 /// TS: `COMPACTION_THRESHOLD_FLOOR`.
 pub const COMPACTION_THRESHOLD_FLOOR: u64 = 32_000;
 
+/// TS: `FACTORY_SETTINGS.agent.workerRequestConcurrency`.
+pub const DEFAULT_WORKER_REQUEST_CONCURRENCY: u64 = 8;
+
 /// The whole settings record. TS: `UserSettings` in `src/core/settings.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -158,6 +161,39 @@ impl Settings {
             == Some(true)
     }
 
+    /// `agent.workerRequestConcurrency`: a positive safe whole number is
+    /// kept; anything else (absent, zero, negative, fractional, a string,
+    /// beyond the JS safe-integer bound) counts as absent and resolves to
+    /// the factory default 8 — never clamped. TS: `sanitizeAgent`
+    /// (`settings.ts:798-800`, invalid disk values drop) +
+    /// `resolveSettings` (`settings-resolution.ts:211`,
+    /// `?? FACTORY_SETTINGS.agent.workerRequestConcurrency`).
+    pub fn worker_request_concurrency(&self) -> u64 {
+        // Integer literals keep their exact serde form (`as_u64`/`as_i64`);
+        // float literals (`3.0`) go through f64, where the safe bound is
+        // 2^53 — `MAX_SAFE_INTEGER as f64` would round UP to 2^53 and
+        // wrongly admit it. `Number.isSafeInteger` rejects 2^53 itself.
+        const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
+        let kept = self
+            .0
+            .get("agent")
+            .and_then(|a| a.get("workerRequestConcurrency"))
+            .and_then(|v| {
+                if let Some(u) = v.as_u64() {
+                    (u > 0 && u <= crate::plugin_questions::MAX_SAFE_INTEGER).then_some(u)
+                } else if let Some(i) = v.as_i64() {
+                    (i > 0 && (i as u64) <= crate::plugin_questions::MAX_SAFE_INTEGER)
+                        .then_some(i as u64)
+                } else if let Some(f) = v.as_f64() {
+                    (f.is_finite() && f.fract() == 0.0 && f > 0.0 && f < TWO_POW_53)
+                        .then_some(f as u64)
+                } else {
+                    None
+                }
+            });
+        kept.unwrap_or(DEFAULT_WORKER_REQUEST_CONCURRENCY)
+    }
+
     pub fn compaction_threshold(&self) -> u64 {
         self.0
             .get("compaction")
@@ -256,6 +292,40 @@ mod tests {
         assert!(s.tool_enabled("pdf"));
         assert!(s.explain_mode());
         assert!(!settings(json!({"agent": {"tools": {"explain": false}}})).explain_mode());
+    }
+
+    // parity: learnharness/src/core/settings.ts:798-800 sanitizeAgent,
+    // settings-resolution.ts:211 resolveSettings (spec 03 §4.2) —
+    // tests/settings-resolution.test.ts:28-35, tests/settings.test.ts:60-64
+    #[test]
+    fn worker_request_concurrency_drops_invalid_values() {
+        let c = |v: Value| {
+            settings(json!({"agent": {"workerRequestConcurrency": v}})).worker_request_concurrency()
+        };
+        assert_eq!(c(json!(3)), 3);
+        assert_eq!(c(json!(1)), 1);
+        assert_eq!(c(json!(29)), 29);
+        // Absent and every invalid shape resolve to the factory 8.
+        assert_eq!(settings(json!({})).worker_request_concurrency(), 8);
+        assert_eq!(
+            settings(json!({"agent": {}})).worker_request_concurrency(),
+            8
+        );
+        for invalid in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("2"),
+            json!(null),
+            json!(true),
+        ] {
+            assert_eq!(c(invalid), 8);
+        }
+        assert_eq!(
+            c(json!(9_007_199_254_740_992_u64)),
+            8,
+            "MAX_SAFE_INTEGER + 1 drops"
+        );
     }
 
     // parity: learnharness/src/core/settings.ts:928-937,

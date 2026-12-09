@@ -25,6 +25,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { healEncodedArguments } from "./heal.mjs";
+import { WorkerAdmissionPool, wrapStreamFn } from "./admission.mjs";
 
 const PROTOCOL_VERSION = 1;
 
@@ -86,7 +87,12 @@ function resolveEngine(spec) {
 }
 
 // ─── agent runs ───────────────────────────────────────────────────────────
-const runs = new Map(); // runId -> Agent
+// One process-wide worker-admission pool (spec 03 §4.2, D2a; TS
+// worker-request-admission.ts). Only runs the host marks as worker runs
+// (workerConcurrency set, or bypassWorkerAdmission explicitly false) are
+// wrapped; bypass/absent runs keep the bare engine streamFn unchanged.
+const workerPool = new WorkerAdmissionPool();
+const runs = new Map(); // runId -> { agent, controller }
 
 /** message_update carries the full partial message; drop the duplicate delta event. */
 function slimEvent(event) {
@@ -97,7 +103,15 @@ function slimEvent(event) {
 }
 
 async function agentRun(p) {
+	// Re-limit the shared pool for this run; an invalid limit throws and
+	// surfaces as the run error (TS configureWorkerRequestAdmission).
+	if (p.workerConcurrency != null) workerPool.setLimit(p.workerConcurrency);
+	const runAbort = new AbortController();
 	const engine = resolveEngine(p.model);
+	const admitted =
+		!p.bypassWorkerAdmission &&
+		(p.workerConcurrency != null || p.bypassWorkerAdmission === false);
+	const streamFn = admitted ? wrapStreamFn(workerPool, engine.streamFn, runAbort.signal) : engine.streamFn;
 	const tools = (p.tools ?? []).map((t) => ({
 		name: t.name,
 		label: t.label ?? t.name,
@@ -129,7 +143,7 @@ async function agentRun(p) {
 			tools,
 			messages: p.messages ?? [],
 		},
-		streamFn: engine.streamFn,
+		streamFn,
 		sessionId: p.sessionId,
 		steeringMode: "all",
 		toolExecution: p.toolExecution ?? "parallel",
@@ -148,7 +162,7 @@ async function agentRun(p) {
 				}
 			: undefined,
 	});
-	runs.set(p.runId, agent);
+	runs.set(p.runId, { agent, controller: runAbort });
 
 	agent.subscribe((event) => {
 		notify("agent.event", { runId: p.runId, event: slimEvent(event) });
@@ -162,6 +176,9 @@ async function agentRun(p) {
 		return { messages, errorMessage: agent.state.errorMessage ?? null };
 	} finally {
 		runs.delete(p.runId);
+		// Retire the run scope (TS createWorkerRequestScope close, pi-run.ts):
+		// cancels any still-queued acquire for this run.
+		runAbort.abort();
 	}
 }
 
@@ -206,11 +223,15 @@ const methods = {
 		return agentRun(params);
 	},
 	async "agent.abort"({ runId }) {
-		runs.get(runId)?.abort();
-		return { ok: runs.has(runId) };
+		const entry = runs.get(runId);
+		// Cancel queued worker acquires first (the per-run signal the
+		// admitted streamFn composes), then abort the Agent itself.
+		entry?.controller.abort();
+		entry?.agent.abort();
+		return { ok: !!entry };
 	},
 	async "agent.steer"({ runId, message }) {
-		const agent = runs.get(runId);
+		const agent = runs.get(runId)?.agent;
 		if (!agent) return { ok: false };
 		agent.steer(message);
 		return { ok: true };

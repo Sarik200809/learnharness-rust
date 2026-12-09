@@ -7,7 +7,7 @@
 //! parity: learnharness/src/agent/teacher-agent.ts:335 (send_to_user)
 //! parity: learnharness/src/agent/tools.ts:421 (explain switch)
 
-use lh_agent::{AgentKind, ToolSettings, tool_decls};
+use lh_agent::{tool_decls, AgentKind, ToolSettings};
 use serde_json::Value;
 
 /// In the TS registry, not executable here yet: spec/parity-deviations.md D6.
@@ -37,6 +37,7 @@ fn tool_decls_match_the_ts_app() {
         let settings = ToolSettings {
             explain: case["explain"] == true,
             claude_family: case["claudeFamily"] == true,
+            ..Default::default()
         };
         let expected: Vec<String> = case["tools"]
             .as_array()

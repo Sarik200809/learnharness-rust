@@ -45,6 +45,7 @@ async fn app_with(
         auth_file: dir.path().join("auth.json"),
         sidecar: SidecarConfig::discover(),
         faux_scripts: Some(Arc::new(Mutex::new(VecDeque::from(scripts)))),
+        job_faux_scripts: None,
         enable_compaction,
     };
     (App::start(config).await.expect("start"), dir, data_dir)

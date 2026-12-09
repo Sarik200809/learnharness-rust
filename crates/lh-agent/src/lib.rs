@@ -68,10 +68,34 @@ pub fn agent_kind_for(practice: bool, messages: &[Value]) -> AgentKind {
     AgentKind::Prober
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ToolSettings {
     pub explain: bool,
     pub claude_family: bool,
+    /// Job-tool toggles (`agent.tools.<name>`; absent = enabled). TS:
+    /// `TOGGLEABLE_TOOLS` + `filterEnabledTools`
+    /// (`src/core/pending.ts:87,106-114`); applied to the prober/teacher
+    /// registries only — practice stays unfiltered
+    /// (`src/agent/tools/practice.ts:201-218`).
+    pub research: bool,
+    pub demo: bool,
+    pub visual: bool,
+    pub pdf: bool,
+}
+
+impl Default for ToolSettings {
+    /// Absent settings keys resolve enabled for the job toggles
+    /// (`filterEnabledTools`: only an explicit `false` drops a tool).
+    fn default() -> Self {
+        Self {
+            explain: false,
+            claude_family: false,
+            research: true,
+            demo: true,
+            visual: true,
+            pdf: true,
+        }
+    }
 }
 
 const BASE_PROMPT: &str = include_str!("../prompts/system-prompt.md");
@@ -1508,7 +1532,8 @@ mod tests {
                 AgentKind::Teacher,
                 &ToolSettings {
                     explain: true,
-                    claude_family: false
+                    claude_family: false,
+                    ..Default::default()
                 }
             )
             .iter()

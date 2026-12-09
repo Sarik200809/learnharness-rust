@@ -1,6 +1,6 @@
 //! [`App`]: the in-process LearnHarness service.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -43,6 +43,13 @@ pub struct AppConfig {
     /// Test seam: when set, every turn uses Pi's faux provider with the next
     /// script from this queue instead of the configured model.
     pub faux_scripts: Option<Arc<Mutex<std::collections::VecDeque<FauxScript>>>>,
+    /// Test seam (D2): per-job-kind faux script queues for background
+    /// sub-agent runs, keyed by kind string (`"research"`, `"pdf"`, …).
+    /// A job run pops the front script of its kind's queue first
+    /// (mirrors TS's per-kind `researchModelOverride` etc.
+    /// test seams, runner.ts:63-66); `None` (production) resolves
+    /// engines from settings.
+    pub job_faux_scripts: Option<Arc<Mutex<HashMap<String, VecDeque<FauxScript>>>>>,
     /// The compaction master switch (default `true`). Mirrors TS's
     /// `NODE_ENV !== "test"` service skip: production gate/kick are
     /// inert while it is `false`, but an *injected* summarizer still
@@ -62,6 +69,7 @@ impl AppConfig {
             auth_file: paths.auth_file,
             sidecar: SidecarConfig::discover(),
             faux_scripts: None,
+            job_faux_scripts: None,
             enable_compaction: true,
         }
     }
@@ -95,6 +103,13 @@ pub enum AppEvent {
     CompactionChanged {
         chat_id: String,
         running: bool,
+    },
+    /// A background job record changed (create/update/delete through
+    /// the `lh-server` job wrappers). TS: `jobs-changed {chatId}`,
+    /// emitted post-write (`src/server/jobs.ts`, jobs store law,
+    /// spec 03 §4.1).
+    JobsChanged {
+        chat_id: String,
     },
 }
 
@@ -145,6 +160,19 @@ pub(crate) struct Inner {
     /// but an injected override still runs with the switch off
     /// (the B2 injected-bypass law).
     pub compaction_summarizer_injected: Mutex<bool>,
+    /// Background job records (`<data>/jobs/*.json`). All writes go
+    /// through the wrappers in `crate::jobs` (which emit
+    /// `JobsChanged`) — never bare store calls outside that module.
+    pub jobs: lh_store::JobStore,
+    /// Live job-run registry: job_id → {run_id, cancellation}. TS:
+    /// `__lhJobAborts` (aborts.ts); `isJobLive` reads this map.
+    pub job_runs: Mutex<HashMap<String, crate::jobs::JobRunEntry>>,
+    /// Wake-pipeline registry (TS `__lhWakePipeline`, jobs.ts:144-149):
+    /// steer queues, live agents, pump flags, failed handoffs.
+    pub wake: Mutex<crate::jobs::WakeStateInner>,
+    /// Wake-turn seam: production is `turn::start_wake_turn`;
+    /// `set_wake_runner` injects a scripted runner in tests.
+    pub wake_runner: Mutex<Option<Arc<dyn crate::jobs::WakeRunner>>>,
 }
 
 /// The LearnHarness service. Clone freely.
@@ -196,6 +224,7 @@ impl App {
                 pi.clone(),
                 config.faux_scripts.clone(),
             ));
+        let jobs = lh_store::JobStore::new(&config.data_dir);
         Ok(App {
             inner: Arc::new(Inner {
                 config,
@@ -210,6 +239,10 @@ impl App {
                 compactions: Mutex::new(HashMap::new()),
                 compaction_summarizer: Mutex::new(Some(production_summarizer)),
                 compaction_summarizer_injected: Mutex::new(false),
+                jobs,
+                job_runs: Mutex::new(HashMap::new()),
+                wake: Mutex::new(crate::jobs::WakeStateInner::default()),
+                wake_runner: Mutex::new(None),
             }),
         })
     }
@@ -322,13 +355,19 @@ impl App {
     }
 
     pub fn delete_chat(&self, chat_id: &str) -> Result<(), AppError> {
-        if self.is_running(chat_id) {
+        // Refused while a turn or a live job owns the chat (TS session
+        // deletion law, spec 03 §4.4): deleting discards the session's
+        // delivery obligations and job files, and never wakes a
+        // deleted chat.
+        if self.is_running(chat_id) || crate::jobs::any_live_job_for_chat(self, chat_id) {
             return Err(AppError::Busy);
         }
+        crate::jobs::discard_chat_deliveries(self, chat_id);
         self.inner.chats.delete(chat_id).map_err(|e| match e {
             lh_store::StoreError::NotFound(_) => AppError::NotFound,
             e => AppError::Store(e.to_string()),
         })?;
+        self.job_delete_for_chat(chat_id);
         self.emit(AppEvent::ChatsChanged);
         Ok(())
     }

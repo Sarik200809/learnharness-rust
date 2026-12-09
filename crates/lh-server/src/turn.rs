@@ -35,6 +35,10 @@ pub(crate) enum TurnInput {
     Prompt(Vec<Value>),
     /// Continue from saved history (after answers, or retry).
     Continue,
+    /// Wake-pipeline steer markers (already saved write-ahead by
+    /// `start_wake_turn`). TS `SteerInput` (`input-events.ts`):
+    /// `steers {steers}` is the server-originated composition.
+    Steers(Vec<Value>),
 }
 
 pub(crate) async fn create_chat(
@@ -443,6 +447,23 @@ struct TurnHandler {
 #[async_trait]
 impl RunHandler for TurnHandler {
     async fn execute_tool(&self, p: ToolExecuteParams) -> ToolResult {
+        // Job dispatch intercept (D2): research/pdf/demo/visual create
+        // a job and spawn its runner instead of executing inline.
+        // TS: `jobTools` registered in every phase registry
+        // (tools.ts / practice.ts) over the same execute seam.
+        if matches!(p.tool_name.as_str(), "research" | "pdf" | "demo" | "visual") {
+            let result = crate::jobs::dispatch_job_tool(
+                &self.app,
+                &self.chat_id,
+                &p.tool_call_id,
+                &p.tool_name,
+                &p.args,
+            );
+            self.app.emit(AppEvent::Updated {
+                chat_id: self.chat_id.clone(),
+            });
+            return result;
+        }
         let result = {
             let mut ctx = self.ctx.lock().unwrap();
             let r = lh_agent::execute_tool(&p.tool_name, &p.tool_call_id, &p.args, &mut ctx);
@@ -615,17 +636,49 @@ pub(crate) fn spawn_turn(app: App, chat_id: String, input: TurnInput) {
         app.emit(AppEvent::TurnStarted {
             chat_id: chat_id.clone(),
         });
-        let outcome = run_turn(&app, &chat_id, input).await;
-        let (error, handoff) = match outcome {
-            Ok(handoff) => (None, handoff),
-            Err(e) => (Some(e.to_string()), false),
+        let outcome = match run_turn(&app, &chat_id, input).await {
+            Ok(outcome) => outcome,
+            Err(e) => RunOutcome {
+                // Pre-run failure (no agent registered): reconcile
+                // against actual durability, TS `onSettleFailure`.
+                persisted: app
+                    .load_chat(&chat_id)
+                    .map(|r| r.messages().to_vec())
+                    .unwrap_or_default(),
+                probe_done: false,
+                run_error: Some(e.to_string()),
+                settle_failed: true,
+            },
         };
+        // TS `onFinish` tail order (chat-handler.ts:921-965, spec 03
+        // §1.6): releaseOwnership -> unregisterLiveAgent -> settleSteers
+        // -> reconcileUserSteers -> kickCompaction. The run id is
+        // captured before release clears it (settle identity law).
+        let run_id = app
+            .inner
+            .runtime
+            .lock()
+            .unwrap()
+            .get(&chat_id)
+            .and_then(|s| s.run_id.clone());
+        let error = outcome.run_error.clone();
         release(&app, &chat_id, error.clone());
+        if let Some(run_id) = &run_id {
+            crate::jobs::unregister_live_agent(&app, &chat_id, run_id);
+        }
+        crate::jobs::settle_steers(
+            &app,
+            &chat_id,
+            &outcome.persisted,
+            outcome.settle_failed,
+            run_id.as_deref(),
+        );
+        crate::jobs::reconcile_user_steers(&app, &chat_id, &outcome.persisted);
         // THE SETTLE KICK (TS chat-handler.ts:942-965, spec 03 §1.6):
-        // after release, before TurnSettled — if the projection is
-        // over threshold the summary starts NOW in the background.
-        // Never awaited; deps are built fresh (record + settings
-        // re-read) inside the builder.
+        // after release + steer settlement, before TurnSettled — if
+        // the projection is over threshold the summary starts NOW in
+        // the background. Never awaited; deps are built fresh
+        // (record + settings re-read) inside the builder.
         app.kick_compaction(&chat_id, |app, chat_id| {
             crate::compaction::build_compaction_deps(app, chat_id, None)
         });
@@ -634,37 +687,130 @@ pub(crate) fn spawn_turn(app: App, chat_id: String, input: TurnInput) {
             error,
         });
         app.emit(AppEvent::ChatsChanged);
-        // A successful probe_done hands off to the teacher in a fresh turn.
-        if handoff {
-            if let Err(e) = start_handoff(&app, &chat_id).await {
-                tracing::warn!(%chat_id, "probe handoff failed: {e}");
-            }
+        // A successful probe_done hands off through the wake pipeline
+        // (TS: `deliverJobResult(buildProbeHandoffSteer(...))` — the
+        // pump's idle wake starts the teacher's run; probe markers
+        // never ride a live run).
+        if outcome.probe_done {
+            crate::jobs::deliver(&app, lh_core::jobs::build_probe_handoff_steer(&chat_id));
         }
     });
 }
 
-async fn start_handoff(app: &App, chat_id: &str) -> Result<(), AppError> {
+/// Wake-turn admission (the pump's idle vehicle). TS: the `steers`
+/// composition in `handleChatInput` (chat-handler.ts admission steps
+/// 6-8, 15-18): peek-load -> filter delivered -> model/key/background
+/// gates -> compaction ensure -> chat_lock claim -> append+save
+/// write-ahead -> noteSteersDurable -> spawn. Returns the HTTP-ish
+/// wake status the pump maps: busy = Conflict (409), background off =
+/// Forbidden (403), model/key/save failure = Failed (503/500).
+pub(crate) async fn start_wake_turn(
+    app: &App,
+    chat_id: &str,
+    steers: Vec<Value>,
+) -> crate::jobs::WakeStatus {
+    use crate::jobs::WakeStatus;
+    let peek = match app.load_chat(chat_id) {
+        Ok(record) => record,
+        Err(_) => return WakeStatus::Failed,
+    };
+    let undelivered = |messages: &[Value], candidates: &[Value]| -> Vec<Value> {
+        candidates
+            .iter()
+            .filter(|s| {
+                s.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !lh_core::jobs::steer_delivered(messages, id))
+            })
+            .cloned()
+            .collect()
+    };
+    let pending = undelivered(peek.messages(), &steers);
+    if pending.is_empty() {
+        return WakeStatus::Accepted;
+    }
+    if !crate::jobs::background_allowed(app, chat_id) {
+        return WakeStatus::Forbidden;
+    }
+    let spec = match resolve_model(app, Some(&peek)) {
+        Ok(spec) => spec,
+        Err(_) => return WakeStatus::Failed,
+    };
+    if !crate::jobs::provider_key_present(app, &spec.provider) {
+        return WakeStatus::Failed;
+    }
+    // Compaction gate over the prospective list (saved + steers).
+    let mut projected = peek.messages().to_vec();
+    projected.extend(pending.iter().cloned());
+    if let Some(deps) = crate::compaction::build_compaction_deps(app, chat_id, Some(projected)) {
+        app.ensure_compacted(deps, chat_id).await;
+    }
     let lock = app.chat_lock(chat_id);
     let _g = lock.lock().await;
-    claim(app, chat_id)?;
-    let mut record = app.load_chat(chat_id)?;
-    let marker = lh_agent::probe_handoff_message(format!("steer_probe_{chat_id}"), now_ms());
-    record.messages_mut().push(marker.clone());
-    record.touch(now_iso());
-    if let Err(e) = save(app, &record) {
-        release(app, chat_id, None);
-        return Err(e);
+    if let Err(e) = claim(app, chat_id) {
+        return if matches!(e, AppError::Busy) {
+            WakeStatus::Conflict
+        } else {
+            WakeStatus::Failed
+        };
     }
-    spawn_turn(
-        app.clone(),
-        chat_id.to_string(),
-        TurnInput::Prompt(vec![marker]),
-    );
-    Ok(())
+    let prepared = (|| {
+        let mut record = app.load_chat(chat_id)?;
+        resolve_model(app, Some(&record))?;
+        let pending = undelivered(record.messages(), &pending);
+        if pending.is_empty() {
+            return Ok::<Option<Vec<Value>>, AppError>(None);
+        }
+        record.messages_mut().extend(pending.iter().cloned());
+        record.touch(now_iso());
+        save(app, &record)?;
+        // Write-ahead durability for the wake cargo (jobs.ts pump
+        // completion law; also called at settlement).
+        crate::jobs::note_steers_durable(app, chat_id, record.messages());
+        Ok(Some(pending))
+    })();
+    match prepared {
+        Ok(Some(pending)) => {
+            spawn_turn(app.clone(), chat_id.to_string(), TurnInput::Steers(pending));
+            WakeStatus::Accepted
+        }
+        Ok(None) => {
+            release(app, chat_id, None);
+            WakeStatus::Accepted
+        }
+        Err(_) => {
+            release(app, chat_id, None);
+            WakeStatus::Failed
+        }
+    }
 }
 
-/// Returns `Ok(true)` when the run concluded the probe (teacher handoff owed).
-async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, AppError> {
+/// Settlement outcome handed to `spawn_turn`'s tail. TS splits this
+/// across `onFinish` (persisted) and `onSettleFailure` (chat-handler.ts:
+/// 862-876, 877-966): `settle_failed` selects the failed-settlement
+/// steer reconciliation; `probe_done` means the run concluded the
+/// prober cleanly (handoff owed via the wake pipeline).
+struct RunOutcome {
+    persisted: Vec<Value>,
+    probe_done: bool,
+    run_error: Option<String>,
+    settle_failed: bool,
+}
+
+async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutcome, AppError> {
+    // Live-registration shape (TS chat-handler.ts:826-827):
+    // allowDeferred is false for steers/continue; a steers wake marks
+    // its cargo's wake agent by steer id.
+    let allow_deferred = !matches!(input, TurnInput::Steers(_) | TurnInput::Continue);
+    let wake_steer_ids: Option<HashSet<String>> = match &input {
+        TurnInput::Steers(msgs) => Some(
+            msgs.iter()
+                .filter_map(|m| m.get("id").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect(),
+        ),
+        _ => None,
+    };
     let record = app.load_chat(chat_id)?;
     let model = next_model(app, &record)?;
     // Money channel: one usage-log id per run, minted pre-run, TS shape
@@ -676,7 +822,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
 
     // History handed to Pi, and the input messages (already saved write-ahead).
     let (mut history, prompt) = match input {
-        TurnInput::Prompt(msgs) => {
+        TurnInput::Prompt(msgs) | TurnInput::Steers(msgs) => {
             let n = all.len().saturating_sub(msgs.len());
             (all[..n].to_vec(), Some(msgs))
         }
@@ -697,6 +843,16 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
         explain: settings.explain_mode(),
         claude_family: model.provider == "claude-code"
             || model.id.to_lowercase().contains("claude"),
+        // Job toggles from settings (absent = enabled). TS:
+        // `filterEnabledTools` over `agent.tools` (pending.ts:106-114);
+        // `Settings::tool_enabled` is the same law (only explicit
+        // `false` disables). Decls for these tools remain hidden this
+        // wave (`NOT_YET_EXECUTABLE`), so the dispatch intercept is
+        // test/recovery-reached only.
+        research: settings.tool_enabled("research"),
+        demo: settings.tool_enabled("demo"),
+        visual: settings.tool_enabled("visual"),
+        pdf: settings.tool_enabled("pdf"),
     };
     // Prompt composition (A4/A5): prompt-override switches from
     // settings, overrides under `<data_dir>/prompts`, and the
@@ -741,6 +897,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
         steps: Mutex::new(vec![]),
     });
     let passed_len = history.len() + prompt.as_ref().map(Vec::len).unwrap_or(0);
+    let live_run_id = run_id.clone();
     let params = AgentRunParams {
         run_id,
         model,
@@ -754,14 +911,27 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
         },
         tool_execution: Some("parallel".into()),
         session_id: Some(chat_id.to_string()),
+        // Teacher/prober/practice turns are not worker runs: no
+        // admission wrapper (D2a protocol; TS wraps only worker runs).
+        worker_concurrency: None,
+        bypass_worker_admission: false,
     };
+    // Register the live agent BEFORE the run (TS chat-handler.ts:826):
+    // pending registry markers steer into this run's first boundary.
+    crate::jobs::register_live_agent(
+        app,
+        chat_id,
+        &live_run_id,
+        allow_deferred,
+        wake_steer_ids.as_ref(),
+    );
     let result = app.inner.pi.run_agent(params, handler.clone()).await;
 
     // ── settlement ──
     let lock = app.chat_lock(chat_id);
     let _g = lock.lock().await;
     let mut record = app.load_chat(chat_id)?;
-    let (new_messages, error) = match result {
+    let (new_messages, error, pi_threw) = match result {
         Ok(r) => {
             let new: Vec<Value> = r.messages.into_iter().skip(passed_len).collect();
             let failed = new
@@ -780,9 +950,10 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
             (
                 new,
                 failed.or(r.error_message.filter(|e| !e.is_empty() && e != "aborted")),
+                false,
             )
         }
-        Err(e) => (vec![], Some(e.to_string())),
+        Err(e) => (vec![], Some(AppError::Pi(e.to_string()).to_string()), true),
     };
     let posed = handler.posed.lock().unwrap().clone();
     let mut first_assistant_id: Option<String> = None;
@@ -828,25 +999,56 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
         }
     }
     record.touch(now_iso());
-    save(app, &record)?;
+    // TS `onFinish` order (chat-handler.ts:884-885, spec 03 §1.6):
+    // persistTurn -> noteSteersDurable -> usage append. A save failure
+    // is the `onSettleFailure` shape: reconcile steers against actual
+    // durability (reloaded record), never replay input.
+    let mut settle_failed = pi_threw;
+    let mut run_error = error;
+    let persisted: Vec<Value> = match save(app, &record) {
+        Ok(()) => {
+            let persisted = record.messages().to_vec();
+            crate::jobs::note_steers_durable(app, chat_id, &persisted);
+            persisted
+        }
+        Err(e) => {
+            settle_failed = true;
+            if run_error.is_none() {
+                run_error = Some(e.to_string());
+            }
+            app.load_chat(chat_id)
+                .map(|r| r.messages().to_vec())
+                .unwrap_or_default()
+        }
+    };
     // Usage-log append (idempotent per turn id), after the canonical
     // save and regardless of run error — TS `onFinish`
     // (chat-handler.ts:884-898): aborted steps were never collected,
     // earlier completed steps still append.
-    let steps = std::mem::take(&mut *handler.steps.lock().unwrap());
-    if let Some(entry) = turn_usage_entry(
-        &turn_usage_id,
-        &model_stamp,
-        steps,
-        first_assistant_id.as_deref(),
-        now_iso(),
-    ) {
-        append_turn_usage_entry(&app.inner.chats, chat_id, entry)?;
+    if !settle_failed || !pi_threw {
+        let steps = std::mem::take(&mut *handler.steps.lock().unwrap());
+        if let Some(entry) = turn_usage_entry(
+            &turn_usage_id,
+            &model_stamp,
+            steps,
+            first_assistant_id.as_deref(),
+            now_iso(),
+        ) {
+            if let Err(e) = append_turn_usage_entry(&app.inner.chats, chat_id, entry) {
+                settle_failed = true;
+                if run_error.is_none() {
+                    run_error = Some(e.to_string());
+                }
+            }
+        }
     }
-    if let Some(e) = error {
-        return Err(AppError::Pi(e));
-    }
-    Ok(probe_done && kind == AgentKind::Prober)
+    let handoff = run_error.is_none() && !settle_failed && probe_done && kind == AgentKind::Prober;
+    Ok(RunOutcome {
+        persisted,
+        probe_done: handoff,
+        run_error,
+        settle_failed,
+    })
 }
 
 fn dirs_home() -> std::path::PathBuf {

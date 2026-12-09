@@ -72,6 +72,8 @@ async fn runs_a_scripted_turn_with_a_tool_call() {
         hooks: Hooks { finish_turn: true, prepare_arguments: false },
         tool_execution: None,
         session_id: None,
+        worker_concurrency: None,
+        bypass_worker_admission: false,
     };
     let result = client.run_agent(params, rec.clone()).await.expect("run");
     let roles: Vec<_> = result.messages.iter().map(|m| m["role"].as_str().unwrap().to_string()).collect();
@@ -112,6 +114,8 @@ async fn string_encoded_enum_arg_heals_before_validation() {
         hooks: Hooks { finish_turn: true, prepare_arguments: true },
         tool_execution: None,
         session_id: None,
+        worker_concurrency: None,
+        bypass_worker_admission: false,
     };
     let result = client.run_agent(params, rec.clone()).await.expect("run");
     let roles: Vec<_> = result.messages.iter().map(|m| m["role"].as_str().unwrap().to_string()).collect();

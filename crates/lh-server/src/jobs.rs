@@ -1,0 +1,2703 @@
+//! Background jobs: the runner, the wake pipeline, abort/recovery and
+//! tool dispatch. TS: `src/server/jobs.ts` (wake pipeline),
+//! `src/agent/subagents/runner.ts` (`createJobRunner`), `src/agent/tools/jobs.ts`
+//! (dispatch/admission/acks), `src/agent/subagents/pi-run.ts` (usage fold),
+//! `src/agent/subagents/aborts.ts` (live registry). Spec 03 §4, design D2.
+//!
+//! INTERIM (D2, documented deviations — decls for these tools stay
+//! `NOT_YET_EXECUTABLE` in `lh-agent` this wave, so production models
+//! cannot dispatch them; the paths below are reached by tests and by
+//! crash-recovery of seeded jobs):
+//! - The research kind runner runs the sub-agent loop with `tools: []`
+//!   and takes the final text as the brief (`parse_sources` over it).
+//!   TS's researcher carries web tools; D3 replaces the tool set.
+//! - The pdf/demo/visual kind runners likewise run `tools: []` and
+//!   shape the result from the final text (empty text yields the TS
+//!   failure shapes, delivered as failure steers — never a fabricated
+//!   artifact). D4/D5 replace these loops.
+//! - Visual/pdf admission is a subset (D4): both-set rejection and
+//!   regular-file + image extension/size checks; PDF page-count checks
+//!   wait for the PDF reader.
+//!
+//! D2a contract: job runs set `AgentRunParams.worker_concurrency`
+//! (fresh settings value) and `bypass_worker_admission: false`;
+//! teacher turns set `None`/`false`; the compaction summarizer sets
+//! `bypass_worker_admission: true`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use lh_core::ids::{new_id, now_ms};
+use lh_core::jobs::{
+    accumulate_job_usage, build_abort_steer, build_job_failure_steer, build_probe_handoff_steer,
+    build_subagent_steer, is_builtin_job_kind, is_subagent_failure, pi_usage_to_step,
+    steer_delivered, CreateJobInit, JobRecord, JobUsage,
+};
+use lh_core::messages;
+use lh_core::settings::Settings;
+use lh_pi_client::RunHandler;
+use lh_pi_protocol::{AgentRunParams, FauxScript, Hooks, ModelSpec, ToolExecuteParams, ToolResult};
+use serde_json::{json, Map, Value};
+use tokio_util::sync::CancellationToken;
+
+use crate::app::{App, AppError, AppEvent};
+
+// ─── constants (TS) ─────────────────────────────────────────────────────────
+
+const POLL_MS: u64 = 400;
+const GRACE_MS: u64 = 750;
+const RETRY_BACKOFF_MS: [u64; 4] = [500, 1000, 2000, 5000];
+const SWEEP_THROTTLE_MS: i64 = 30_000;
+const MAX_LEARNER_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+
+const RESEARCH_ACK: &str = "This call is fire-and-forget: continue your turn and keep teaching — do not wait, poll, or mention waiting. The researched brief arrives as a new message when ready and the lesson resumes from it; cite its sources when you use them.";
+const DEMO_ACK: &str = "This call is fire-and-forget: continue your turn and keep teaching — do not wait, poll, or mention waiting. The tested demo arrives as a new message when ready and is rendered in the lesson; teach with it then.";
+const VISUAL_ACK: &str = "This call is fire-and-forget: continue your turn and keep teaching — do not wait, poll, or mention waiting. The verified figure arrives as a new message when ready and is rendered in the lesson; reference it then.";
+const PDF_ACK: &str = "This call is fire-and-forget: continue your turn and keep teaching — do not wait, poll, or mention waiting. The document brief arrives as a new message when ready; weave it into the lesson and cite its pages.";
+
+fn ack_for(kind: &str) -> &'static str {
+    match kind {
+        "research" => RESEARCH_ACK,
+        "demo" => DEMO_ACK,
+        "visual" => VISUAL_ACK,
+        _ => PDF_ACK,
+    }
+}
+
+// parity: learnharness/src/core/settings.ts:121-127 — spec 03 §4.2
+const MODELS_NOT_CONFIGURED_ERROR: &str = "No model configured — set up your models first";
+
+// ─── registry types ─────────────────────────────────────────────────────────
+
+pub(crate) struct JobRunEntry {
+    pub run_id: String,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Default)]
+pub(crate) struct SteerFlags {
+    pub waking: bool,
+    pub deferred: bool,
+    pub handed_to: Option<String>,
+    pub wake_run_id: Option<String>,
+}
+
+pub(crate) struct QueuedSteer {
+    pub steer: Value,
+    pub flags: Mutex<SteerFlags>,
+}
+
+impl QueuedSteer {
+    fn new(steer: Value) -> Self {
+        Self {
+            steer,
+            flags: Mutex::new(SteerFlags::default()),
+        }
+    }
+    pub(crate) fn id(&self) -> &str {
+        self.steer
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+    fn custom_type(&self) -> &str {
+        self.steer
+            .get("customType")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WakeStateInner {
+    pub queues: HashMap<String, Vec<Arc<QueuedSteer>>>,
+    pub user_steers: HashMap<String, Vec<Value>>,
+    pub live_agents: HashMap<String, String>,
+    pub pumping: HashSet<String>,
+    pub failed_handoffs: HashSet<String>,
+    pub automatic_deferred: HashSet<String>,
+    pub last_sweep_ms: i64,
+}
+
+/// Outcome of a wake-turn admission. TS maps these to HTTP 200/403/409
+/// (jobs.ts pump); `Failed` is any other non-200 (503/500/throw).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeStatus {
+    Accepted,
+    Forbidden,
+    Conflict,
+    Failed,
+}
+
+/// The wake-turn seam: production is `turn::start_wake_turn`; tests
+/// inject a scripted runner. TS: `TurnRunner` (jobs.ts:84).
+#[async_trait]
+pub trait WakeRunner: Send + Sync {
+    async fn run_wake(&self, app: App, chat_id: &str, steers: Vec<Value>) -> WakeStatus;
+}
+
+pub struct ProductionWakeRunner;
+
+#[async_trait]
+impl WakeRunner for ProductionWakeRunner {
+    async fn run_wake(&self, app: App, chat_id: &str, steers: Vec<Value>) -> WakeStatus {
+        crate::turn::start_wake_turn(&app, chat_id, steers).await
+    }
+}
+
+/// Result of `abort_job` (TS `AbortOutcome`, jobs.ts:441-444).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbortJobOutcome {
+    Done,
+    NotFound,
+    NotRunning,
+}
+
+/// One running job joined for the activity dock. TS `ActivityJob`
+/// (observability.ts:52-56): the record plus cost/title/context limit.
+#[derive(Debug, Clone)]
+pub struct ActivityJob {
+    pub job: JobRecord,
+    pub cost_usd: Option<f64>,
+    pub title: String,
+    pub context_limit: Option<u64>,
+}
+
+// ─── small helpers ──────────────────────────────────────────────────────────
+
+fn patch(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
+    let mut m = Map::new();
+    for (k, v) in pairs {
+        m.insert(k.to_string(), v);
+    }
+    m
+}
+
+fn job_id_of(steer: &Value) -> Option<String> {
+    steer
+        .get("details")
+        .and_then(|d| d.get("jobId"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn chat_id_of(app: &App, steer: &Value) -> String {
+    if steer.get("customType").and_then(Value::as_str) == Some("probe-handoff") {
+        if let Some(c) = steer
+            .get("details")
+            .and_then(|d| d.get("chatId"))
+            .and_then(Value::as_str)
+        {
+            return c.to_string();
+        }
+    }
+    if let Some(job_id) = job_id_of(steer) {
+        if let Some(job) = app.inner.jobs.get_job(&job_id) {
+            return job.chat_id().to_string();
+        }
+    }
+    steer
+        .get("details")
+        .and_then(|d| d.get("chatId"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+pub(crate) fn is_job_live(app: &App, job_id: &str) -> bool {
+    // parity: learnharness/src/agent/subagents/aborts.ts:47-49
+    app.inner.job_runs.lock().unwrap().contains_key(job_id)
+}
+
+pub(crate) fn any_live_job_for_chat(app: &App, chat_id: &str) -> bool {
+    let runs = app.inner.job_runs.lock().unwrap();
+    runs.keys().any(|job_id| {
+        app.inner
+            .jobs
+            .get_job(job_id)
+            .is_some_and(|j| j.chat_id() == chat_id)
+    })
+}
+
+fn still_running(app: &App, job_id: &str) -> bool {
+    app.inner
+        .jobs
+        .get_job(job_id)
+        .is_some_and(|j| j.status() == "running")
+}
+
+/// Subscription providers have no background consent in this build
+/// (delegated D2 default: `background_allowed = false` until the
+/// subscription cycle ports). TS: `isSubscriptionProvider`
+/// (subscription-connections.ts:5) — `chatgpt` plus the native
+/// logical ids (`github-copilot-subscription`, `xai-subscription`,
+/// contracts/subscriptions.ts:8-9); every other provider is allowed.
+pub(crate) fn is_subscription_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        "chatgpt" | "github-copilot-subscription" | "xai-subscription"
+    )
+}
+
+fn conversation_provider(app: &App, record: &lh_core::chat::ChatRecord) -> Option<String> {
+    if let Some((provider, _)) = record.model_override() {
+        return Some(provider);
+    }
+    let settings = app.inner.settings.load().unwrap_or_default();
+    settings.model_slot("strong").map(|s| s.provider)
+}
+
+/// TS `connectionBackgroundAllowed` narrowed by the D2 delegation:
+/// subscription providers → false, all others → true.
+pub(crate) fn background_allowed(app: &App, chat_id: &str) -> bool {
+    let Ok(record) = app.load_chat(chat_id) else {
+        return false;
+    };
+    match conversation_provider(app, &record) {
+        Some(p) => !is_subscription_provider(&p),
+        None => true,
+    }
+}
+
+fn automatic_follow_up_allowed(app: &App, chat_id: &str, run_id: Option<&str>) -> bool {
+    if let Some(run_id) = run_id {
+        if app
+            .inner
+            .wake
+            .lock()
+            .unwrap()
+            .automatic_deferred
+            .contains(run_id)
+        {
+            return false;
+        }
+    }
+    background_allowed(app, chat_id)
+}
+
+// ─── store wrappers (the ONLY job-record writers; JobsChanged) ─────────────
+
+impl App {
+    pub(crate) fn job_create(&self, init: CreateJobInit) -> Result<JobRecord, AppError> {
+        let chat_id = init.chat_id.clone();
+        let record = self
+            .inner
+            .jobs
+            .create_job(init)
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        self.emit(AppEvent::JobsChanged { chat_id });
+        Ok(record)
+    }
+
+    pub(crate) fn job_update(&self, id: &str, patch: &Map<String, Value>) -> Option<JobRecord> {
+        match self.inner.jobs.update_job(id, patch) {
+            Ok(Some(record)) => {
+                let chat_id = record.chat_id().to_string();
+                self.emit(AppEvent::JobsChanged { chat_id });
+                Some(record)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!(job_id = id, error = %e, "job update failed");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn job_delete_for_chat(&self, chat_id: &str) -> usize {
+        let removed = self.inner.jobs.delete_jobs_for_chat(chat_id);
+        if removed > 0 {
+            self.emit(AppEvent::JobsChanged {
+                chat_id: chat_id.to_string(),
+            });
+        }
+        removed
+    }
+
+    /// Inject the wake-turn runner (tests). `None` restores production.
+    pub fn set_wake_runner(&self, runner: Option<Arc<dyn WakeRunner>>) {
+        *self.inner.wake_runner.lock().unwrap() = runner;
+    }
+
+    pub(crate) fn wake_runner(&self) -> Arc<dyn WakeRunner> {
+        self.inner
+            .wake_runner
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Arc::new(ProductionWakeRunner))
+    }
+}
+
+// ─── provider keys / engine resolution ──────────────────────────────────────
+
+/// TS `AUTH_PROVIDER_KEYS` (core/auth-keys.ts:108-145): (provider id,
+/// env var, legacy env var, label).
+const AUTH_PROVIDER_KEYS: &[(&str, &str, Option<&str>, &str)] = &[
+    ("ant-ling", "ANT_LING_API_KEY", None, "Ant Ling"),
+    ("anthropic", "ANTHROPIC_API_KEY", None, "Anthropic"),
+    ("baseten", "BASETEN_API_KEY", None, "Baseten"),
+    ("cerebras", "CEREBRAS_API_KEY", None, "Cerebras"),
+    ("deepseek", "DEEPSEEK_API_KEY", None, "DeepSeek"),
+    ("fireworks", "FIREWORKS_API_KEY", None, "Fireworks"),
+    ("google", "GEMINI_API_KEY", None, "Google"),
+    ("groq", "GROQ_API_KEY", None, "Groq"),
+    ("huggingface", "HF_TOKEN", None, "Hugging Face"),
+    ("kimi-coding", "KIMI_API_KEY", None, "Kimi For Coding"),
+    ("meta", "META_API_KEY", None, "Meta"),
+    ("minimax", "MINIMAX_API_KEY", None, "MiniMax"),
+    ("minimax-cn", "MINIMAX_CN_API_KEY", None, "MiniMax CN"),
+    ("mistral", "MISTRAL_API_KEY", None, "Mistral"),
+    ("moonshotai", "MOONSHOT_API_KEY", None, "Moonshot AI"),
+    ("moonshotai-cn", "MOONSHOT_API_KEY", None, "Moonshot AI CN"),
+    ("nvidia", "NVIDIA_API_KEY", None, "NVIDIA"),
+    ("openai", "OPENAI_API_KEY", None, "OpenAI"),
+    ("opencode", "OPENCODE_API_KEY", None, "OpenCode Zen"),
+    ("opencode-go", "OPENCODE_API_KEY", None, "OpenCode Go"),
+    ("openrouter", "OPENROUTER_API_KEY", None, "OpenRouter"),
+    (
+        "qwen-token-plan",
+        "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+        Some("QWEN_TOKEN_PLAN_API_KEY"),
+        "Qwen Token Plan Team",
+    ),
+    (
+        "qwen-token-plan-cn",
+        "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+        Some("QWEN_TOKEN_PLAN_CN_API_KEY"),
+        "Qwen Token Plan Team CN",
+    ),
+    (
+        "qwen-token-plan-individual",
+        "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+        Some("QWEN_TOKEN_PLAN_API_KEY"),
+        "Qwen Token Plan Individual",
+    ),
+    (
+        "qwen-token-plan-individual-cn",
+        "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+        Some("QWEN_TOKEN_PLAN_CN_API_KEY"),
+        "Qwen Token Plan Individual CN",
+    ),
+    ("radius", "RADIUS_API_KEY", None, "Radius"),
+    ("together", "TOGETHER_API_KEY", None, "Together"),
+    ("typesafe", "TYPESAFE_API_KEY", None, "TypeSafe"),
+    (
+        "vercel-ai-gateway",
+        "AI_GATEWAY_API_KEY",
+        None,
+        "Vercel AI Gateway",
+    ),
+    ("xai", "XAI_API_KEY", None, "xAI"),
+    ("xiaomi", "XIAOMI_API_KEY", None, "Xiaomi"),
+    (
+        "xiaomi-token-plan-ams",
+        "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+        None,
+        "Xiaomi Token Plan AMS",
+    ),
+    (
+        "xiaomi-token-plan-cn",
+        "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+        None,
+        "Xiaomi Token Plan CN",
+    ),
+    (
+        "xiaomi-token-plan-sgp",
+        "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+        None,
+        "Xiaomi Token Plan SGP",
+    ),
+    ("zai", "ZAI_API_KEY", None, "Z.AI"),
+    (
+        "zai-coding-cn",
+        "ZAI_CODING_CN_API_KEY",
+        None,
+        "Z.AI Coding CN",
+    ),
+];
+
+/// TS `providerKeyPresent` (server/keys.ts:199-207), narrowed to what
+/// this build can know: env/file key presence for table providers,
+/// present-by-definition for providers outside the table, the custom
+/// endpoint's base URL, and `false` for subscription providers
+/// (no subscription cycle ported — they also fail background consent).
+pub(crate) fn provider_key_present(app: &App, provider: &str) -> bool {
+    if provider == "faux" {
+        return true;
+    }
+    if provider == "claude-code" {
+        // Approximate `claudeCodeAvailable` (keys.ts:203) with the
+        // settings enable switch; the desktop setup check is not ported.
+        let settings = app.inner.settings.load().unwrap_or_default();
+        return settings
+            .0
+            .get("claudeCode")
+            .and_then(|c| c.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(true);
+    }
+    if is_subscription_provider(provider) {
+        return false;
+    }
+    if provider == "custom" {
+        let settings = app.inner.settings.load().unwrap_or_default();
+        return settings
+            .0
+            .get("customProvider")
+            .and_then(|c| c.get("baseUrl"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+    }
+    let Some((_, env_var, legacy, _)) = AUTH_PROVIDER_KEYS
+        .iter()
+        .find(|(id, _, _, _)| *id == provider)
+    else {
+        return true; // absent from the table: no key to gate (keys.ts:206)
+    };
+    let present = app.inner.auth.present_keys();
+    present.iter().any(|k| k == env_var) || legacy.is_some_and(|l| present.iter().any(|k| k == l))
+}
+
+/// TS `providerKeyMissing` envelope error line (settings.ts:172-180).
+fn provider_key_missing_error(provider: &str) -> String {
+    if provider == "claude-code" {
+        return "Claude Code is unavailable. Enable and set it up in Settings → Providers."
+            .to_string();
+    }
+    let label = AUTH_PROVIDER_KEYS
+        .iter()
+        .find(|(id, _, _, _)| *id == provider)
+        .map(|(_, _, _, label)| *label)
+        .unwrap_or(provider);
+    format!("No {label} key is set — add one in Settings → Providers")
+}
+
+/// The fresh-settings worker limit for a job run, narrowed to the
+/// protocol's `u32`. TS: `effectiveSettings().agent.workerRequestConcurrency`
+/// (settings-resolution.ts:211; factory default 8).
+fn worker_concurrency_of(settings: &Settings) -> u32 {
+    u32::try_from(settings.worker_request_concurrency()).unwrap_or(u32::MAX)
+}
+
+/// kind → (ModelRole, slot). TS `KIND_ROLE` (runner.ts:125-130) and
+/// `ROLE_SLOT` (settings.ts:329-339).
+fn kind_slot(kind: &str) -> Option<(&'static str, &'static str)> {
+    match kind {
+        "research" => Some(("researcher", "cheap")),
+        "demo" => Some(("demoBuilder", "cheap")),
+        "visual" => Some(("visualMaker", "vision")),
+        "pdf" => Some(("pdfReader", "vision")),
+        _ => None,
+    }
+}
+
+enum JobRefusal {
+    ModelsNotConfigured(&'static str),
+    KeyMissing(String),
+}
+
+fn role_override(
+    settings: &Settings,
+    role: &str,
+) -> Option<(Option<(String, String)>, Option<String>)> {
+    // TS `resolveRoleSpec` (settings-resolution.ts:150-154): overrides
+    // exist only for BACKGROUND_MODEL_ROLES; pdfReader has none.
+    if !matches!(role, "researcher" | "demoBuilder" | "visualMaker") {
+        return None;
+    }
+    let entry = settings
+        .0
+        .get("agent")
+        .and_then(|a| a.get("models"))
+        .and_then(|m| m.get(role))?;
+    let model = entry.get("model").and_then(|m| {
+        Some((
+            m.get("provider")?.as_str()?.to_string(),
+            m.get("id")?.as_str()?.to_string(),
+        ))
+    });
+    let thinking = entry
+        .get("thinkingLevel")
+        .and_then(Value::as_str)
+        .filter(|l| lh_core::settings::THINKING_LEVELS.contains(l))
+        .map(str::to_string);
+    Some((model, thinking))
+}
+
+/// Engine resolution for one job run. TS: `pickEngine` (runner.ts:175-183)
+/// + `resolveRoleSpec` (settings-resolution.ts:150-187) + the key gate
+/// (chat-handler.ts:124-125). Per-kind faux queues (test seam) win
+/// first, mirroring TS's per-kind model overrides.
+fn resolve_job_model(app: &App, kind: &str) -> Result<ModelSpec, JobRefusal> {
+    let Some((role, slot_name)) = kind_slot(kind) else {
+        return Err(JobRefusal::ModelsNotConfigured("cheap"));
+    };
+    if let Some(queues) = &app.inner.config.job_faux_scripts {
+        let mut queues = queues.lock().unwrap();
+        if let Some(queue) = queues.get_mut(kind) {
+            if let Some(script) = queue.pop_front() {
+                let script: FauxScript = script;
+                return Ok(ModelSpec {
+                    provider: "faux".to_string(),
+                    id: "faux".to_string(),
+                    thinking_level: None,
+                    faux: Some(script),
+                });
+            }
+        }
+    }
+    let settings = app.inner.settings.load().unwrap_or_default();
+    let slot = settings.model_slot(slot_name);
+    let (override_model, override_thinking) =
+        role_override(&settings, role).unwrap_or((None, None));
+    let model =
+        override_model.or_else(|| slot.as_ref().map(|s| (s.provider.clone(), s.id.clone())));
+    let Some((provider, id)) = model else {
+        return Err(JobRefusal::ModelsNotConfigured(slot_name));
+    };
+    let thinking = override_thinking.or_else(|| slot.and_then(|s| s.thinking_level));
+    if !provider_key_present(app, &provider) {
+        return Err(JobRefusal::KeyMissing(provider_key_missing_error(
+            &provider,
+        )));
+    }
+    Ok(ModelSpec {
+        provider,
+        id,
+        thinking_level: thinking,
+        faux: None,
+    })
+}
+
+// ─── input resolution / failure shapes / finish ─────────────────────────────
+
+/// Dispatch input wins, then the job's saved input, then the
+/// transcript's toolCall arguments. TS `resolveInput`
+/// (runner.ts:281-301).
+fn resolve_input(app: &App, job: &JobRecord, input: Option<Value>) -> Option<Value> {
+    if let Some(input) = input {
+        return Some(input);
+    }
+    if let Some(saved) = job.input() {
+        return Some(saved.clone());
+    }
+    let chat = app.load_chat(job.chat_id()).ok()?;
+    for m in chat.messages() {
+        if messages::role(m) != "assistant" {
+            continue;
+        }
+        for call in messages::tool_calls(m) {
+            if call.get("id").and_then(Value::as_str) == Some(job.tool_call_id()) {
+                return call.get("arguments").cloned();
+            }
+        }
+    }
+    None
+}
+
+fn failure_result(kind: &str, input: Option<&Value>, reason: &str) -> Value {
+    let str_field = |key: &str| {
+        input
+            .and_then(|i| i.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    match kind {
+        "research" => json!({"brief": format!("Research failed: {reason}"), "sources": []}),
+        "demo" => {
+            let title = str_field("title");
+            json!({
+                "title": if title.trim().is_empty() { "Interactive demo".to_string() } else { title },
+                "html": "",
+                "tested": true,
+                "notes": format!("FAILED: {reason}"),
+            })
+        }
+        "visual" => json!({"svg": "", "notes": format!("FAILED: {reason}")}),
+        _ => json!({
+            "path": str_field("path"),
+            "question": str_field("question"),
+            "brief": format!("PDF failed: {reason}"),
+            "pagesRead": [],
+            "pagesConsulted": [],
+        }),
+    }
+}
+
+/// TS `finishJob` (runner.ts:307-326): atomic terminal write +
+/// pending delivery, then hand the steer to the wake pipeline without
+/// waiting. An aborted (non-running) job writes nothing.
+fn finish_job(app: &App, job_id: &str, result: Value) {
+    let Some(job) = app.inner.jobs.get_job(job_id) else {
+        return;
+    };
+    if job.status() != "running" {
+        return;
+    }
+    let failed = is_subagent_failure(job.kind(), &result);
+    app.job_update(
+        job_id,
+        &patch(vec![
+            ("result", result.clone()),
+            ("status", json!(if failed { "error" } else { "done" })),
+            (
+                "activity",
+                json!(if failed { "failed" } else { "finished" }),
+            ),
+            ("delivery", json!({"kind": "result", "status": "pending"})),
+        ]),
+    );
+    deliver(app, build_subagent_steer(&job, &result));
+}
+
+/// TS `refuse` (runner.ts:217-246): record the honest error (no status
+/// flip — `finishJob` owns it), then finish with the failure shape.
+fn refuse(app: &App, job_id: &str, reason: &str, input: Option<Value>) {
+    let Some(job) = app.inner.jobs.get_job(job_id) else {
+        return;
+    };
+    if still_running(app, job_id) {
+        app.job_update(job_id, &patch(vec![("error", json!(reason))]));
+    }
+    let resolved = resolve_input(app, &job, input);
+    let failure = failure_result(job.kind(), resolved.as_ref(), reason);
+    finish_job(app, job_id, failure);
+}
+
+// ─── the sub-agent loop (kind runners) ──────────────────────────────────────
+
+/// The handler seam every interim kind runner drives. One impl serves
+/// all kinds this wave; D3/D4 narrow the tool sets per kind.
+struct JobHandler {
+    app: App,
+    job_id: String,
+    kind: String,
+    model_stamp: String,
+    cancel: CancellationToken,
+    usage: Arc<Mutex<Option<JobUsage>>>,
+    ctx: Mutex<lh_agent::ToolContext>,
+}
+
+fn dirs_home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(Into::into)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// TS `activityLine`/`hostOf` (runner.ts:570-583).
+fn activity_line(tool_name: &str, args: &Value) -> String {
+    match tool_name {
+        "web_search" => format!(
+            "web_search: \"{}\"",
+            args.get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        ),
+        "web_fetch" => format!(
+            "web_fetch: {}",
+            host_of(args.get("url").and_then(Value::as_str))
+        ),
+        _ => tool_name.to_string(),
+    }
+}
+
+fn host_of(url: Option<&str>) -> String {
+    let Some(url) = url else {
+        return "(no url)".to_string();
+    };
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', '?', '#', ':'])
+        .next()
+        .unwrap_or_default();
+    if host.is_empty() {
+        url.chars().take(40).collect()
+    } else {
+        host.to_string()
+    }
+}
+
+#[async_trait]
+impl RunHandler for JobHandler {
+    async fn execute_tool(&self, p: ToolExecuteParams) -> ToolResult {
+        if self.cancel.is_cancelled() {
+            return ToolResult::error("Operation aborted", json!({}));
+        }
+        // TS activity law (runner.ts:386-392): research names the tool
+        // call; the other kinds' loops emit their own lines in D4/D5 —
+        // interim: the tool name (unreachable with `tools: []`).
+        let activity = if self.kind == "research" {
+            activity_line(&p.tool_name, &p.args)
+        } else {
+            p.tool_name.clone()
+        };
+        self.app
+            .job_update(&self.job_id, &patch(vec![("activity", json!(activity))]));
+        let mut ctx = self.ctx.lock().unwrap();
+        lh_agent::execute_tool(&p.tool_name, &p.tool_call_id, &p.args, &mut ctx)
+    }
+
+    async fn convert_to_llm(&self, messages: Vec<Value>) -> Vec<Value> {
+        lh_agent::to_llm_messages(&messages)
+    }
+
+    fn on_event(&self, event: Value) {
+        // Money channel (pi-run.ts:126-140): fold admitted, non-aborted
+        // assistant completions into the job record as they land.
+        if event.get("type").and_then(Value::as_str) != Some("message_end") {
+            return;
+        }
+        let Some(message) = event.get("message") else {
+            return;
+        };
+        if messages::role(message) != "assistant" {
+            return;
+        }
+        if message.get("stopReason").and_then(Value::as_str) == Some("aborted") {
+            return;
+        }
+        let Some(usage) = message.get("usage") else {
+            return;
+        };
+        let step = pi_usage_to_step(usage);
+        let mut slot = self.usage.lock().unwrap();
+        let next = accumulate_job_usage(slot.clone(), &self.model_stamp, &step);
+        *slot = Some(next.clone());
+        drop(slot);
+        if let Ok(value) = serde_json::to_value(&next) {
+            self.app
+                .job_update(&self.job_id, &patch(vec![("usage", value)]));
+        }
+    }
+}
+
+/// One tool-less interim sub-agent run; returns the final assistant
+/// text (pi-run.ts:179-187 text law), or the thrown-reason string.
+async fn run_subagent_loop(
+    app: &App,
+    job: &JobRecord,
+    engine: &ModelSpec,
+    user_prompt: &str,
+    cancel: &CancellationToken,
+    usage: Arc<Mutex<Option<JobUsage>>>,
+    run_id: &str,
+) -> Result<String, String> {
+    let model_stamp = format!("{}:{}", engine.provider, engine.id);
+    let handler = Arc::new(JobHandler {
+        app: app.clone(),
+        job_id: job.id().to_string(),
+        kind: job.kind().to_string(),
+        model_stamp,
+        cancel: cancel.clone(),
+        usage,
+        ctx: Mutex::new(lh_agent::ToolContext {
+            plan: None,
+            home: dirs_home(),
+            sensitive_extra: vec![app.inner.config.auth_file.clone()],
+            question_posed: false,
+            probe_done: false,
+            plan_changed: false,
+            active_problem: false,
+        }),
+    });
+    let settings = app.inner.settings.load().unwrap_or_default();
+    // Job runs carry the fresh-settings worker limit (D2a protocol:
+    // `workerConcurrency` present only on worker runs; TS wraps only
+    // worker runs, pi-run.ts:85).
+    let concurrency = worker_concurrency_of(&settings);
+    let params = AgentRunParams {
+        run_id: run_id.to_string(),
+        model: engine.clone(),
+        system_prompt: String::new(),
+        tools: vec![],
+        messages: vec![],
+        prompt: Some(vec![messages::user_text(
+            new_id("msg"),
+            user_prompt,
+            now_ms(),
+        )]),
+        hooks: Hooks {
+            finish_turn: false,
+            prepare_arguments: true,
+        },
+        tool_execution: Some("parallel".into()),
+        session_id: Some(new_id("run")),
+        worker_concurrency: Some(concurrency),
+        bypass_worker_admission: false,
+    };
+    let result = app
+        .inner
+        .pi
+        .run_agent(params, handler)
+        .await
+        .map_err(|e| e.to_string())?;
+    if cancel.is_cancelled() {
+        return Err("aborted".to_string());
+    }
+    let assistants: Vec<&Value> = result
+        .messages
+        .iter()
+        .filter(|m| messages::role(m) == "assistant")
+        .collect();
+    if let Some(m) = assistants
+        .iter()
+        .find(|m| m.get("stopReason").and_then(Value::as_str) == Some("error"))
+    {
+        return Err(m
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .unwrap_or("Subagent provider error")
+            .to_string());
+    }
+    if assistants
+        .iter()
+        .any(|m| m.get("stopReason").and_then(Value::as_str) == Some("aborted"))
+    {
+        return Err("aborted".to_string());
+    }
+    Ok(assistants
+        .last()
+        .map(|m| messages::text_of(m))
+        .unwrap_or_default())
+}
+
+/// TS `parseSources` (runner.ts:588-606): markdown links in the brief,
+/// else fetched URLs (none interim).
+fn parse_sources(brief: &str, fetched_urls: &[&str]) -> Value {
+    let mut sources: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let bytes = brief.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(close) = brief[i..].find("](") {
+                let title = brief[i + 1..i + close].trim().to_string();
+                let url_start = i + close + 2;
+                if let Some(end) = brief[url_start..].find(|c: char| c == ')' || c.is_whitespace())
+                {
+                    let url = &brief[url_start..url_start + end];
+                    if (url.starts_with("http://") || url.starts_with("https://"))
+                        && !title.is_empty()
+                        && seen.insert(url.to_string())
+                    {
+                        sources.push(json!({"title": title, "url": url}));
+                    }
+                    i = url_start + end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if sources.is_empty() {
+        for url in fetched_urls {
+            if (*url).starts_with("http://") || (*url).starts_with("https://") {
+                if seen.insert((*url).to_string()) {
+                    sources.push(json!({"title": host_of(Some(url)), "url": url}));
+                }
+            }
+        }
+    }
+    sources.truncate(10);
+    Value::Array(sources)
+}
+
+/// The kind-runner seam. TS: `KIND_RUNNERS` (runner.ts:185-193).
+/// D2 ships the interim tool-less runner for every kind (see module
+/// doc); D3/D4/D5 replace the per-kind bodies behind this trait.
+#[async_trait]
+pub(crate) trait KindRunner: Send + Sync {
+    async fn run(
+        &self,
+        app: &App,
+        job: &JobRecord,
+        engine: &ModelSpec,
+        input: Option<Value>,
+        cancel: &CancellationToken,
+        usage: Arc<Mutex<Option<JobUsage>>>,
+        run_id: &str,
+    ) -> Result<Value, String>;
+}
+
+pub(crate) struct InterimKindRunner;
+
+#[async_trait]
+impl KindRunner for InterimKindRunner {
+    async fn run(
+        &self,
+        app: &App,
+        job: &JobRecord,
+        engine: &ModelSpec,
+        input: Option<Value>,
+        cancel: &CancellationToken,
+        usage: Arc<Mutex<Option<JobUsage>>>,
+        run_id: &str,
+    ) -> Result<Value, String> {
+        let job_id = job.id().to_string();
+        match job.kind() {
+            "research" => {
+                let question = input
+                    .as_ref()
+                    .and_then(|i| i.get("question"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if question.trim().is_empty() {
+                    // parity: runner.ts:353-357
+                    app.job_update(
+                        &job_id,
+                        &patch(vec![("error", json!("research question unavailable"))]),
+                    );
+                    return Ok(json!({
+                        "brief": "Research failed: the research question is unavailable.",
+                        "sources": [],
+                    }));
+                }
+                let context = input
+                    .as_ref()
+                    .and_then(|i| i.get("context"))
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.trim().is_empty())
+                    .map(str::to_string);
+                // parity: runner.ts:361-367 prompt assembly
+                let mut prompt = format!("Research question: {question}");
+                if let Some(context) = context {
+                    prompt.push_str(&format!("\n\nContext (what this is needed for): {context}"));
+                }
+                prompt.push_str("\n\nProduce your final brief in the required format.");
+                app.job_update(&job_id, &patch(vec![("activity", json!("researching"))]));
+                let text =
+                    run_subagent_loop(app, job, engine, &prompt, cancel, usage, run_id).await?;
+                // parity: runner.ts:394 — empty text is a thrown failure
+                if text.trim().is_empty() {
+                    return Err("the researcher produced no text".to_string());
+                }
+                let brief = text.trim().to_string();
+                Ok(json!({"brief": brief.clone(), "sources": parse_sources(&brief, &[])}))
+            }
+            "demo" => {
+                let title = input
+                    .as_ref()
+                    .and_then(|i| i.get("title"))
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or("Interactive demo")
+                    .to_string();
+                let brief = input
+                    .as_ref()
+                    .and_then(|i| i.get("brief"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                app.job_update(&job_id, &patch(vec![("activity", json!("building demo"))]));
+                let prompt = format!("Title: {title}\n\nBrief: {brief}");
+                let text =
+                    run_subagent_loop(app, job, engine, &prompt, cancel, usage, run_id).await?;
+                Ok(json!({"title": title, "html": text.trim(), "tested": true}))
+            }
+            "visual" => {
+                let brief = input
+                    .as_ref()
+                    .and_then(|i| i.get("brief"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let image = input
+                    .as_ref()
+                    .and_then(|i| i.get("image"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let pdf = input.as_ref().and_then(|i| i.get("pdf").cloned());
+                let activity = if let Some(pdf) = &pdf {
+                    format!(
+                        "rendering page {}",
+                        pdf.get("page").and_then(Value::as_u64).unwrap_or(0)
+                    )
+                } else if image.is_some() {
+                    "annotating image".to_string()
+                } else {
+                    "drawing figure".to_string()
+                };
+                app.job_update(&job_id, &patch(vec![("activity", json!(activity))]));
+                let mut prompt = brief.clone();
+                if let Some(image) = &image {
+                    prompt.push_str(&format!("\n\nImage: {image}"));
+                }
+                if let Some(pdf) = &pdf {
+                    prompt.push_str(&format!(
+                        "\n\nPDF: {} page {}",
+                        pdf.get("path").and_then(Value::as_str).unwrap_or_default(),
+                        pdf.get("page").and_then(Value::as_u64).unwrap_or(0)
+                    ));
+                }
+                let text =
+                    run_subagent_loop(app, job, engine, &prompt, cancel, usage, run_id).await?;
+                Ok(json!({"svg": text.trim()}))
+            }
+            _ => {
+                // pdf (interim)
+                let path_str = input
+                    .as_ref()
+                    .and_then(|i| i.get("path"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let question = input
+                    .as_ref()
+                    .and_then(|i| i.get("question"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                app.job_update(&job_id, &patch(vec![("activity", json!("reading pdf"))]));
+                let prompt = format!("PDF path: {path_str}\n\nQuestion: {question}");
+                let text =
+                    run_subagent_loop(app, job, engine, &prompt, cancel, usage, run_id).await?;
+                if text.trim().is_empty() {
+                    return Err("the pdf reader produced no text".to_string());
+                }
+                Ok(json!({
+                    "path": path_str,
+                    "question": question,
+                    "brief": text.trim(),
+                    "pagesRead": [],
+                    "pagesConsulted": [],
+                }))
+            }
+        }
+    }
+}
+
+fn strip_pdf_failed_prefix(brief: &str) -> String {
+    // parity: runner.ts:565-567 /^PDF failed:\s*/i
+    let lower = brief.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("pdf failed:") {
+        return brief[brief.len() - rest.len()..].trim_start().to_string();
+    }
+    brief.to_string()
+}
+
+/// Spawn one job run fire-and-forget (the dispatch seam).
+pub(crate) fn spawn_run_job(app: App, job_id: String, input: Option<Value>) {
+    tokio::spawn(async move {
+        run_job(&app, &job_id, input).await;
+    });
+}
+
+/// TS `runJob` (runner.ts:195-276). Never throws outwardly.
+pub(crate) async fn run_job(app: &App, job_id: &str, input: Option<Value>) {
+    let Some(job) = app.inner.jobs.get_job(job_id) else {
+        tracing::error!(job_id, "job not found — nothing to run");
+        return;
+    };
+    if job.status() != "running" || !is_builtin_job_kind(job.kind()) {
+        return;
+    }
+    if kind_slot(job.kind()).is_none() {
+        tracing::error!(job_id, kind = %job.kind(), "unknown kind");
+        app.job_update(
+            job_id,
+            &patch(vec![
+                ("status", json!("error")),
+                ("error", json!(format!("unknown kind {}", job.kind()))),
+                ("activity", json!("failed")),
+            ]),
+        );
+        return;
+    }
+    // Chat existence (TS `jobContext`, runner.ts:329-338).
+    if app.load_chat(job.chat_id()).is_err() {
+        app.job_update(
+            job_id,
+            &patch(vec![
+                ("status", json!("error")),
+                ("error", json!(format!("Chat not found: {}", job.chat_id()))),
+                ("activity", json!("failed")),
+            ]),
+        );
+        return;
+    }
+    let engine = match resolve_job_model(app, job.kind()) {
+        Ok(engine) => engine,
+        Err(JobRefusal::ModelsNotConfigured(tier)) => {
+            // parity: runner.ts:247-253
+            refuse(
+                app,
+                job_id,
+                &format!("{MODELS_NOT_CONFIGURED_ERROR} (missing: {tier})"),
+                input,
+            );
+            return;
+        }
+        Err(JobRefusal::KeyMissing(error)) => {
+            // parity: runner.ts:258-264
+            refuse(app, job_id, &error, input);
+            return;
+        }
+    };
+    let run_id = new_id("run");
+    let cancel = CancellationToken::new();
+    {
+        let mut runs = app.inner.job_runs.lock().unwrap();
+        runs.insert(
+            job_id.to_string(),
+            JobRunEntry {
+                run_id: run_id.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+    }
+    let usage: Arc<Mutex<Option<JobUsage>>> = Arc::new(Mutex::new(
+        app.inner.jobs.get_job(job_id).and_then(|j| j.usage()),
+    ));
+    let runner = InterimKindRunner;
+    // TS kind runners resolve `passedInput ?? resolveInput(job, …)`
+    // (runner.ts:352): recovery passes no input and reads the saved
+    // record / transcript fallbacks.
+    let resolved_input = resolve_input(app, &job, input);
+    let outcome = runner
+        .run(
+            app,
+            &job,
+            &engine,
+            resolved_input.clone(),
+            &cancel,
+            usage.clone(),
+            &run_id,
+        )
+        .await;
+    let resolved_for_failure = resolved_input;
+    // finally (runner.ts:267-275): unregister + flush folded usage.
+    {
+        let mut runs = app.inner.job_runs.lock().unwrap();
+        if runs.get(job_id).is_some_and(|e| e.run_id == run_id) {
+            runs.remove(job_id);
+        }
+    }
+    let folded = usage.lock().unwrap().clone();
+    if let Some(usage_value) = folded.and_then(|u| serde_json::to_value(&u).ok()) {
+        app.job_update(job_id, &patch(vec![("usage", usage_value)]));
+    }
+    match outcome {
+        Ok(result) => {
+            if !still_running(app, job_id) {
+                return; // aborted mid-run: the abort path owns the steer
+            }
+            // Per-kind pre-finish error writes (runner.ts:438-440,
+            // 500-501, 539-540).
+            if is_subagent_failure(job.kind(), &result) {
+                let error = match job.kind() {
+                    "demo" => result
+                        .get("notes")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "demo build failed".to_string()),
+                    "visual" => result
+                        .get("notes")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "visual build failed".to_string()),
+                    "pdf" => strip_pdf_failed_prefix(
+                        result
+                            .get("brief")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    ),
+                    _ => String::new(),
+                };
+                if !error.is_empty() {
+                    app.job_update(job_id, &patch(vec![("error", json!(error))]));
+                }
+            }
+            finish_job(app, job_id, result);
+        }
+        Err(reason) => {
+            if cancel.is_cancelled() {
+                return; // abort path owns the record + abort steer
+            }
+            if still_running(app, job_id) {
+                app.job_update(job_id, &patch(vec![("error", json!(reason.clone()))]));
+            }
+            let failure = failure_result(job.kind(), resolved_for_failure.as_ref(), &reason);
+            finish_job(app, job_id, failure);
+        }
+    }
+}
+
+// ─── abort ──────────────────────────────────────────────────────────────────
+
+impl App {
+    /// TS `abortJob` (jobs.ts:460-478): flip the record BEFORE firing
+    /// the kill, fire the registered cancellation + Pi abort, and
+    /// queue the abort steer. Completed computation refuses.
+    pub fn abort_job(&self, job_id: &str) -> AbortJobOutcome {
+        let Some(job) = self.inner.jobs.get_job(job_id) else {
+            return AbortJobOutcome::NotFound;
+        };
+        if job.status() != "running" {
+            return AbortJobOutcome::NotRunning;
+        }
+        if job.result().is_some() {
+            normalize_legacy_result(self, &job);
+            return AbortJobOutcome::NotRunning;
+        }
+        self.job_update(
+            job_id,
+            &patch(vec![
+                ("status", json!("error")),
+                ("error", json!("Aborted by learner")),
+                ("activity", json!("aborted")),
+                ("delivery", json!({"kind": "abort", "status": "pending"})),
+            ]),
+        );
+        // Fire (aborts.ts:54-60): unregister first, then cancel + abort.
+        let entry = self.inner.job_runs.lock().unwrap().remove(job_id);
+        if let Some(entry) = entry {
+            entry.cancel.cancel();
+            let pi = self.inner.pi.clone();
+            let run_id = entry.run_id.clone();
+            tokio::spawn(async move {
+                let _ = pi.abort(&run_id).await;
+            });
+        }
+        deliver(self, build_abort_steer(&job));
+        AbortJobOutcome::Done
+    }
+}
+
+// ─── wake pipeline ──────────────────────────────────────────────────────────
+
+fn queue_entries(app: &App, chat_id: &str) -> Vec<Arc<QueuedSteer>> {
+    app.inner
+        .wake
+        .lock()
+        .unwrap()
+        .queues
+        .get(chat_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn queue_steer(app: &App, chat_id: &str, steer: Value, first: bool) -> Arc<QueuedSteer> {
+    let mut wake = app.inner.wake.lock().unwrap();
+    let queue = wake.queues.entry(chat_id.to_string()).or_default();
+    let id = steer
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if let Some(existing) = queue.iter().find(|e| e.id() == id) {
+        return existing.clone();
+    }
+    let entry = Arc::new(QueuedSteer::new(steer));
+    if first {
+        queue.insert(0, entry.clone());
+    } else {
+        queue.push(entry.clone());
+    }
+    entry
+}
+
+fn remove_entry(app: &App, chat_id: &str, entry: &Arc<QueuedSteer>) {
+    let mut wake = app.inner.wake.lock().unwrap();
+    if let Some(queue) = wake.queues.get_mut(chat_id) {
+        queue.retain(|e| !Arc::ptr_eq(e, entry));
+        if queue.is_empty() {
+            wake.queues.remove(chat_id);
+        }
+    }
+}
+
+fn finalize_job(app: &App, job_id: &str) {
+    // parity: jobs.ts finalizeJob (686-699) — a saved marker wins over
+    // bookkeeping failures; delivery ack never changes the outcome.
+    let Some(mut job) = app.inner.jobs.get_job(job_id) else {
+        return;
+    };
+    if job.delivery().is_none() {
+        job = normalize_legacy_result(app, &job);
+    }
+    let Some(delivery) = job.delivery() else {
+        return;
+    };
+    if delivery.status != lh_core::jobs::DeliveryStatus::Pending {
+        return;
+    }
+    let kind = match delivery.kind {
+        lh_core::jobs::DeliveryKind::Result => "result",
+        lh_core::jobs::DeliveryKind::Abort => "abort",
+        lh_core::jobs::DeliveryKind::Failure => "failure",
+    };
+    app.job_update(
+        job_id,
+        &patch(vec![(
+            "delivery",
+            json!({"kind": kind, "status": "delivered"}),
+        )]),
+    );
+}
+
+fn finalize_steer(app: &App, steer: &Value) {
+    if let Some(job_id) = job_id_of(steer) {
+        finalize_job(app, &job_id);
+    }
+}
+
+fn complete_entry(app: &App, chat_id: &str, entry: &Arc<QueuedSteer>) {
+    if entry.custom_type() == "probe-handoff" {
+        app.inner
+            .wake
+            .lock()
+            .unwrap()
+            .failed_handoffs
+            .remove(chat_id);
+    }
+    finalize_steer(app, &entry.steer);
+    remove_entry(app, chat_id, entry);
+}
+
+/// Durable acceptance: every persisted custom marker finalizes its
+/// job, and queued entries the record now carries complete.
+/// TS `noteSteersDurable` (jobs.ts:194-204).
+pub(crate) fn note_steers_durable(app: &App, chat_id: &str, persisted: &[Value]) {
+    for message in persisted {
+        if messages::role(message) == "custom" {
+            if message.get("customType").and_then(Value::as_str) == Some("probe-handoff") {
+                app.inner
+                    .wake
+                    .lock()
+                    .unwrap()
+                    .failed_handoffs
+                    .remove(chat_id);
+            }
+            finalize_steer(app, message);
+        }
+    }
+    let persisted_ids: HashSet<&str> = persisted
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .collect();
+    for entry in queue_entries(app, chat_id) {
+        if persisted_ids.contains(entry.id()) {
+            complete_entry(app, chat_id, &entry);
+        }
+    }
+}
+
+/// Session deletion discards obligations (jobs.ts:220-227).
+pub(crate) fn discard_chat_deliveries(app: &App, chat_id: &str) {
+    let mut wake = app.inner.wake.lock().unwrap();
+    wake.queues.remove(chat_id);
+    wake.user_steers.remove(chat_id);
+    wake.failed_handoffs.remove(chat_id);
+}
+
+/// Queue one logical delivery per steer id and start the pump.
+/// TS `deliverJobResult` (jobs.ts:239-245).
+pub(crate) fn deliver(app: &App, steer: Value) {
+    let chat_id = chat_id_of(app, &steer);
+    if chat_id.is_empty() {
+        return;
+    }
+    if steer.get("customType").and_then(Value::as_str) == Some("probe-handoff") {
+        app.inner
+            .wake
+            .lock()
+            .unwrap()
+            .failed_handoffs
+            .remove(&chat_id);
+    }
+    let _ = queue_steer(app, &chat_id, steer, false);
+    spawn_pump(app, &chat_id);
+}
+
+fn spawn_pump(app: &App, chat_id: &str) {
+    let app = app.clone();
+    let chat_id = chat_id.to_string();
+    tokio::spawn(async move {
+        pump(&app, &chat_id).await;
+    });
+}
+
+fn hand_off_eligible(app: &App, chat_id: &str, run_id: &str) {
+    // parity: jobs.ts handOffEligible (277-303), run_id identity.
+    for entry in queue_entries(app, chat_id) {
+        let should = {
+            let flags = entry.flags.lock().unwrap();
+            !flags.waking
+                && !flags.deferred
+                && flags.handed_to.as_deref() != Some(run_id)
+                && entry.custom_type() != "probe-handoff"
+        };
+        if should && automatic_follow_up_allowed(app, chat_id, Some(run_id)) {
+            entry.flags.lock().unwrap().handed_to = Some(run_id.to_string());
+            let pi = app.inner.pi.clone();
+            let run_id = run_id.to_string();
+            let message = entry.steer.clone();
+            tokio::spawn(async move {
+                let _ = pi.steer(&run_id, message).await;
+            });
+        }
+    }
+    let user = app
+        .inner
+        .wake
+        .lock()
+        .unwrap()
+        .user_steers
+        .get(chat_id)
+        .cloned()
+        .unwrap_or_default();
+    for message in user {
+        let pi = app.inner.pi.clone();
+        let run_id = run_id.to_string();
+        tokio::spawn(async move {
+            let _ = pi.steer(&run_id, message).await;
+        });
+    }
+}
+
+/// Register the live agent before its run starts (jobs.ts:311-320):
+/// restore pending deliveries, clear deferral when allowed, mark wake
+/// cargo, and hand eligible markers to the run's steering queue.
+pub(crate) fn register_live_agent(
+    app: &App,
+    chat_id: &str,
+    run_id: &str,
+    allow_deferred: bool,
+    wake_steer_ids: Option<&HashSet<String>>,
+) {
+    app.inner
+        .wake
+        .lock()
+        .unwrap()
+        .live_agents
+        .insert(chat_id.to_string(), run_id.to_string());
+    restore_pending_deliveries(app, chat_id);
+    if allow_deferred {
+        let mut wake = app.inner.wake.lock().unwrap();
+        wake.failed_handoffs.remove(chat_id);
+        drop(wake);
+        for entry in queue_entries(app, chat_id) {
+            entry.flags.lock().unwrap().deferred = false;
+        }
+    }
+    if let Some(ids) = wake_steer_ids {
+        for entry in queue_entries(app, chat_id) {
+            let mut flags = entry.flags.lock().unwrap();
+            if flags.waking && ids.contains(entry.id()) {
+                flags.wake_run_id = Some(run_id.to_string());
+            }
+        }
+    }
+    hand_off_eligible(app, chat_id, run_id);
+}
+
+pub(crate) fn unregister_live_agent(app: &App, chat_id: &str, run_id: &str) {
+    let mut wake = app.inner.wake.lock().unwrap();
+    if wake.live_agents.get(chat_id).map(String::as_str) == Some(run_id) {
+        wake.live_agents.remove(chat_id);
+    }
+    wake.automatic_deferred.remove(run_id);
+}
+
+/// Settlement reconciliation (jobs.ts:414-438): delivered markers
+/// resolve; markers handed to THIS run but never injected return to
+/// pending; a failed settlement defers its handed/woken job markers.
+pub(crate) fn settle_steers(
+    app: &App,
+    chat_id: &str,
+    persisted: &[Value],
+    failed: bool,
+    settled_run_id: Option<&str>,
+) {
+    let delivered_ids: HashSet<&str> = persisted
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .collect();
+    let queue = queue_entries(app, chat_id);
+    if queue.is_empty() {
+        return;
+    }
+    let mut remaining = false;
+    for entry in &queue {
+        if delivered_ids.contains(entry.id()) {
+            if entry.custom_type() == "probe-handoff" {
+                app.inner
+                    .wake
+                    .lock()
+                    .unwrap()
+                    .failed_handoffs
+                    .remove(chat_id);
+            }
+            finalize_steer(app, &entry.steer);
+            remove_entry(app, chat_id, entry);
+        } else {
+            remaining = true;
+            let mut flags = entry.flags.lock().unwrap();
+            let handed_here = flags.handed_to.is_some()
+                && settled_run_id.is_none_or(|r| flags.handed_to.as_deref() == Some(r));
+            let wake_here =
+                settled_run_id.is_some() && flags.wake_run_id.as_deref() == settled_run_id;
+            if handed_here {
+                flags.handed_to = None;
+            }
+            if wake_here {
+                flags.waking = false;
+                flags.wake_run_id = None;
+            }
+            if failed && (handed_here || wake_here) && job_id_of(&entry.steer).is_some() {
+                flags.deferred = true;
+            }
+        }
+    }
+    if remaining {
+        spawn_pump(app, chat_id);
+    }
+}
+
+pub(crate) fn reconcile_user_steers(app: &App, chat_id: &str, persisted: &[Value]) {
+    let ids: HashSet<&str> = persisted
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .collect();
+    let mut wake = app.inner.wake.lock().unwrap();
+    if let Some(queue) = wake.user_steers.get_mut(chat_id) {
+        queue.retain(|m| {
+            let id = m.get("id").and_then(Value::as_str).unwrap_or_default();
+            !ids.contains(id)
+        });
+        if queue.is_empty() {
+            wake.user_steers.remove(chat_id);
+        }
+    }
+}
+
+fn normalize_legacy_result(app: &App, job: &JobRecord) -> JobRecord {
+    // parity: jobs.ts normalizeLegacyResult (701-708)
+    if job.delivery().is_some() || job.status() != "running" || job.result().is_none() {
+        return job.clone();
+    }
+    let failed = is_subagent_failure(job.kind(), job.result().unwrap());
+    app.job_update(
+        job.id(),
+        &patch(vec![
+            ("status", json!(if failed { "error" } else { "done" })),
+            (
+                "activity",
+                json!(if failed { "failed" } else { "finished" }),
+            ),
+            ("delivery", json!({"kind": "result", "status": "pending"})),
+        ]),
+    )
+    .unwrap_or_else(|| job.clone())
+}
+
+fn restore_pending_deliveries(app: &App, chat_id: &str) {
+    // parity: jobs.ts restorePendingDeliveries (711-731)
+    let Ok(record) = app.load_chat(chat_id) else {
+        return;
+    };
+    note_steers_durable(app, chat_id, record.messages());
+    for stored in app.inner.jobs.list_jobs(chat_id) {
+        let live = is_job_live(app, stored.id());
+        if stored.kind() == "plugin"
+            && live
+            && queue_entries(app, chat_id)
+                .iter()
+                .any(|e| job_id_of(&e.steer).as_deref() == Some(stored.id()))
+        {
+            continue;
+        }
+        let job = if live {
+            stored.clone()
+        } else {
+            normalize_legacy_result(app, &stored)
+        };
+        let Some(delivery) = job.delivery() else {
+            continue;
+        };
+        if delivery.status != lh_core::jobs::DeliveryStatus::Pending {
+            continue;
+        }
+        let steer = match delivery.kind {
+            lh_core::jobs::DeliveryKind::Abort => build_abort_steer(&job),
+            lh_core::jobs::DeliveryKind::Failure => build_job_failure_steer(
+                &job,
+                job.error()
+                    .unwrap_or("Background job recovery or delivery failed"),
+            ),
+            lh_core::jobs::DeliveryKind::Result => match job.result() {
+                Some(result) => build_subagent_steer(&job, result),
+                None => continue,
+            },
+        };
+        if steer_delivered(record.messages(), steer["id"].as_str().unwrap_or_default()) {
+            finalize_steer(app, &steer);
+        } else {
+            let _ = queue_steer(app, chat_id, steer, false);
+        }
+    }
+}
+
+fn restore_probe_handoff(
+    app: &App,
+    chat_id: &str,
+    messages: &[Value],
+    ignore_failed: bool,
+) -> Option<Arc<QueuedSteer>> {
+    // parity: jobs.ts restoreProbeHandoff (821-831)
+    if app.is_running(chat_id) {
+        return None;
+    }
+    if !ignore_failed
+        && app
+            .inner
+            .wake
+            .lock()
+            .unwrap()
+            .failed_handoffs
+            .contains(chat_id)
+    {
+        return None;
+    }
+    if !lh_core::messages::probe_handoff_owed(messages) {
+        return None;
+    }
+    let steer = build_probe_handoff_steer(chat_id);
+    let id = steer["id"].as_str().unwrap_or_default().to_string();
+    if steer_delivered(messages, &id) {
+        return None;
+    }
+    if queue_entries(app, chat_id).iter().any(|e| e.id() == id) {
+        return None;
+    }
+    Some(queue_steer(app, chat_id, steer, true))
+}
+
+fn defer_or_reject(app: &App, chat_id: &str, entry: &Arc<QueuedSteer>, error: &str) {
+    // parity: jobs.ts deferOrReject (673-684)
+    {
+        let mut flags = entry.flags.lock().unwrap();
+        flags.waking = false;
+        flags.wake_run_id = None;
+    }
+    if job_id_of(&entry.steer).is_some() {
+        entry.flags.lock().unwrap().deferred = true;
+        tracing::error!(steer = %entry.id(), "delivery remains pending: {error}");
+    } else {
+        if entry.custom_type() == "probe-handoff" {
+            app.inner
+                .wake
+                .lock()
+                .unwrap()
+                .failed_handoffs
+                .insert(chat_id.to_string());
+        }
+        remove_entry(app, chat_id, entry);
+        tracing::error!(steer = %entry.id(), "probe handoff wake failed: {error}");
+    }
+}
+
+async fn wait_for_idle(app: &App, chat_id: &str) {
+    // parity: jobs.ts waitForIdle (740-758) — 400ms poll, 750ms grace
+    // with a re-fetch after the gates open.
+    loop {
+        let Ok(record) = app.load_chat(chat_id) else {
+            return;
+        };
+        let eligible = queue_entries(app, chat_id).iter().any(|e| {
+            let f = e.flags.lock().unwrap();
+            !f.waking && !f.deferred && f.handed_to.is_none()
+        });
+        if !eligible {
+            return;
+        }
+        let blocked =
+            app.is_running(chat_id) || crate::project::has_pending_question(record.messages());
+        if !blocked {
+            tokio::time::sleep(std::time::Duration::from_millis(GRACE_MS)).await;
+            if let Ok(recheck) = app.load_chat(chat_id) {
+                if !app.is_running(chat_id)
+                    && !crate::project::has_pending_question(recheck.messages())
+                {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(POLL_MS)).await;
+    }
+}
+
+/// The per-chat pump (jobs.ts:503-651). One loop per chat; later
+/// arrivals ride the registry.
+async fn pump(app: &App, chat_id: &str) {
+    {
+        let mut wake = app.inner.wake.lock().unwrap();
+        if wake.pumping.contains(chat_id) {
+            return;
+        }
+        wake.pumping.insert(chat_id.to_string());
+    }
+    let mut parked = false;
+    let mut attempt: usize = 0;
+    'outer: loop {
+        let queue = queue_entries(app, chat_id);
+        if queue.is_empty() {
+            break;
+        }
+        let Ok(record) = app.load_chat(chat_id) else {
+            // Gone chat: discard quietly (TS rejects the entry promises;
+            // Rust entries carry no waiter).
+            let mut wake = app.inner.wake.lock().unwrap();
+            wake.queues.remove(chat_id);
+            wake.failed_handoffs.remove(chat_id);
+            parked = true;
+            break;
+        };
+        note_steers_durable(app, chat_id, record.messages());
+        let still_pending: Vec<Arc<QueuedSteer>> = queue_entries(app, chat_id)
+            .into_iter()
+            .filter(|e| {
+                let f = e.flags.lock().unwrap();
+                !f.waking && !f.deferred
+            })
+            .collect();
+        if still_pending.is_empty() {
+            parked = true;
+            break;
+        }
+        let live_run = app
+            .inner
+            .wake
+            .lock()
+            .unwrap()
+            .live_agents
+            .get(chat_id)
+            .cloned();
+        if !automatic_follow_up_allowed(app, chat_id, live_run.as_deref()) {
+            parked = true;
+            break;
+        }
+        // VEHICLE 1 — live run steering.
+        if let Some(run_id) = &live_run {
+            if app.is_running(chat_id) {
+                hand_off_eligible(app, chat_id, run_id);
+                let handable = still_pending
+                    .iter()
+                    .any(|e| e.flags.lock().unwrap().handed_to.as_deref() == Some(run_id.as_str()));
+                let handoff_waits = still_pending
+                    .iter()
+                    .any(|e| e.custom_type() == "probe-handoff");
+                if handable && !handoff_waits {
+                    parked = true; // settlement re-pumps
+                    break;
+                }
+                if handable {
+                    tokio::time::sleep(std::time::Duration::from_millis(POLL_MS)).await;
+                    wait_for_idle(app, chat_id).await;
+                    continue 'outer;
+                }
+            }
+        }
+        // VEHICLE 2 — idle wake.
+        wait_for_idle(app, chat_id).await;
+        let Ok(fresh) = app.load_chat(chat_id) else {
+            continue 'outer;
+        };
+        note_steers_durable(app, chat_id, fresh.messages());
+        let mut fire: Vec<Arc<QueuedSteer>> = queue_entries(app, chat_id)
+            .into_iter()
+            .filter(|e| {
+                let f = e.flags.lock().unwrap();
+                !f.waking && !f.deferred && f.handed_to.is_none()
+            })
+            .collect();
+        if fire.is_empty() {
+            parked = true;
+            break;
+        }
+        // Hold gates: dismissal pause, question-recovery pause, consent.
+        if messages::ends_in_dismissal(fresh.messages())
+            || messages::ends_in_question_recovery(fresh.messages())
+            || !background_allowed(app, chat_id)
+        {
+            parked = true;
+            break;
+        }
+        if let Some(handoff) = restore_probe_handoff(app, chat_id, fresh.messages(), true) {
+            fire.insert(0, handoff);
+        }
+        for entry in &fire {
+            entry.flags.lock().unwrap().waking = true;
+        }
+        let steers: Vec<Value> = fire.iter().map(|e| e.steer.clone()).collect();
+        let runner = app.wake_runner();
+        let status = runner.run_wake(app.clone(), chat_id, steers.clone()).await;
+        if let Ok(saved) = app.load_chat(chat_id) {
+            note_steers_durable(app, chat_id, saved.messages());
+        }
+        let owned: Vec<Arc<QueuedSteer>> = fire
+            .iter()
+            .filter(|e| {
+                queue_entries(app, chat_id)
+                    .iter()
+                    .any(|q| Arc::ptr_eq(q, *e))
+            })
+            .cloned()
+            .collect();
+        match status {
+            WakeStatus::Forbidden => {
+                for entry in &owned {
+                    let mut f = entry.flags.lock().unwrap();
+                    f.waking = false;
+                    f.wake_run_id = None;
+                }
+                parked = true;
+                break;
+            }
+            WakeStatus::Conflict => {
+                for entry in &owned {
+                    let mut f = entry.flags.lock().unwrap();
+                    f.waking = false;
+                    f.wake_run_id = None;
+                }
+                let backoff = RETRY_BACKOFF_MS[attempt.min(RETRY_BACKOFF_MS.len() - 1)];
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                continue 'outer;
+            }
+            WakeStatus::Accepted => {
+                attempt = 0;
+                for entry in &owned {
+                    if job_id_of(&entry.steer).is_none() {
+                        // Non-job (probe handoff) acceptance semantics.
+                        complete_entry(app, chat_id, entry);
+                    } else if !app.is_running(chat_id) {
+                        defer_or_reject(
+                            app,
+                            chat_id,
+                            entry,
+                            "wake turn did not persist steer (accepted but not running)",
+                        );
+                    }
+                    // An accepted live turn owns its cargo until the
+                    // canonical save / settlement (noteSteersDurable +
+                    // settleSteers clear it).
+                }
+            }
+            WakeStatus::Failed => {
+                for entry in &owned {
+                    defer_or_reject(app, chat_id, entry, "wake turn failed to start");
+                }
+                parked = true;
+                break;
+            }
+        }
+    }
+    {
+        let mut wake = app.inner.wake.lock().unwrap();
+        wake.pumping.remove(chat_id);
+    }
+    // A steer may have arrived during the wind-down: restart unless parked.
+    if !parked {
+        let has_eligible = queue_entries(app, chat_id).iter().any(|e| {
+            let f = e.flags.lock().unwrap();
+            f.handed_to.is_none() && !f.waking && !f.deferred
+        });
+        if has_eligible
+            && automatic_follow_up_allowed(
+                app,
+                chat_id,
+                app.inner
+                    .wake
+                    .lock()
+                    .unwrap()
+                    .live_agents
+                    .get(chat_id)
+                    .map(String::as_str),
+            )
+        {
+            spawn_pump(app, chat_id);
+        }
+    }
+}
+
+/// Lazy stale-job sweep (jobs.ts:779-815), 30s-throttled and
+/// liveness-gated. Plugin orphans are a no-op branch this wave.
+pub(crate) fn recover_stale_jobs(app: &App) {
+    let now = now_ms();
+    {
+        let mut wake = app.inner.wake.lock().unwrap();
+        if now - wake.last_sweep_ms < SWEEP_THROTTLE_MS {
+            return;
+        }
+        wake.last_sweep_ms = now;
+    }
+    let chats = match app.inner.chats.list() {
+        Ok(chats) => chats,
+        Err(_) => return,
+    };
+    for chat in &chats {
+        let chat_id = chat.id().to_string();
+        for job in app.inner.jobs.list_jobs(&chat_id) {
+            if is_job_live(app, job.id()) {
+                continue;
+            }
+            if app.load_chat(job.chat_id()).is_err() {
+                continue;
+            }
+            if app.is_running(job.chat_id()) {
+                continue;
+            }
+            let recovered = normalize_legacy_result(app, &job);
+            if recovered
+                .delivery()
+                .is_some_and(|d| d.status == lh_core::jobs::DeliveryStatus::Pending)
+            {
+                restore_pending_deliveries(app, job.chat_id());
+                spawn_pump(app, job.chat_id());
+            } else if job.status() == "running" && job.result().is_none() {
+                if job.kind() == "plugin" {
+                    continue; // plugin recovery seam: not ported this wave
+                }
+                app.job_update(
+                    job.id(),
+                    &patch(vec![("activity", json!("recovering: re-running"))]),
+                );
+                spawn_run_job(app.clone(), job.id().to_string(), None);
+            }
+        }
+    }
+}
+
+impl App {
+    /// The `/api/jobs` entry (jobs.ts:834-844): probe-handoff restore
+    /// attempt + recovery sweep, then the store list (newest first).
+    pub fn list_jobs(&self, chat_id: &str) -> Vec<JobRecord> {
+        let failed = self
+            .inner
+            .wake
+            .lock()
+            .unwrap()
+            .failed_handoffs
+            .contains(chat_id);
+        if !self.is_running(chat_id) && !failed {
+            if let Ok(record) = self.load_chat(chat_id) {
+                if restore_probe_handoff(self, chat_id, record.messages(), false).is_some() {
+                    restore_pending_deliveries(self, chat_id);
+                    spawn_pump(self, chat_id);
+                }
+            }
+        }
+        recover_stale_jobs(self);
+        self.inner.jobs.list_jobs(chat_id)
+    }
+
+    /// The activity dock's job slice (observability.ts:90-111):
+    /// running jobs across all chats, oldest activity first, joined
+    /// with title, read-time cost and catalog context limit.
+    pub fn activity_feed(&self) -> Vec<ActivityJob> {
+        recover_stale_jobs(self);
+        let catalog = self.price_catalog();
+        let mut out: Vec<ActivityJob> = Vec::new();
+        if let Ok(chats) = self.inner.chats.list() {
+            for chat in &chats {
+                for job in self.inner.jobs.list_jobs(chat.id()) {
+                    if job.status() != "running" {
+                        continue;
+                    }
+                    let usage = job.usage();
+                    let cost_usd = catalog.job_cost(usage.as_ref());
+                    let context_limit = usage
+                        .as_ref()
+                        .and_then(|u| catalog.context_window(&u.model));
+                    out.push(ActivityJob {
+                        job,
+                        cost_usd,
+                        title: chat.title().to_string(),
+                        context_limit,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.job.updated_at().cmp(b.job.updated_at()));
+        out
+    }
+}
+
+// ─── dispatch (tool layer intercept) ────────────────────────────────────────
+
+fn is_sensitive_path(p: &Path, home: &Path, auth_file: &Path) -> bool {
+    // Mirror of lh-agent's `sensitive` (lib.rs): protected home
+    // locations, .env files, credential names, and the auth file
+    // itself. (No pub reusable guard exists in lh-agent this wave.)
+    let low = p.to_string_lossy().to_lowercase();
+    let home_low = home.to_string_lossy().to_lowercase();
+    let rel = low
+        .strip_prefix(&home_low)
+        .filter(|tail| tail.is_empty() || tail.starts_with('/'))
+        .unwrap_or("")
+        .trim_start_matches('/');
+    let denied = [
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".azure",
+        ".claude",
+        ".codex",
+        ".cursor",
+        ".gemini",
+        ".kube",
+        ".docker",
+        ".mozilla",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        ".config/gcloud",
+        ".config/google-chrome",
+        ".config/chromium",
+        ".config/bravesoftware",
+        ".config/microsoft-edge",
+        "library/keychains",
+        "library/cookies",
+        "library/safari",
+        "library/application support/google/chrome",
+        "library/application support/bravesoftware",
+        "library/application support/microsoft edge",
+        "library/application support/firefox",
+        "appdata/local/google/chrome",
+        "appdata/local/bravesoftware",
+        "appdata/local/microsoft/edge",
+        "appdata/roaming/mozilla",
+    ];
+    let basename = Path::new(&low)
+        .file_name()
+        .and_then(|x| x.to_str())
+        .unwrap_or("");
+    basename == ".env"
+        || basename.starts_with(".env.")
+        || rel.split('/').any(|x| {
+            matches!(
+                x,
+                ".netrc"
+                    | ".npmrc"
+                    | ".pypirc"
+                    | ".git-credentials"
+                    | "chatgpt-credentials.json"
+                    | "github-copilot-credentials.json"
+                    | "xai-credentials.json"
+                    | "auth.json"
+            )
+        })
+        || denied
+            .iter()
+            .any(|x| rel == *x || rel.starts_with(&format!("{x}/")))
+        || p.starts_with(auth_file)
+}
+
+fn canonical_or_parent(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+        if let Ok(c) = std::fs::canonicalize(parent) {
+            return c.join(name);
+        }
+    }
+    p.to_path_buf()
+}
+
+/// TS `resolveSourcePath` (fs-shared.ts:182-188) narrowed to D2:
+/// home-relative expansion, sensitive guard, and the settings
+/// file-access policy (`agent.fileAccess`, read fresh) containment.
+fn resolve_source_path(app: &App, raw: &str) -> Result<PathBuf, String> {
+    let home = dirs_home();
+    let lexical = if raw.is_empty() || raw == "~" {
+        home.clone()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            p
+        } else {
+            home.join(p)
+        }
+    };
+    let canonical = canonical_or_parent(&lexical);
+    let denied =
+        |candidate: &Path| is_sensitive_path(candidate, &home, &app.inner.config.auth_file);
+    if denied(&lexical) || denied(&canonical) {
+        return Err(format!(
+            "Access denied: {} is a protected location. Learner file tools cannot open it. Do not paste credentials or private transcripts into chat. Use another source or a manually reviewed, non-sensitive excerpt.",
+            canonical.display()
+        ));
+    }
+    let settings = app.inner.settings.load().unwrap_or_default();
+    let policy = settings.0.get("agent").and_then(|a| a.get("fileAccess"));
+    let restricted = policy
+        .and_then(|p| p.get("restricted"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if restricted {
+        let folders: Vec<PathBuf> = policy
+            .and_then(|p| p.get("folders"))
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(|f| {
+                        let p = if f == "~" {
+                            home.clone()
+                        } else if let Some(rest) = f.strip_prefix("~/") {
+                            home.join(rest)
+                        } else {
+                            PathBuf::from(f)
+                        };
+                        canonical_or_parent(&p)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !folders.iter().any(|root| canonical.starts_with(root)) {
+            return Err(format!(
+                "Access denied: {} is outside the allowed folders, or no allowed folders are available. Use ls without a path to list allowed folders, or ask the learner to adjust File access in Settings → Agent → Tools.",
+                canonical.display()
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
+fn cannot_open(kind_word: &str, absolute: &Path, reason: &str) -> String {
+    format!("Cannot open {kind_word} {}: {reason}", absolute.display())
+}
+
+/// TS `checkPdfPath` (jobs.ts:152-160).
+fn check_pdf_path(app: &App, raw: &str) -> Result<PathBuf, String> {
+    let absolute = resolve_source_path(app, raw)?;
+    match std::fs::metadata(&absolute) {
+        Ok(meta) if meta.is_file() => Ok(absolute),
+        Ok(_) => Err(cannot_open("PDF", &absolute, "it is not a regular file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(cannot_open("PDF", &absolute, "no such file"))
+        }
+        Err(e) => Err(cannot_open("PDF", &absolute, &e.to_string())),
+    }
+}
+
+/// TS `checkLearnerImage` (learner-image.ts:16-29), D2 subset: regular
+/// file, ≤25 MiB, mime by extension (magic-byte detection is D4+).
+fn check_learner_image(app: &App, raw: &str) -> Result<PathBuf, String> {
+    let absolute = resolve_source_path(app, raw)?;
+    let meta = match std::fs::metadata(&absolute) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(cannot_open("image", &absolute, "no such file"))
+        }
+        Err(e) => return Err(cannot_open("image", &absolute, &e.to_string())),
+    };
+    if !meta.is_file() {
+        return Err(cannot_open("image", &absolute, "it is not a regular file"));
+    }
+    if meta.len() > MAX_LEARNER_IMAGE_BYTES {
+        return Err(cannot_open(
+            "image",
+            &absolute,
+            "image exceeds 25 MiB; provide a smaller image",
+        ));
+    }
+    let ext = absolute
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
+    ) {
+        return Err(cannot_open(
+            "image",
+            &absolute,
+            "not a supported image (jpg, png, gif, webp, or bmp)",
+        ));
+    }
+    Ok(absolute)
+}
+
+fn admission_error(message: String) -> ToolResult {
+    // TS: a thrown admission error surfaces through Pi as an error
+    // tool result carrying the message verbatim (tool-execute.ts
+    // serverExecute guard; pi-run error mapping).
+    ToolResult::error(message, json!({}))
+}
+
+/// The job-tool dispatch intercept. TS `dispatch` (jobs.ts:98-109)
+/// plus per-kind admission (jobs.ts:196-222). Dedupes by toolCallId:
+/// a replay acknowledges the existing job without spawning again.
+pub(crate) fn dispatch_job_tool(
+    app: &App,
+    chat_id: &str,
+    tool_call_id: &str,
+    tool_name: &str,
+    args: &Value,
+) -> ToolResult {
+    let kind = tool_name;
+    let mut input = args.clone();
+    // Visual blank-image normalization BEFORE any save (jobs.ts:196-197).
+    if kind == "visual" {
+        let blank = input
+            .get("image")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().is_empty());
+        if blank {
+            if let Some(obj) = input.as_object_mut() {
+                obj.remove("image");
+            }
+        }
+    }
+    let existing = app
+        .inner
+        .jobs
+        .find_job_by_tool_call_id(chat_id, tool_call_id);
+    if existing.is_none() {
+        match kind {
+            "pdf" => {
+                let raw = input
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if let Err(e) = check_pdf_path(app, &raw) {
+                    return admission_error(e);
+                }
+            }
+            "visual" => {
+                let has_image = input.get("image").is_some_and(|v| !v.is_null());
+                let has_pdf = input.get("pdf").is_some_and(|v| !v.is_null());
+                if has_image && has_pdf {
+                    return admission_error("Pass either image or pdf, not both.".to_string());
+                }
+                if has_image {
+                    let raw = input["image"].as_str().unwrap_or_default().to_string();
+                    if let Err(e) = check_learner_image(app, &raw) {
+                        return admission_error(e);
+                    }
+                }
+                if has_pdf {
+                    // D2 subset: TS `checkPdfPage` also validates the
+                    // page count against the opened PDF (D4). Here:
+                    // resolved regular file only.
+                    let raw = input["pdf"]
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Err(e) = check_pdf_path(app, &raw) {
+                        return admission_error(e);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let job = match existing {
+        Some(job) => job,
+        None => match app.job_create(CreateJobInit {
+            kind: kind.to_string(),
+            chat_id: chat_id.to_string(),
+            tool_call_id: tool_call_id.to_string(),
+            input: Some(input.clone()),
+            activity: None,
+            plugin: None,
+        }) {
+            Ok(job) => {
+                spawn_run_job(app.clone(), job.id().to_string(), Some(input));
+                job
+            }
+            Err(e) => return admission_error(e.to_string()),
+        },
+    };
+    let ack = format!("Dispatched (job {}). {}", job.id(), ack_for(kind));
+    // parity: tool-execute.ts toToolResult (162-180) — a string result
+    // rides verbatim as content AND as details.
+    let mut result = ToolResult::text(ack.clone());
+    result.details = Value::String(ack);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // parity: learnharness/tests/jobs.test.ts wake/abort sections —
+    // worker concurrency law (settings.ts:798-799,605).
+    #[test]
+    fn worker_concurrency_reads_positive_safe_int_else_default_8() {
+        let settings: Settings =
+            serde_json::from_value(json!({"agent": {"workerRequestConcurrency": 3}})).unwrap();
+        assert_eq!(worker_concurrency_of(&settings), 3);
+        for bad in [json!(0), json!(-1), json!(2.5), json!("4"), json!(null)] {
+            let settings: Settings =
+                serde_json::from_value(json!({"agent": {"workerRequestConcurrency": bad}}))
+                    .unwrap();
+            assert_eq!(worker_concurrency_of(&settings), 8);
+        }
+        let empty: Settings = serde_json::from_value(json!({"version": 1})).unwrap();
+        assert_eq!(worker_concurrency_of(&empty), 8);
+    }
+
+    // parity: runner.ts parseSources (588-606)
+    #[test]
+    fn parse_sources_extracts_markdown_links_deduped_and_capped() {
+        let brief = "See [Alpha](https://a.test/x) and [Again](https://a.test/x) plus [Beta](http://b.test) and [Bad](ftp://no.test).";
+        let sources = parse_sources(brief, &["https://fetched.test/p"]);
+        assert_eq!(
+            sources,
+            json!([
+                {"title": "Alpha", "url": "https://a.test/x"},
+                {"title": "Beta", "url": "http://b.test"},
+            ])
+        );
+        // No markdown links: fetched http(s) URLs only.
+        let sources = parse_sources("plain", &["https://f.test/a", "ftp://x.test"]);
+        assert_eq!(
+            sources,
+            json!([{"title": "f.test", "url": "https://f.test/a"}])
+        );
+    }
+
+    // parity: runner.ts activityLine (570-583)
+    #[test]
+    fn activity_line_matches_runner_wording() {
+        assert_eq!(
+            activity_line("web_search", &json!({"query": "derivative rules"})),
+            "web_search: \"derivative rules\""
+        );
+        assert_eq!(
+            activity_line(
+                "web_fetch",
+                &json!({"url": "https://en.example.test/a/b?x=1"})
+            ),
+            "web_fetch: en.example.test"
+        );
+        assert_eq!(
+            activity_line("web_fetch", &json!({})),
+            "web_fetch: (no url)"
+        );
+        assert_eq!(activity_line("other_tool", &json!({})), "other_tool");
+    }
+
+    // parity: native-messages.ts probeHandoffOwed (1054-1063)
+    #[test]
+    fn probe_handoff_owed_reads_the_concluded_tail() {
+        let assistant = json!({"id": "a1", "role": "assistant", "content": [
+            {"type": "toolCall", "id": "d1", "name": "probe_done", "arguments": {}}]});
+        let result = json!({"id": "r1", "role": "toolResult", "toolCallId": "d1",
+            "toolName": "probe_done", "isError": false, "details": {"ok": true}, "content": []});
+        assert!(lh_core::messages::probe_handoff_owed(&[
+            assistant.clone(),
+            result.clone()
+        ]));
+        // A later learner message supersedes the handoff.
+        let user = json!({"id": "u1", "role": "user", "content": "hi", "timestamp": 2});
+        assert!(!lh_core::messages::probe_handoff_owed(&[
+            assistant.clone(),
+            result.clone(),
+            user
+        ]));
+        // No conclusion, no handoff.
+        assert!(!lh_core::messages::probe_handoff_owed(&[assistant]));
+        let refused = json!({"id": "r2", "role": "toolResult", "toolCallId": "d1",
+            "toolName": "probe_done", "isError": false, "details": {"ok": false}, "content": []});
+        let assistant2 = json!({"id": "a2", "role": "assistant", "content": [
+            {"type": "toolCall", "id": "d1", "name": "probe_done", "arguments": {}}]});
+        assert!(!lh_core::messages::probe_handoff_owed(&[
+            assistant2, refused
+        ]));
+    }
+
+    // ─── App-backed unit tests (dispatch / settle / delete / feed) ──
+
+    fn faux_text(text: &str) -> FauxScript {
+        FauxScript {
+            steps: vec![lh_pi_protocol::FauxStep {
+                content: vec![json!({"type": "text", "text": text})],
+                ..Default::default()
+            }],
+        }
+    }
+
+    async fn test_app(
+        turn_scripts: Vec<FauxScript>,
+        job_scripts: Vec<(&str, Vec<FauxScript>)>,
+    ) -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map: HashMap<String, std::collections::VecDeque<FauxScript>> = HashMap::new();
+        for (kind, scripts) in job_scripts {
+            map.insert(kind.to_string(), std::collections::VecDeque::from(scripts));
+        }
+        let config = crate::app::AppConfig {
+            data_dir: dir.path().join("data"),
+            auth_file: dir.path().join("auth.json"),
+            sidecar: lh_pi_client::SidecarConfig::discover(),
+            faux_scripts: Some(Arc::new(Mutex::new(std::collections::VecDeque::from(
+                turn_scripts,
+            )))),
+            job_faux_scripts: Some(Arc::new(Mutex::new(map))),
+            enable_compaction: true,
+        };
+        (App::start(config).await.unwrap(), dir)
+    }
+
+    fn seed_chat(app: &App, id: &str) {
+        let record = lh_core::chat::ChatRecord::new(
+            id.to_string(),
+            "Live chat".into(),
+            "2026-01-01T00:00:00.000Z".into(),
+        );
+        app.inner.chats.save(&record).unwrap();
+    }
+
+    async fn wait_for<F: Fn() -> bool>(what: &str, pred: F) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            if pred() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn result_text(result: &ToolResult) -> String {
+        result
+            .content
+            .first()
+            .and_then(|c| c.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    // parity: learnharness/src/agent/tools/jobs.ts dispatch (98-122) —
+    // dedupe by toolCallId (no second spawn on replay), ack text and
+    // details both carry the dispatch string; the faux research run
+    // finishes and its steer delivers through the wake turn.
+    #[tokio::test]
+    async fn dispatch_dedupes_by_tool_call_id_and_acks() {
+        let (app, _dir) = test_app(
+            vec![faux_text("Using the brief now.")],
+            vec![(
+                "research",
+                vec![faux_text("Findings. [Source](https://example.test/s)")],
+            )],
+        )
+        .await;
+        seed_chat(&app, "chat_disp");
+        let args = json!({"question": "What is true?"});
+        let first = dispatch_job_tool(&app, "chat_disp", "call_r1", "research", &args);
+        assert!(!first.is_error, "ack is not an error: {first:?}");
+        let ack = result_text(&first);
+        assert!(ack.starts_with("Dispatched (job job_"), "ack prefix: {ack}");
+        assert!(ack.ends_with(RESEARCH_ACK), "ack suffix exact: {ack}");
+        assert_eq!(first.details, Value::String(ack.clone()));
+        let second = dispatch_job_tool(&app, "chat_disp", "call_r1", "research", &args);
+        assert_eq!(result_text(&second), ack, "replay acks the existing job");
+        assert_eq!(app.inner.jobs.list_jobs("chat_disp").len(), 1);
+
+        let job_id = app.inner.jobs.list_jobs("chat_disp")[0].id().to_string();
+        let app2 = app.clone();
+        let steer_id = format!("steer_{job_id}");
+        let closure_job_id = job_id.clone();
+        wait_for("research steer delivered", move || {
+            let done = app2.inner.jobs.get_job(&closure_job_id).is_some_and(|j| {
+                j.status() == "done"
+                    && j.delivery()
+                        .is_some_and(|d| d.status == lh_core::jobs::DeliveryStatus::Delivered)
+            });
+            let in_record = app2
+                .load_chat("chat_disp")
+                .map(|r| {
+                    r.messages()
+                        .iter()
+                        .any(|m| m.get("id").and_then(Value::as_str) == Some(steer_id.as_str()))
+                })
+                .unwrap_or(false);
+            done && in_record
+        })
+        .await;
+        let job = app.inner.jobs.get_job(&job_id).unwrap();
+        assert_eq!(
+            job.result().map(|r| r["sources"].clone()),
+            Some(json!([{"title": "Source", "url": "https://example.test/s"}]))
+        );
+    }
+
+    // parity: jobs.ts admission (152-222) — pdf path and visual
+    // image/pdf gates fail the CALL (no job created); a blank image
+    // normalizes away before the both-set check.
+    #[tokio::test]
+    async fn dispatch_admission_failures_create_no_job() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        seed_chat(&app, "chat_adm");
+        let pdf = dispatch_job_tool(
+            &app,
+            "chat_adm",
+            "call_p1",
+            "pdf",
+            &json!({"path": "/definitely/missing/manual.pdf", "question": "q?"}),
+        );
+        assert!(pdf.is_error);
+        assert!(
+            result_text(&pdf).starts_with("Cannot open PDF "),
+            "{}",
+            result_text(&pdf)
+        );
+        let both = dispatch_job_tool(
+            &app,
+            "chat_adm",
+            "call_v1",
+            "visual",
+            &json!({"brief": "b", "image": "/tmp/x.png", "pdf": {"path": "/tmp/x.pdf", "page": 1}}),
+        );
+        assert!(both.is_error);
+        assert_eq!(result_text(&both), "Pass either image or pdf, not both.");
+        // Blank image "" means no image: normalization runs first, so
+        // the pdf check (not the both-set error) reports.
+        let blank = dispatch_job_tool(
+            &app,
+            "chat_adm",
+            "call_v2",
+            "visual",
+            &json!({"brief": "b", "image": "", "pdf": {"path": "/definitely/missing/x.pdf", "page": 2}}),
+        );
+        assert!(blank.is_error);
+        assert!(
+            result_text(&blank).starts_with("Cannot open PDF "),
+            "{}",
+            result_text(&blank)
+        );
+        assert!(app.inner.jobs.list_jobs("chat_adm").is_empty());
+    }
+
+    // parity: jobs.ts settleSteers (414-438) — a marker handed to the
+    // settling run but never injected returns to pending (handedTo
+    // cleared, by run_id identity); a later settlement carrying the
+    // marker completes it and acknowledges delivery.
+    #[tokio::test]
+    async fn settle_steers_requeues_stranded_and_completes_delivered() {
+        let (app, _dir) = test_app(vec![faux_text("ok")], vec![]).await;
+        seed_chat(&app, "chat_settle");
+        let job = app
+            .job_create(CreateJobInit {
+                kind: "research".into(),
+                chat_id: "chat_settle".into(),
+                tool_call_id: "call_s1".into(),
+                input: Some(json!({"question": "q?"})),
+                activity: None,
+                plugin: None,
+            })
+            .unwrap();
+        app.job_update(
+            job.id(),
+            &patch(vec![
+                ("status", json!("error")),
+                ("error", json!("Aborted by learner")),
+                ("activity", json!("aborted")),
+                ("delivery", json!({"kind": "abort", "status": "pending"})),
+            ]),
+        );
+        register_live_agent(&app, "chat_settle", "run_1", true, None);
+        let steer = build_abort_steer(&job);
+        let entry = queue_steer(&app, "chat_settle", steer.clone(), false);
+        {
+            let mut flags = entry.flags.lock().unwrap();
+            flags.handed_to = Some("run_1".to_string());
+            flags.deferred = true; // keep the pump parked during the unit settle
+        }
+        // Settled by a DIFFERENT run: the marker is not this run's to clear.
+        settle_steers(&app, "chat_settle", &[], false, Some("run_other"));
+        assert_eq!(
+            entry.flags.lock().unwrap().handed_to.as_deref(),
+            Some("run_1")
+        );
+        // Settled by run_1 without the marker: handed clears, entry stays.
+        settle_steers(&app, "chat_settle", &[], false, Some("run_1"));
+        assert_eq!(entry.flags.lock().unwrap().handed_to, None);
+        assert_eq!(queue_entries(&app, "chat_settle").len(), 1);
+        // Settlement carrying the marker completes + acknowledges.
+        settle_steers(
+            &app,
+            "chat_settle",
+            std::slice::from_ref(&steer),
+            false,
+            Some("run_1"),
+        );
+        assert!(queue_entries(&app, "chat_settle").is_empty());
+        let job = app.inner.jobs.get_job(job.id()).unwrap();
+        assert_eq!(
+            job.delivery(),
+            Some(lh_core::jobs::Delivery {
+                kind: lh_core::jobs::DeliveryKind::Abort,
+                status: lh_core::jobs::DeliveryStatus::Delivered,
+            })
+        );
+        assert_eq!(job.error(), Some("Aborted by learner"));
+    }
+
+    // parity: jobs.ts session deletion (discard + deleteJobsForChat)
+    // and observability.ts activityFeed job slice (90-111).
+    #[tokio::test]
+    async fn delete_chat_refused_while_job_live_and_activity_feed_joins() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        seed_chat(&app, "chat_live");
+        let job = app
+            .job_create(CreateJobInit {
+                kind: "research".into(),
+                chat_id: "chat_live".into(),
+                tool_call_id: "call_l1".into(),
+                input: Some(json!({"question": "q?"})),
+                activity: None,
+                plugin: None,
+            })
+            .unwrap();
+        app.job_update(
+            job.id(),
+            &patch(vec![(
+                "usage",
+                json!({"model": "faux:faux", "inputTokens": 10, "outputTokens": 2, "steps": 1}),
+            )]),
+        );
+        app.inner.job_runs.lock().unwrap().insert(
+            job.id().to_string(),
+            JobRunEntry {
+                run_id: "run_live".to_string(),
+                cancel: CancellationToken::new(),
+            },
+        );
+        assert!(matches!(app.delete_chat("chat_live"), Err(AppError::Busy)));
+        let feed = app.activity_feed();
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].job.id(), job.id());
+        assert_eq!(feed[0].title, "Live chat");
+        assert_eq!(
+            feed[0].cost_usd, None,
+            "faux model is unpriced, never fake $0"
+        );
+        assert_eq!(feed[0].context_limit, None);
+        app.inner.job_runs.lock().unwrap().remove(job.id());
+        app.delete_chat("chat_live").unwrap();
+        assert!(app.inner.jobs.list_jobs("chat_live").is_empty());
+        assert!(app.load_chat("chat_live").is_err());
+    }
+}

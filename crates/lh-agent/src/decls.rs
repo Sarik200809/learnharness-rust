@@ -8,7 +8,7 @@
 
 use crate::{AgentKind, ToolSettings};
 use lh_pi_protocol::ToolDecl;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 
 /// Tools the TS app registers that this port cannot execute yet. Their
 /// definitions are ported and pinned below, but they are not sent to the model
@@ -38,7 +38,16 @@ fn registry(kind: AgentKind, s: &ToolSettings) -> Vec<ToolDecl> {
     match kind {
         AgentKind::Prober => {
             let mut out = vec![if s.explain { recall() } else { probe() }, ask()];
-            out.extend([read(), ls(), find(), grep(), research(), pdf()]);
+            out.extend([read(), ls(), find(), grep()]);
+            // Job toggles (prober/teacher only): `filterEnabledTools`
+            // on the resolved settings map (tools.ts:317-346). Practice
+            // below stays unfiltered (practice.ts:217-218).
+            if s.research {
+                out.push(research());
+            }
+            if s.pdf {
+                out.push(pdf());
+            }
             out.extend([list_sessions(), list_propositions(), probe_done()]);
             if s.claude_family {
                 out.push(send_to_user());
@@ -48,7 +57,18 @@ fn registry(kind: AgentKind, s: &ToolSettings) -> Vec<ToolDecl> {
         AgentKind::Teacher => {
             let mut out = vec![if s.explain { explain() } else { quiz() }, ask()];
             out.extend([read(), ls(), find(), grep(), show_image(), plan_init()]);
-            out.extend([research(), demo(), visual(), pdf()]);
+            if s.research {
+                out.push(research());
+            }
+            if s.demo {
+                out.push(demo());
+            }
+            if s.visual {
+                out.push(visual());
+            }
+            if s.pdf {
+                out.push(pdf());
+            }
             if s.claude_family {
                 out.push(send_to_user());
             }
@@ -841,6 +861,7 @@ mod tests {
             let settings = ToolSettings {
                 explain: case["explain"] == true,
                 claude_family: case["claudeFamily"] == true,
+                ..Default::default()
             };
             let actual = registry(kind, &settings);
             let names: Vec<&str> = actual.iter().map(|d| d.name.as_str()).collect();
