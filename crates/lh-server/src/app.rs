@@ -1751,3 +1751,110 @@ impl App {
         crate::deletion::delete_folder_with_sessions(self, folder_id, mode, raw_scope).await
     }
 }
+
+// ─── plugins (P1b host skeleton) ────────────────────────────────────────────
+
+impl App {
+    /// The plugin host, created at `App::start` (or lazily here).
+    /// TS: `getPluginHost` (`src/server/plugins.ts:109-113`).
+    pub fn plugin_host(&self) -> Arc<crate::plugin_host::PluginHost> {
+        if let Some(host) = self.inner.plugin_host.lock().unwrap().clone() {
+            return host;
+        }
+        let roots =
+            crate::plugin_host::HostRoots::for_data_dir(&self.inner.config.data_dir);
+        let host = Arc::new(crate::plugin_host::PluginHost::new(
+            self.clone(),
+            roots,
+        ));
+        let mut slot = self.inner.plugin_host.lock().unwrap();
+        match &*slot {
+            Some(existing) => existing.clone(),
+            None => {
+                *slot = Some(host.clone());
+                host
+            }
+        }
+    }
+
+    /// Replace the plugin host (test seam: custom roots / registries
+    /// before any discovery runs).
+    pub fn install_plugin_host(&self, host: Arc<crate::plugin_host::PluginHost>) {
+        *self.inner.plugin_host.lock().unwrap() = Some(host);
+    }
+
+    /// Register one compile-time native plugin with the host.
+    pub fn register_native_plugin(&self, plugin: Arc<dyn crate::plugin_host::NativePlugin>) {
+        self.plugin_host().register_native(plugin);
+    }
+
+    /// Discover packages and return their infos, sorted by id
+    /// (discovery rescans on every call in P1b). TS: `GET
+    /// /api/plugins` list + `refresh` (plugin-host.ts:746-749,864).
+    pub async fn list_plugins(
+        &self,
+    ) -> Result<Vec<lh_core::plugins::PluginInfo>, crate::plugin_host::HostError> {
+        self.plugin_host().discover().await
+    }
+
+    /// Enable/disable one package (persists state, activates native
+    /// plugins). TS: `setEnabled` (plugin-host.ts:828-863).
+    pub async fn set_plugin_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<lh_core::plugins::PluginInfo, crate::plugin_host::HostError> {
+        self.plugin_host().set_enabled(id, enabled).await
+    }
+
+    /// Toggle Community mode (fences before persisting when turning
+    /// off). TS: `disableCommunity` / `setCommunityEnabled`
+    /// (plugin-host.ts:552-579,801-827).
+    pub async fn set_community_plugins_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<(), crate::plugin_host::HostError> {
+        self.plugin_host().set_community_enabled(enabled).await
+    }
+
+    /// Whether Community plugin code may run in this process.
+    pub fn plugin_community_enabled(&self) -> bool {
+        self.plugin_host().community_enabled()
+    }
+
+    /// Call one loaded plugin operation. TS: `call`
+    /// (plugin-host.ts:865-873); `undefined` results are `null`.
+    pub async fn call_plugin(
+        &self,
+        id: &str,
+        operation: &str,
+        input: Option<Value>,
+    ) -> Result<Value, crate::plugin_host::HostError> {
+        self.plugin_host().call(id, operation, input).await
+    }
+
+    /// The per-turn contributions snapshot for one agent kind.
+    /// TS: `agentContributions` (plugin-host.ts:607-712).
+    pub fn plugin_contributions(
+        &self,
+        kind: lh_agent::AgentKind,
+        reserved: &std::collections::HashSet<String>,
+    ) -> lh_agent::PluginContributions {
+        self.plugin_host().contributions(kind, reserved)
+    }
+
+    /// The host-global worker registry (background-tool seam, P2);
+    /// per-plugin registries live on the loaded packages
+    /// (`plugin_worker_registry`).
+    pub fn plugin_workers(&self) -> Arc<crate::plugin_host::WorkerRegistry> {
+        self.plugin_host().global_workers()
+    }
+
+    /// The live worker registry of one loaded plugin, if any.
+    pub fn plugin_worker_registry(
+        &self,
+        plugin_id: &str,
+    ) -> Option<Arc<crate::plugin_host::WorkerRegistry>> {
+        self.plugin_host().worker_registry_for(plugin_id)
+    }
+}

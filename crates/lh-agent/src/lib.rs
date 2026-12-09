@@ -6,7 +6,11 @@ pub mod demo;
 pub mod extraction;
 pub mod heal;
 pub mod options;
+pub mod plugin_contributions;
 pub mod visual;
+pub use plugin_contributions::{
+    PluginContributions, PluginToolContribution, PluginToolExecute,
+};
 pub use options::{answer_tool_result, display_options, question_kind, DisplayOption};
 
 pub use decls::{

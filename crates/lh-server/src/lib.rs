@@ -19,6 +19,7 @@ pub mod compaction;
 pub mod deletion;
 pub mod extraction;
 pub mod graph_read;
+pub mod plugin_host;
 pub mod pricing;
 pub mod search;
 pub mod side_chat;
@@ -45,6 +46,13 @@ mod turn;
 pub use app::{
     App, AppConfig, AppError, AppEvent, ChatSettingsOutcome, CreatedChat, ModelRef,
     SettingsSummary,
+};
+pub use plugin_host::{
+    noop_cleanup, AgentsStub, AssetData, CleanupFn, CleanupStack, EngineResolverOverride,
+    EventsService, HostError, HostRoots, InferenceFacade, InferenceRequest, LearningFacade,
+    NativePlugin, PluginConflict, PluginCtx, PluginHandler, PluginHost, PluginModelSpec,
+    PluginNotification, SessionInfo, UnregisterFn, WorkerDef, WorkerRegistry,
+    WorkerStartOptions, WorkerToolDef, CORE_PLUGIN_IDS,
 };
 pub use pricing::SessionPricing;
 pub use deletion::{ChatDeleteMode, ChatDeleteOutcome, ChatDeletionStats, SideChatStopper};
