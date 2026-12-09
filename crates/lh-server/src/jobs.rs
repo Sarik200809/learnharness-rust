@@ -4,10 +4,7 @@
 //! (dispatch/admission/acks), `src/agent/subagents/pi-run.ts` (usage fold),
 //! `src/agent/subagents/aborts.ts` (live registry). Spec 03 §4, design D2.
 //!
-//! INTERIM (D5 remaining, documented deviations — the demo/visual
-//! decls stay `NOT_YET_EXECUTABLE` in `lh-agent`, so production models
-//! cannot dispatch them; the paths below are reached by tests and by
-//! crash-recovery of seeded jobs):
+//! INTERIM (visual only, V4 pending):
 //! - The research kind runner (D3 + D4 pdf tools) carries the real
 //!   `web_search`/`web_fetch` + `web_fetch_pdf`/`pdf_*` tool set with
 //!   the verbatim researcher prompt, behind a per-job temp dir.
@@ -15,10 +12,15 @@
 //!   `PiClient::run_agent` (finish_turn=end per turn, real tool
 //!   execution between calls, unread-finish gate) — see
 //!   `run_pdf_reader_driver`.
-//! - The demo/visual kind runners still run `tools: []` and shape the
+//! - The demo kind runner (V3) is the real builder loop: headless
+//!   unavailable pre-check, `write_demo`/`run_demo` tools against the
+//!   `lh-browser` verifier seam, and the final-verification gate —
+//!   see `run_demo_job`. The `demo` dispatch decl left
+//!   `NOT_YET_EXECUTABLE` with it.
+//! - The visual kind runner still runs `tools: []` and shapes the
 //!   result from the final text (empty text yields the TS failure
 //!   shapes, delivered as failure steers — never a fabricated
-//!   artifact). D5 replaces these loops.
+//!   artifact). V4 replaces this loop.
 //! - Visual/pdf admission (D4 deepened): both-set rejection, image
 //!   magic-byte sniff + size, PDF page-count check for visual.
 //!
@@ -32,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use lh_browser::RunDemoOptions;
 use lh_core::ids::{new_id, now_ms};
 use lh_core::jobs::{
     accumulate_job_usage, build_abort_steer, build_job_failure_steer, build_probe_handoff_steer,
@@ -680,8 +683,19 @@ fn refuse(app: &App, job_id: &str, reason: &str, input: Option<Value>) {
 
 // ─── the sub-agent loop (kind runners) ──────────────────────────────────────
 
+/// TS `BuilderState` (demo-builder.ts:78-83): the document the
+/// builder wrote, the html its last `run_demo` actually tested, and
+/// that run's result — the verify gate compares all three.
+#[derive(Default)]
+struct DemoBuilderState {
+    html: Option<String>,
+    tested_html: Option<String>,
+    last_result: Option<lh_browser::DemoRunResult>,
+}
+
 /// The handler seam every kind runner drives. Research routes its web
-/// tools here (D3); the other kinds still delegate to `lh_agent`.
+/// tools here (D3); demo routes `write_demo`/`run_demo` here (V3);
+/// the other kinds still delegate to `lh_agent`.
 struct JobHandler {
     app: App,
     job_id: String,
@@ -702,6 +716,10 @@ struct JobHandler {
     /// loop regains control between calls and executes the real tools
     /// itself (pdf-reader.ts hand loop).
     pdf_stub: bool,
+    /// Demo-builder state (V3), shared with the kind runner so the
+    /// verify gate can read it after the agent loop. `None` unless
+    /// this is a demo run.
+    demo_state: Option<Arc<Mutex<DemoBuilderState>>>,
 }
 
 fn dirs_home() -> PathBuf {
@@ -742,6 +760,23 @@ fn js_string(v: &Value) -> String {
             .join(","),
         Value::Object(_) => "[object Object]".to_string(),
     }
+}
+
+/// JS `String.prototype.slice(0, n)` (UTF-16 units, never splitting a
+/// surrogate pair — a pair that would straddle the cut is dropped,
+/// the BMP-visible behaviour of the TS call sites).
+fn js_slice_utf16(s: &str, max_units: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in s.chars() {
+        let w = if (c as u32) > 0xffff { 2 } else { 1 };
+        if used + w > max_units {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    out
 }
 
 /// TS `numOr` (pdf-reader.ts:407-409): finite numbers pass, else default.
@@ -876,6 +911,12 @@ impl RunHandler for JobHandler {
                 let dir = self.pdf_dir.clone().unwrap();
                 researcher_pdf_tool(&p.tool_name, &p.args, &dir)
             }
+            // The demo builder tools (demo-builder.ts:99-147). Their
+            // ERROR:/HEADLESS strings are ordinary result text —
+            // tool-execute.ts `toToolResult` maps string results
+            // verbatim and never sets isError for them.
+            "write_demo" if self.demo_state.is_some() => self.execute_write_demo(&p.args),
+            "run_demo" if self.demo_state.is_some() => self.execute_run_demo(&p.args).await,
             _ => {
                 let mut ctx = self.ctx.lock().unwrap();
                 lh_agent::execute_tool(&p.tool_name, &p.tool_call_id, &p.args, &mut ctx)
@@ -926,6 +967,98 @@ impl RunHandler for JobHandler {
         if let Ok(value) = serde_json::to_value(&next) {
             self.app
                 .job_update(&self.job_id, &patch(vec![("usage", value)]));
+        }
+    }
+}
+
+/// TS `toToolResult` for a string result (tool-execute.ts:176-179):
+/// the string rides verbatim as content AND as details, never an
+/// error result — the demo tools' ERROR: lines included.
+fn demo_text_result(text: String) -> ToolResult {
+    let mut result = ToolResult::text(text.clone());
+    result.details = Value::String(text);
+    result
+}
+
+impl JobHandler {
+    fn demo_activity(&self, line: String) {
+        self.app
+            .job_update(&self.job_id, &patch(vec![("activity", json!(line))]));
+    }
+
+    /// `write_demo` (demo-builder.ts:112-117): an empty/blank document
+    /// is an ERROR string and leaves the state untouched; otherwise
+    /// the html is saved and the KB activity line recorded.
+    fn execute_write_demo(&self, args: &Value) -> ToolResult {
+        let html = args.get("html").and_then(Value::as_str).unwrap_or_default();
+        if html.trim().is_empty() {
+            return demo_text_result("ERROR: empty document — write the full HTML.".to_string());
+        }
+        let state = self.demo_state.clone().expect("guarded by the caller");
+        state.lock().unwrap().html = Some(html.to_string());
+        let len = lh_agent::demo::js_len(html);
+        self.demo_activity(format!(
+            "write_demo: {} KB",
+            lh_agent::demo::js_to_fixed_1(len as f64 / 1024.0)
+        ));
+        demo_text_result(format!(
+            "Saved ({len} bytes). Now call run_demo to test it — never deliver untested."
+        ))
+    }
+
+    /// `run_demo` (demo-builder.ts:126-144): nothing-to-run and
+    /// headless-unavailable are result strings; a verifier throw is
+    /// the browser-error string + activity line (state untouched);
+    /// a completed run stamps tested_html/last_result and reports
+    /// the counts/clean activity plus `formatRunResult` text.
+    async fn execute_run_demo(&self, args: &Value) -> ToolResult {
+        let state = self.demo_state.clone().expect("guarded by the caller");
+        let html = {
+            let guard = state.lock().unwrap();
+            match guard.html.clone() {
+                Some(html) => html,
+                None => {
+                    return demo_text_result(
+                        "ERROR: nothing to run — call write_demo first.".to_string(),
+                    );
+                }
+            }
+        };
+        let verifier = self.app.demo_verifier_seam();
+        if let Some(reason) = verifier.unavailable_reason() {
+            return demo_text_result(format!("HEADLESS UNAVAILABLE: {reason}"));
+        }
+        // TS: `probe ? { probe } : undefined` — an empty probe is no probe.
+        let probe = args
+            .get("probe")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let opts = RunDemoOptions {
+            probe,
+            ..Default::default()
+        };
+        match verifier.run_demo(&html, opts).await {
+            Err(e) => {
+                self.demo_activity("run_demo: browser error".to_string());
+                demo_text_result(format!("HEADLESS ERROR (retrying may help): {e}"))
+            }
+            Ok(result) => {
+                self.demo_activity(if result.ok {
+                    "run_demo: clean".to_string()
+                } else {
+                    format!(
+                        "run_demo: {}",
+                        lh_agent::demo::summarize_counts(&result)
+                    )
+                });
+                {
+                    let mut guard = state.lock().unwrap();
+                    guard.tested_html = Some(html);
+                    guard.last_result = Some(result.clone());
+                }
+                demo_text_result(lh_agent::demo::format_run_result(&result))
+            }
         }
     }
 }
@@ -981,8 +1114,9 @@ fn researcher_pdf_tool(name: &str, args: &Value, dir: &Path) -> ToolResult {
     }
 }
 
-/// One sub-agent run (tool-less interim for demo/visual; the researcher
-/// passes its web+pdf tool set, prompt, pdf dir, and fetched tracker);
+/// One sub-agent run (tool-less interim for visual; the researcher
+/// passes its web+pdf tool set, prompt, pdf dir, and fetched tracker,
+/// the demo builder its two tools and shared state);
 /// returns the final assistant text (pi-run.ts:179-187 text law), or
 /// the thrown-reason string.
 #[allow(clippy::too_many_arguments)]
@@ -995,6 +1129,7 @@ fn make_job_handler(
     fetched_urls: Option<Arc<Mutex<Vec<String>>>>,
     pdf_dir: Option<PathBuf>,
     pdf_stub: bool,
+    demo_state: Option<Arc<Mutex<DemoBuilderState>>>,
 ) -> Arc<JobHandler> {
     Arc::new(JobHandler {
         app: app.clone(),
@@ -1015,6 +1150,7 @@ fn make_job_handler(
         fetched_urls,
         pdf_dir,
         pdf_stub,
+        demo_state,
     })
 }
 
@@ -1031,8 +1167,19 @@ async fn run_subagent_loop(
     tools: Vec<lh_pi_protocol::ToolDecl>,
     fetched_urls: Option<Arc<Mutex<Vec<String>>>>,
     pdf_dir: Option<PathBuf>,
+    demo_state: Option<Arc<Mutex<DemoBuilderState>>>,
 ) -> Result<String, String> {
-    let handler = make_job_handler(app, job, engine, cancel, usage, fetched_urls, pdf_dir, false);
+    let handler = make_job_handler(
+        app,
+        job,
+        engine,
+        cancel,
+        usage,
+        fetched_urls,
+        pdf_dir,
+        false,
+        demo_state,
+    );
     let settings = app.inner.settings.load().unwrap_or_default();
     // Job runs carry the fresh-settings worker limit (D2a protocol:
     // `workerConcurrency` present only on worker runs; TS wraps only
@@ -1097,8 +1244,9 @@ async fn run_subagent_loop(
 }
 
 /// The kind-runner seam. TS: `KIND_RUNNERS` (runner.ts:185-193).
-/// Research carries the real web tools (D3); demo/visual/pdf keep the
-/// D2 interim tool-less bodies (see module doc).
+/// Research carries the real web tools (D3), demo the real builder
+/// loop (V3), pdf the real driver loop (D4); visual keeps the D2
+/// interim tool-less body (see module doc).
 #[async_trait]
 pub(crate) trait KindRunner: Send + Sync {
     async fn run(
@@ -1179,6 +1327,7 @@ impl KindRunner for InterimKindRunner {
                     tools,
                     Some(fetched_urls.clone()),
                     Some(pdf_dir.clone()),
+                    None,
                 )
                 .await;
                 let _ = std::fs::remove_dir_all(&pdf_dir);
@@ -1191,28 +1340,7 @@ impl KindRunner for InterimKindRunner {
                 let fetched = fetched_urls.lock().unwrap().clone();
                 Ok(json!({"brief": brief.clone(), "sources": parse_sources(&brief, &fetched)}))
             }
-            "demo" => {
-                let title = input
-                    .as_ref()
-                    .and_then(|i| i.get("title"))
-                    .and_then(Value::as_str)
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or("Interactive demo")
-                    .to_string();
-                let brief = input
-                    .as_ref()
-                    .and_then(|i| i.get("brief"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                app.job_update(&job_id, &patch(vec![("activity", json!("building demo"))]));
-                let prompt = format!("Title: {title}\n\nBrief: {brief}");
-                let text = run_subagent_loop(
-                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None, None,
-                )
-                .await?;
-                Ok(json!({"title": title, "html": text.trim(), "tested": true}))
-            }
+            "demo" => run_demo_job(app, job, engine, input.as_ref(), cancel, usage, run_id).await,
             "visual" => {
                 let brief = input
                     .as_ref()
@@ -1249,7 +1377,7 @@ impl KindRunner for InterimKindRunner {
                     ));
                 }
                 let text = run_subagent_loop(
-                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None, None,
+                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None, None, None,
                 )
                 .await?;
                 Ok(json!({"svg": text.trim()}))
@@ -1266,6 +1394,145 @@ impl KindRunner for InterimKindRunner {
             }
         }
     }
+}
+
+/// The demo builder kind runner: TS `runDemoJob` (runner.ts:412-447)
+/// over `runDemoBuilder` (demo-builder.ts:184-257). Engine resolution
+/// — and its refusal precedence — already happened in `run_job`,
+/// exactly TS's order (engine pick + refuse, runner.ts:208-264, THEN
+/// the builder's unavailable pre-check, demo-builder.ts:190-193); the
+/// per-kind faux queue pops its script at that earlier resolve, so an
+/// unavailable demo job consumes its script without the builder ever
+/// running (TS's pointer override is unconsumed — a test-seam
+/// artifact only, pinned in tests/demo.rs). The loop ends when the
+/// model stops calling tools: no maxTurns, no shouldStop, no submit
+/// tool (demo-builder.ts:205-217; pi-run.ts:105-110). Returns the
+/// DemoResult value (builder-crash and gate failures are result
+/// shapes, not errors); `Err("aborted")` only when the abort token
+/// fired, so `run_job` leaves the record to the abort path.
+#[allow(clippy::too_many_arguments)]
+async fn run_demo_job(
+    app: &App,
+    job: &JobRecord,
+    engine: &ModelSpec,
+    input: Option<&Value>,
+    cancel: &CancellationToken,
+    usage: Arc<Mutex<Option<JobUsage>>>,
+    run_id: &str,
+) -> Result<Value, String> {
+    let job_id = job.id().to_string();
+    // parity: runner.ts:422-424 (title/brief narrowing), then the
+    // builder's own trim/fallbacks (demo-builder.ts:186-187).
+    let raw_title = input
+        .and_then(|i| i.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let raw_brief = input
+        .and_then(|i| i.get("brief"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (title, prompt) = lh_agent::demo::demo_builder_prompt(raw_title, raw_brief);
+    // parity: runner.ts:427 — activity first, before the builder runs.
+    app.job_update(&job_id, &patch(vec![("activity", json!("building demo"))]));
+    let verifier = app.demo_verifier_seam();
+    // parity: demo-builder.ts:190-193 — the unavailable short-circuit
+    // (notes are the bare reason; the HEADLESS UNAVAILABLE: prefix
+    // belongs only to the run_demo tool result, :129).
+    if let Some(reason) = verifier.unavailable_reason() {
+        return Ok(json!({
+            "title": title,
+            "html": "",
+            "tested": true,
+            "notes": format!("FAILED: {reason}"),
+        }));
+    }
+    let state = Arc::new(Mutex::new(DemoBuilderState::default()));
+    let run = run_subagent_loop(
+        app,
+        job,
+        engine,
+        &prompt,
+        cancel,
+        usage,
+        run_id,
+        lh_agent::DEMO_BUILDER_INSTRUCTIONS,
+        lh_agent::demo::demo_tool_decls(),
+        None,
+        None,
+        Some(state.clone()),
+    )
+    .await;
+    let final_text = match run {
+        Err(e) if cancel.is_cancelled() => return Err(e),
+        // parity: the builder catch (demo-builder.ts:219-222).
+        Err(e) => {
+            return Ok(json!({
+                "title": title,
+                "html": "",
+                "tested": true,
+                "notes": format!("FAILED: the builder crashed — {e}"),
+            }));
+        }
+        Ok(text) => text,
+    };
+    let (html, tested_html, last_ok) = {
+        let guard = state.lock().unwrap();
+        (
+            guard.html.clone(),
+            guard.tested_html.clone(),
+            guard.last_result.as_ref().is_some_and(|r| r.ok),
+        )
+    };
+    // parity: demo-builder.ts:225-232 — never wrote; the note carries
+    // the raw (untrimmed) final text sliced to 300 UTF-16 units.
+    let Some(html) = html else {
+        let notes = if final_text.is_empty() {
+            "FAILED: the builder never wrote a demo.".to_string()
+        } else {
+            format!(
+                "FAILED: the builder never wrote a demo. ({})",
+                js_slice_utf16(&final_text, 300)
+            )
+        };
+        return Ok(json!({"title": title, "html": "", "tested": true, "notes": notes}));
+    };
+    // parity: the verify gate (demo-builder.ts:234-254) — the delivered
+    // html must itself carry a clean headless run. A never-passed demo
+    // is NOT delivered: html "" + FAILED notes (the job lands error
+    // via finishJob's isSubagentFailure, runner.ts:438-440).
+    if tested_html.as_deref() != Some(html.as_str()) || !last_ok {
+        app.job_update(&job_id, &patch(vec![("activity", json!("final verification"))]));
+        match verifier.run_demo(&html, RunDemoOptions::default()).await {
+            Err(e) => {
+                return Ok(json!({
+                    "title": title,
+                    "html": "",
+                    "tested": true,
+                    "notes": format!("FAILED: final verification crashed — {e}"),
+                }));
+            }
+            Ok(verify) if !verify.ok => {
+                return Ok(json!({
+                    "title": title,
+                    "html": "",
+                    "tested": true,
+                    "notes": format!(
+                        "FAILED: the demo never passed headless verification ({}).",
+                        lh_agent::demo::failure_summary(Some(&verify))
+                    ),
+                }));
+            }
+            Ok(_) => {}
+        }
+    }
+    // parity: demo-builder.ts:188,256 — notes are the trimmed final
+    // text, omitted from the result when empty.
+    let mut result = json!({"title": title, "html": html, "tested": true});
+    let notes = final_text.trim();
+    if !notes.is_empty() {
+        result["notes"] = json!(notes);
+    }
+    Ok(result)
 }
 
 /// TS `fs.mkdtemp(path.join(os.tmpdir(), "lh-research-"))` (runner.ts:373):
@@ -1605,7 +1872,7 @@ async fn run_pdf_reader_driver(
     let prompt = format!(
         "PDF path: {path_display}\nQuestion (what the teacher needs from this document): {question_text}\n\nRead the document per your doctrine, then produce your final brief in the required format."
     );
-    let handler = make_job_handler(app, job, engine, cancel, usage, None, None, true);
+    let handler = make_job_handler(app, job, engine, cancel, usage, None, None, true, None);
     let settings = app.inner.settings.load().unwrap_or_default();
     let concurrency = worker_concurrency_of(&settings);
     let session_id = new_id("run");
@@ -3791,5 +4058,198 @@ mod tests {
             resolve_job_model(&app, "research"),
             Err(JobRefusal::KeyMissing(_))
         ));
+    }
+
+    // ─── V3 demo-builder tools (demo-builder.ts:99-147) ──────────────────
+    // Handler-level pins: exact result strings (ERROR: lines are
+    // ordinary text, never isError — tool-execute.ts toToolResult),
+    // activity lines, and state stamps. The job-level gate is pinned
+    // in tests/demo.rs.
+    struct UnavailableDemoVerifier;
+
+    #[async_trait::async_trait]
+    impl lh_browser::DemoVerifier for UnavailableDemoVerifier {
+        fn unavailable_reason(&self) -> Option<String> {
+            Some("no chrome here".to_string())
+        }
+        async fn run_demo(
+            &self,
+            _html: &str,
+            _opts: lh_browser::RunDemoOptions,
+        ) -> Result<lh_browser::DemoRunResult, lh_browser::BrowserError> {
+            Err(lh_browser::BrowserError::Protocol(
+                "should not run".to_string(),
+            ))
+        }
+    }
+
+    async fn demo_test_handler(
+        app: &App,
+        chat_id: &str,
+    ) -> (Arc<JobHandler>, Arc<Mutex<DemoBuilderState>>, String) {
+        seed_chat(app, chat_id);
+        let job = app
+            .job_create(CreateJobInit {
+                kind: "demo".into(),
+                chat_id: chat_id.into(),
+                tool_call_id: "call_demo_unit".into(),
+                input: Some(json!({"title": "T", "brief": "b"})),
+                activity: None,
+                plugin: None,
+            })
+            .unwrap();
+        let state = Arc::new(Mutex::new(DemoBuilderState::default()));
+        let engine = ModelSpec {
+            provider: "faux".to_string(),
+            id: "faux".to_string(),
+            thinking_level: None,
+            faux: None,
+            custom_provider: None,
+        };
+        let handler = make_job_handler(
+            app,
+            &job,
+            &engine,
+            &CancellationToken::new(),
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            false,
+            Some(state.clone()),
+        );
+        (handler, state, job.id().to_string())
+    }
+
+    async fn exec_demo_tool(handler: &JobHandler, name: &str, args: Value) -> ToolResult {
+        <JobHandler as RunHandler>::execute_tool(
+            handler,
+            ToolExecuteParams {
+                run_id: "run_demo_unit".to_string(),
+                tool_call_id: "call_demo_unit".to_string(),
+                tool_name: name.to_string(),
+                args,
+            },
+        )
+        .await
+    }
+
+    fn job_activity(app: &App, job_id: &str) -> String {
+        app.inner
+            .jobs
+            .get_job(job_id)
+            .map(|j| j.activity().to_string())
+            .unwrap_or_default()
+    }
+
+    // parity: demo-builder.ts:112-144 — write/run happy path, empty
+    // write, run-before-write, KB + clean activity lines, state stamps.
+    #[tokio::test]
+    async fn demo_tools_write_run_strings_activity_and_state() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        let fake = Arc::new(lh_browser::fake::FakeVerifier::ok());
+        app.set_demo_verifier(fake.clone());
+        let (handler, state, job_id) = demo_test_handler(&app, "chat_demo_tools").await;
+
+        // run_demo before write_demo: ERROR string, not an error result.
+        let early = exec_demo_tool(&handler, "run_demo", json!({})).await;
+        assert!(!early.is_error, "{early:?}");
+        assert_eq!(
+            result_text(&early),
+            "ERROR: nothing to run — call write_demo first."
+        );
+
+        // Blank write: ERROR string, state untouched; the activity
+        // keeps the bare tool-start line (onToolStart, :215).
+        let blank = exec_demo_tool(&handler, "write_demo", json!({"html": "   "})).await;
+        assert!(!blank.is_error, "{blank:?}");
+        assert_eq!(result_text(&blank), "ERROR: empty document — write the full HTML.");
+        assert_eq!(blank.details, Value::String(result_text(&blank)));
+        assert!(state.lock().unwrap().html.is_none());
+        assert_eq!(job_activity(&app, &job_id), "write_demo");
+
+        // Real write: KB activity (JS toFixed(1)) + Saved text.
+        let html = "x".repeat(2048);
+        let saved = exec_demo_tool(&handler, "write_demo", json!({"html": html})).await;
+        assert_eq!(
+            result_text(&saved),
+            "Saved (2048 bytes). Now call run_demo to test it — never deliver untested."
+        );
+        assert_eq!(job_activity(&app, &job_id), "write_demo: 2.0 KB");
+        assert_eq!(state.lock().unwrap().html.as_deref(), Some(html.as_str()));
+
+        // Clean run: PASSED text, clean activity, tested stamps.
+        let ran = exec_demo_tool(&handler, "run_demo", json!({})).await;
+        assert_eq!(
+            result_text(&ran),
+            "PASSED: no console errors, no uncaught errors, no failed requests. If you are satisfied, finish with your notes; otherwise keep improving and re-test."
+        );
+        assert_eq!(job_activity(&app, &job_id), "run_demo: clean");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.tested_html.as_deref(), Some(html.as_str()));
+            assert!(guard.last_result.as_ref().is_some_and(|r| r.ok));
+        }
+        assert_eq!(fake.calls().len(), 1);
+        assert_eq!(fake.calls()[0].html, html);
+        assert_eq!(fake.calls()[0].probe, None);
+    }
+
+    // parity: demo-builder.ts:140-143 (counts activity + FAILED text)
+    // and :133-137 (browser error string + activity, state untouched).
+    #[tokio::test]
+    async fn demo_run_failure_counts_and_browser_error() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        let (handler, state, job_id) = demo_test_handler(&app, "chat_demo_fail").await;
+        let html = "<!doctype html><html><body>broken</body></html>";
+        app.set_demo_verifier(Arc::new(lh_browser::fake::FakeVerifier::new(
+            lh_browser::DemoRunResult::new(
+                vec!["Uncaught ReferenceError: foo is not defined".to_string()],
+                vec![],
+                vec![],
+                None,
+                false,
+            ),
+        )));
+        let _ = exec_demo_tool(&handler, "write_demo", json!({"html": html})).await;
+        let ran = exec_demo_tool(&handler, "run_demo", json!({})).await;
+        assert!(!ran.is_error, "{ran:?}");
+        assert_eq!(job_activity(&app, &job_id), "run_demo: 1 console error");
+        assert_eq!(
+            result_text(&ran),
+            "FAILED: 1 console error.\nConsole errors:\n- Uncaught ReferenceError: foo is not defined\nFix the document (write_demo) and re-test (run_demo)."
+        );
+
+        // Verifier throw: browser-error string, state stamps untouched.
+        app.set_demo_verifier(Arc::new(lh_browser::fake::FakeVerifier::failing(
+            "kaput",
+        )));
+        let crashed = exec_demo_tool(&handler, "run_demo", json!({})).await;
+        assert!(!crashed.is_error, "{crashed:?}");
+        assert_eq!(
+            result_text(&crashed),
+            "HEADLESS ERROR (retrying may help): CDP protocol error: kaput"
+        );
+        assert_eq!(job_activity(&app, &job_id), "run_demo: browser error");
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.tested_html.as_deref(), Some(html));
+        assert!(
+            guard.last_result.as_ref().is_some_and(|r| !r.ok),
+            "the earlier failed run is still the last completed stamp"
+        );
+    }
+
+    // parity: demo-builder.ts:128-129 — unavailable mid-loop is a
+    // result string; the run's stamps stay untouched.
+    #[tokio::test]
+    async fn demo_run_unavailable_is_a_result_string() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        app.set_demo_verifier(Arc::new(UnavailableDemoVerifier));
+        let (handler, state, _job_id) = demo_test_handler(&app, "chat_demo_unavail").await;
+        let _ = exec_demo_tool(&handler, "write_demo", json!({"html": "<p>x</p>"})).await;
+        let ran = exec_demo_tool(&handler, "run_demo", json!({})).await;
+        assert!(!ran.is_error, "{ran:?}");
+        assert_eq!(result_text(&ran), "HEADLESS UNAVAILABLE: no chrome here");
+        let guard = state.lock().unwrap();
+        assert!(guard.tested_html.is_none() && guard.last_result.is_none());
     }
 }

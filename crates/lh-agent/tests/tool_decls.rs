@@ -11,9 +11,9 @@ use lh_agent::{tool_decls, AgentKind, ToolSettings};
 use serde_json::{json, Value};
 
 /// In the TS registry, not executable here yet: spec/parity-deviations.md D6.
-/// (`research` left this list in D3 and `pdf` in D4: the dispatch intercept
-/// in lh-server executes both.)
-const MISSING: &[&str] = &["demo", "visual", "list_sessions", "list_propositions"];
+/// (`research` left this list in D3, `pdf` in D4 and `demo` in V3: the
+/// dispatch intercept in lh-server executes all three.)
+const MISSING: &[&str] = &["visual", "list_sessions", "list_propositions"];
 
 #[test]
 fn tool_decls_match_the_ts_app() {
@@ -177,12 +177,38 @@ fn pdf_decl_visibility_follows_the_toggle_except_practice() {
         names(AgentKind::Practice, &off).iter().any(|n| n == "pdf"),
         "practice is unfiltered — pdf stays"
     );
-    // demo/visual stay hidden (D5) even with their toggles on.
+    // visual stays hidden (V4) even with its toggle on.
     for kind in [AgentKind::Teacher, AgentKind::Prober, AgentKind::Practice] {
         let got = names(kind, &on);
-        assert!(!got.iter().any(|n| n == "demo"), "{kind:?} demo hidden");
         assert!(!got.iter().any(|n| n == "visual"), "{kind:?} visual hidden");
     }
+}
+
+// parity: learnharness/src/agent/tools.ts:317-346 (filterEnabledTools) +
+// teacher registry — demo is TEACHER-ONLY (the prober never carries it):
+// visible to the teacher when the toggle is on (V3: the lh-server job
+// runner executes it), dropped when off.
+#[test]
+fn demo_decl_visibility_is_teacher_only_and_follows_the_toggle() {
+    let on = ToolSettings::default();
+    assert!(
+        names(AgentKind::Teacher, &on).iter().any(|n| n == "demo"),
+        "teacher sees demo with the toggle on"
+    );
+    for kind in [AgentKind::Prober, AgentKind::Practice] {
+        assert!(
+            !names(kind, &on).iter().any(|n| n == "demo"),
+            "{kind:?} never carries demo"
+        );
+    }
+    let off = ToolSettings {
+        demo: false,
+        ..Default::default()
+    };
+    assert!(
+        !names(AgentKind::Teacher, &off).iter().any(|n| n == "demo"),
+        "teacher drops demo with the toggle off"
+    );
 }
 
 // parity: learnharness/tests/jobs.test.ts:946-952 — the pdf-reader declares

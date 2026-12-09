@@ -9,6 +9,7 @@ license.workspace = true
 lh-core.workspace = true
 lh-store.workspace = true
 lh-agent.workspace = true
+lh-browser = { path = "../lh-browser" }
 lh-media.workspace = true
 lh-pi-protocol.workspace = true
 lh-pi-client.workspace = true

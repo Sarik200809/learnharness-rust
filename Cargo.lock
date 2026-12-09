@@ -3989,6 +3989,7 @@ checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 name = "lh-agent"
 version = "0.1.0"
 dependencies = [
+ "lh-browser",
  "lh-core",
  "lh-pi-protocol",
  "regex",
@@ -4097,6 +4098,7 @@ dependencies = [
  "async-trait",
  "image",
  "lh-agent",
+ "lh-browser",
  "lh-core",
  "lh-media",
  "lh-pi-client",

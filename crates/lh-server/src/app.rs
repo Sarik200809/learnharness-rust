@@ -305,6 +305,7 @@ impl App {
                 graph,
                 extraction: Arc::new(crate::extraction::ExtractionRuntime::new()),
                 extraction_auditor: Mutex::new(None),
+                demo_verifier: Mutex::new(None),
             }),
         })
     }
@@ -382,6 +383,30 @@ impl App {
     /// direct `auditor` engine seam (extraction.ts:818).
     pub fn set_auditor(&self, auditor: Arc<dyn crate::extraction::Auditor>) {
         *self.inner.extraction_auditor.lock().unwrap() = Some(auditor);
+    }
+
+    /// Inject the demo verifier, replacing the production
+    /// system-Chrome verifier. Tests inject `FakeVerifier` doubles;
+    /// production never calls this. Mirrors `set_auditor`. TS:
+    /// `headlessOverride` (headless.ts:89-90).
+    pub fn set_demo_verifier(&self, verifier: Arc<dyn lh_browser::DemoVerifier>) {
+        *self.inner.demo_verifier.lock().unwrap() = Some(verifier);
+    }
+
+    /// The demo verifier for one builder run: the injected override
+    /// when set, else the production system-Chrome verifier — created
+    /// once and cached back into the slot, because the verifier owns
+    /// a persistent serialized browser session (TS `realHeadless` /
+    /// `getHeadless`, headless.ts:92-94,677). TS: `getHeadless()`.
+    pub(crate) fn demo_verifier_seam(&self) -> Arc<dyn lh_browser::DemoVerifier> {
+        let mut slot = self.inner.demo_verifier.lock().unwrap();
+        if let Some(verifier) = slot.as_ref() {
+            return verifier.clone();
+        }
+        let created: Arc<dyn lh_browser::DemoVerifier> =
+            Arc::new(lh_browser::SystemChromeVerifier::new());
+        *slot = Some(created.clone());
+        created
     }
 
     /// The web-fetch seam for one tool call (production reqwest by

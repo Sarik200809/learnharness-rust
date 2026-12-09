@@ -2,6 +2,7 @@
 //! `src/agent/tools.ts` in the TypeScript reference.
 
 mod decls;
+pub mod demo;
 pub mod extraction;
 pub mod heal;
 pub mod options;
@@ -9,6 +10,12 @@ pub use options::{answer_tool_result, display_options, question_kind, DisplayOpt
 
 pub use decls::{
     pdf_reader_tool_decls, researcher_pdf_tool_decls, tool_decls, web_tool_decls,
+};
+/// The demo-builder sub-agent's prompt and result formatting.
+/// parity: learnharness/src/agent/subagents/demo-builder.ts:49-203 — spec 03 §4
+pub use demo::{
+    demo_builder_prompt, demo_tool_decls, failure_summary, format_run_result, js_len,
+    js_to_fixed_1, summarize_counts, DEMO_BUILDER_INSTRUCTIONS,
 };
 
 use lh_core::{
@@ -1592,6 +1599,7 @@ mod tests {
                 "show_image",
                 "plan_init",
                 "research",
+                "demo",
                 "pdf"
             ]
         );
