@@ -893,6 +893,10 @@ struct TurnHandler {
     app: App,
     chat_id: String,
     kind: AgentKind,
+    /// Bound run model (TS `createReadTool(model)`, read.ts:119,135):
+    /// the read-image intercept derives its submission policy (vision
+    /// support + resize envelope) from this exact spec.
+    model: ModelSpec,
     ctx: Mutex<ToolContext>,
     /// Tool call ids of questions posed in this run (their placeholders are dropped).
     posed: Mutex<Vec<String>>,
@@ -920,6 +924,19 @@ impl RunHandler for TurnHandler {
                 chat_id: self.chat_id.clone(),
             });
             return result;
+        }
+        // read image intercept (E3b): TS binds the active model into
+        // the read tool (`createReadTool(model)`, read.ts:119-142) —
+        // sniff=image files are processed to the bound model's
+        // envelope and returned as native image content; everything
+        // else falls through to lh_agent's read unchanged.
+        if p.tool_name == "read" {
+            if let Some(result) = execute_read_image(&self.app, &self.model, &p.args).await {
+                self.app.emit(AppEvent::Updated {
+                    chat_id: self.chat_id.clone(),
+                });
+                return result;
+            }
         }
         // show_image intercept (E1): the TS tool executes server-side
         // over the snapshot port (show-image.ts:37-50) — resolve under
@@ -1051,6 +1068,111 @@ fn read_bounded_image(absolute: &std::path::Path) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// TS non-vision note (`read.ts:136`), appended after the
+/// `Read image file [...]` line and any processor hints/omission.
+const READ_NONVISION_NOTE: &str =
+    "[Current model does not support images. The image will be omitted from this request.]";
+
+/// Shape one sniffed-image `read` result. parity:
+/// `learnharness/src/agent/tools/read.ts:129-141` (note lines:
+/// `Read image file [{processed.mimeType}]` + processor hints on
+/// success, `Read image file [{sniffed}]` + omission message on
+/// failure, non-vision note appended last) mapped by
+/// `src/agent/tool-execute.ts:162-175` (`ImageFileResult` → text
+/// block first, then image blocks; `details` defaults to null —
+/// the read tool sets no details). The resize envelope is the bound
+/// model's (`model.inputLimits.images.resize`, read.ts:130), via
+/// the E2 submission policy's effective limits (TS resize-core
+/// defaults fill absent fields).
+///
+/// Deviation (suggested parity-deviations line): TS returns the
+/// image block even for a non-vision model (read.ts:140), relying
+/// on downstream provider omission, while the note already says
+/// the image "will be omitted from this request" — Rust omits the
+/// block at this boundary when the policy denies image support.
+/// Provider-visible content is the same either way; the persisted
+/// record carries no base64 the model never saw.
+fn read_image_tool_result(
+    bytes: &[u8],
+    sniffed_mime: &str,
+    policy: &SubmissionImagePolicy,
+) -> ToolResult {
+    let envelope = lh_media::ResizeEnvelope {
+        max_width: policy.effective_max_width(),
+        max_height: policy.effective_max_height(),
+        max_bytes_base64: usize::try_from(policy.effective_max_bytes_base64())
+            .unwrap_or(usize::MAX),
+        jpeg_quality: policy.effective_jpeg_quality(),
+    };
+    match lh_media::process_image(bytes, sniffed_mime, &envelope) {
+        lh_media::ProcessedImage::Processed {
+            mime,
+            bytes: processed,
+            notes,
+            ..
+        } => {
+            let mut lines = vec![format!("Read image file [{mime}]")];
+            lines.extend(notes);
+            if !policy.supports_image {
+                lines.push(READ_NONVISION_NOTE.to_string());
+            }
+            let mut result = ToolResult::text(lines.join("\n"));
+            if policy.supports_image {
+                result.content.push(json!({
+                    "type": "image",
+                    "data": lh_media::b64_encode(&processed),
+                    "mimeType": mime,
+                }));
+            }
+            result
+        }
+        lh_media::ProcessedImage::Omitted { message } => {
+            let mut lines = vec![format!("Read image file [{sniffed_mime}]"), message];
+            if !policy.supports_image {
+                lines.push(READ_NONVISION_NOTE.to_string());
+            }
+            ToolResult::text(lines.join("\n"))
+        }
+    }
+}
+
+/// The `read` image intercept. `None` = fall through to
+/// `lh_agent::execute_tool`'s read unchanged (missing/invalid
+/// `path` arg, resolution/policy denial including sensitive
+/// locations, missing/non-regular file, non-image sniff) — TS
+/// validates inside its read tool, and lh_agent's read owns the
+/// text path and its errors. Only an existing regular file whose
+/// prefix sniffs as a supported image intercepts.
+/// parity: `read.ts:125-142` — `resolveSourcePath` (the shared
+/// jobs/show_image policy resolver), `detectSupportedImageMimeTypeFromFile`
+/// (4100-byte prefix, `mime.mjs:23-33`), then a whole-file
+/// `fs.readFile` — TS imposes NO size cap on this path (the 25 MiB
+/// learner-image cap belongs to show_image/`loadLearnerImage`
+/// only), so none is imposed here either. Decode/resize runs
+/// off-blocking, like the show_image normalize.
+async fn execute_read_image(app: &App, model: &ModelSpec, args: &Value) -> Option<ToolResult> {
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let absolute = crate::jobs::resolve_source_path(app, raw_path).ok()?;
+    if !std::fs::metadata(&absolute).ok()?.is_file() {
+        return None;
+    }
+    let sniffed = lh_media::sniff_file_prefix(&absolute).ok()??.to_string();
+    let policy = submission_policy_for_spec(app, model);
+    let joined = tokio::task::spawn_blocking(move || -> Result<ToolResult, String> {
+        let bytes = std::fs::read(&absolute).map_err(|e| e.to_string())?;
+        Ok(read_image_tool_result(&bytes, &sniffed, &policy))
+    })
+    .await;
+    Some(match joined {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => ToolResult::error(e, Value::Null),
+        Err(e) => ToolResult::error(e.to_string(), Value::Null),
+    })
 }
 
 /// The `show_image` tool execution. TS: `createShowImageTool` execute
@@ -1496,6 +1618,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         app: app.clone(),
         chat_id: chat_id.to_string(),
         kind,
+        model: model.clone(),
         ctx: Mutex::new(ctx),
         posed: Mutex::new(vec![]),
         steps: Mutex::new(vec![]),
@@ -1923,6 +2046,91 @@ mod tests {
             "empty channel omitted"
         );
         assert_eq!(details_images["answer"][0]["mimeType"], "image/png");
+    }
+
+    // ─── read image intercept shaping (E3b) ─────────────────────────
+    // parity: learnharness/src/agent/tools/read.ts:129-141 +
+    // src/agent/tool-execute.ts:162-175 — text block first (the
+    // `Read image file [...]` line plus processor hints), image
+    // block after on success; details null; omission is a text-only
+    // success, never an error result.
+
+    #[test]
+    fn read_image_vision_result_passes_already_fit_bytes_with_read_line() {
+        let raw = png_bytes(24, 16);
+        let result = read_image_tool_result(&raw, "image/png", &vision_policy());
+        assert!(!result.is_error);
+        assert_eq!(result.details, Value::Null);
+        assert_eq!(result.content.len(), 2);
+        assert_eq!(
+            result.content[0],
+            json!({"type": "text", "text": "Read image file [image/png]"})
+        );
+        let keys: Vec<&str> = result.content[1]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["type", "data", "mimeType"]);
+        assert_eq!(result.content[1]["mimeType"], "image/png");
+        // Already-fit: the resize core's fast path is byte-identical.
+        assert_eq!(result.content[1]["data"], lh_media::b64_encode(&raw));
+    }
+
+    #[test]
+    fn read_image_result_carries_dimension_hint_when_resized() {
+        let mut policy = vision_policy();
+        policy.max_width = Some(96);
+        policy.max_height = Some(64);
+        let result = read_image_tool_result(&png_bytes(640, 320), "image/png", &policy);
+        assert!(!result.is_error);
+        let text = result.content[0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(
+                "Read image file [image/png]\n[Image: original 640x320, displayed at 96x48."
+            ),
+            "{text}"
+        );
+        assert_eq!(result.content[1]["type"], "image");
+    }
+
+    // parity: agent-image-paths.test.ts:155-166 — valid signature/IHDR,
+    // missing pixel data: sniff succeeds, processing omits.
+    #[test]
+    fn read_image_corrupt_sniffed_image_omits_without_image_block() {
+        let corrupt = png_bytes(24, 16)[..33].to_vec();
+        assert_eq!(lh_media::sniff_mime(&corrupt), Some("image/png"));
+        let result = read_image_tool_result(&corrupt, "image/png", &vision_policy());
+        assert!(!result.is_error);
+        assert_eq!(result.details, Value::Null);
+        assert_eq!(
+            result.content,
+            vec![json!({"type": "text", "text": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]"})]
+        );
+    }
+
+    // parity: read.ts:135-137 note text (exact); agent-image-paths
+    // .test.ts:168-175 non-vision case. The policy here is the E2
+    // text-only derivation (submission_policy_from) — faux specs
+    // always support images, so this path is unit-tested directly.
+    #[test]
+    fn read_image_nonvision_policy_appends_note_and_omits_block() {
+        let policy = SubmissionImagePolicy::new("test", "text-only", false);
+        let result = read_image_tool_result(&png_bytes(24, 16), "image/png", &policy);
+        assert!(!result.is_error);
+        assert_eq!(
+            result.content,
+            vec![json!({"type": "text", "text": "Read image file [image/png]\n[Current model does not support images. The image will be omitted from this request.]"})]
+        );
+        // Corrupt + non-vision: omission line first, note appended last
+        // (TS pushes the note onto whichever base note was built).
+        let corrupt = png_bytes(24, 16)[..33].to_vec();
+        let result = read_image_tool_result(&corrupt, "image/png", &policy);
+        assert_eq!(
+            result.content,
+            vec![json!({"type": "text", "text": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]\n[Current model does not support images. The image will be omitted from this request.]"})]
+        );
     }
 
     // parity: chat-handler.ts:642-652 collector mapping — cacheWrite1h
