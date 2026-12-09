@@ -1694,3 +1694,44 @@ impl App {
         Ok(())
     }
 }
+
+// ─── graph/source/folder deletion (DEL3) ────────────────────────────────────
+
+impl App {
+    /// Delete one graph node by id (full death; an `arg_` id deletes
+    /// that argument's chains and spares its members). Refuses 409
+    /// while any extraction runs (never aborted). parity:
+    /// `deleteGraphNode` (`src/server/graph.ts:106-122`).
+    pub async fn delete_graph_node(
+        &self,
+        node_id: &str,
+    ) -> Result<crate::deletion::NodeDeleteOutcome, AppError> {
+        crate::deletion::delete_graph_node(self, node_id).await
+    }
+
+    /// Delete a batch of sources/folders from the parsed request body
+    /// (bounded-body transport stays route-side). parity:
+    /// `deleteSources` (`src/server/source-deletion.ts:30-69`).
+    pub async fn delete_sources(
+        &self,
+        raw: &Value,
+    ) -> Result<crate::deletion::SourceDirectoryPlusRevision, crate::deletion::SourceDeletionError>
+    {
+        crate::deletion::delete_sources(self, raw).await
+    }
+
+    /// Delete a folder, its subfolders and every session inside, under
+    /// the reviewed scope; `mode` is the route's raw query value
+    /// (`"preserve-graph"` / `"delete-nodes"`, else the TS 400).
+    /// parity: `deleteFolderWithSessions`
+    /// (`src/server/source-deletion.ts:116-157`).
+    pub async fn delete_folder_with_sessions(
+        &self,
+        folder_id: &str,
+        mode_str: &str,
+        raw_scope: &Value,
+    ) -> Result<crate::deletion::FolderDeleteResult, crate::deletion::SourceDeletionError> {
+        let mode = crate::deletion::parse_chat_delete_mode(mode_str)?;
+        crate::deletion::delete_folder_with_sessions(self, folder_id, mode, raw_scope).await
+    }
+}
