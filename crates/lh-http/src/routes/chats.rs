@@ -465,24 +465,14 @@ pub async fn post_artifact_ui(
     }
 }
 
-/// `GET /api/chats/[id]/stream` — parity (settled case):
-/// `app/api/chats/[id]/stream/route.ts:18-24` + `settledTurnResponse`
-/// (`src/server/turn-runs.ts:99-109`): an optional retained failure
-/// notice, then `turn-settled`, then `[DONE]`, with the ui-stream
-/// headers.
-///
-/// DEV-H1: a RUNNING chat gets the same settled terminal — there is
-/// no TurnLog replay yet (H4 replaces this with replay+live). The
-/// client refetches durable truth either way, which is the settled
-/// case's whole contract.
-pub async fn get_stream(State(state): State<HttpState>, Path(id): Path<String>) -> Response {
-    match state.app.load_chat(&id) {
-        Ok(_) => {}
-        Err(AppError::NotFound) => return err(StatusCode::NOT_FOUND, "Unknown chat"),
-        Err(e) => return from_app_error(&e, "Unknown chat"),
-    }
+/// The cheap settled terminal (TS `settledTurnResponse`,
+/// `src/server/turn-runs.ts:99-109`): an optional retained-failure
+/// notice (only when the caller passes the chat's failure — the
+/// sibling-answer site passes none, chat-handler.ts:573), then
+/// `turn-settled`, then `[DONE]`, ui-stream headers.
+pub(crate) fn settled_turn_response(error: Option<&str>) -> Response {
     let mut body = String::new();
-    if let Some(failure) = state.app.turn_failure(&id) {
+    if let Some(failure) = error {
         let notice = json!({ "type": "error", "errorText": failure });
         body.push_str(&format!(
             "data: {}\n\n",
@@ -497,4 +487,74 @@ pub async fn get_stream(State(state): State<HttpState>, Path(id): Path<String>) 
         .header("x-accel-buffering", "no")
         .body(axum::body::Body::from(body))
         .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "Unknown chat"))
+}
+
+fn sse_frame(event: &Value) -> Bytes {
+    Bytes::from(format!(
+        "data: {}\n\n",
+        serde_json::to_string(event).unwrap_or_default()
+    ))
+}
+
+/// `GET /api/chats/[id]/stream` — parity:
+/// `app/api/chats/[id]/stream/route.ts:18-24` resolving
+/// `runningTurn` (turn-runs.ts:78-80) to the turn's subscriber
+/// stream (ui-stream.ts:310-358,371-379): full compacted replay,
+/// then live events, ending `[DONE]` when the turn closes (the
+/// channel-close analogue of TS `done()`; a `turn-settled` frame,
+/// if one ever rides the log, also ends it). No running turn →
+/// the settled terminal above, byte-identical to H1. Client
+/// disconnect drops the receiver only — the turn runs on.
+pub async fn get_stream(State(state): State<HttpState>, Path(id): Path<String>) -> Response {
+    match state.app.load_chat(&id) {
+        Ok(_) => {}
+        Err(AppError::NotFound) => return err(StatusCode::NOT_FOUND, "Unknown chat"),
+        Err(e) => return from_app_error(&e, "Unknown chat"),
+    }
+    let Some((replay, rx)) = state.app.subscribe_turn(&id) else {
+        return settled_turn_response(state.app.turn_failure(&id).as_deref());
+    };
+    // (replay queue, live receiver, finished) — replay frames first,
+    // then live; on channel close (or a turn-settled frame) emit the
+    // single `[DONE]` frame and end.
+    let stream = futures_util::stream::unfold(
+        (replay.into_iter(), rx, false),
+        |(mut iter, mut rx, finished)| async move {
+            if finished {
+                return None;
+            }
+            if let Some(event) = iter.next() {
+                let done = event.get("type").and_then(Value::as_str) == Some("turn-settled");
+                return Some((
+                    Ok::<_, std::convert::Infallible>(sse_frame(&event)),
+                    (iter, rx, done),
+                ));
+            }
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        let done =
+                            event.get("type").and_then(Value::as_str) == Some("turn-settled");
+                        return Some((Ok(sse_frame(&event)), (iter, rx, done)));
+                    }
+                    // Closed (turn settled + unregistered) or lagged
+                    // past recovery: [DONE] ends this view; the
+                    // client refetches/reattaches durable truth.
+                    Err(_) => {
+                        return Some((
+                            Ok(Bytes::from_static(b"data: [DONE]\n\n")),
+                            (iter, rx, true),
+                        ));
+                    }
+                }
+            }
+        },
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache, no-transform")
+        .header("x-accel-buffering", "no")
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap_or_else(|_| settled_turn_response(None))
 }

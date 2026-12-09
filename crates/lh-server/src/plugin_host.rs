@@ -13,16 +13,18 @@
 //! Spec 05 §2.1-2.4; PORT-PLAN G8 (delegated: no `lh-plugin` crate v1,
 //! JS community packages discovered/reported, never executed).
 //!
-//! Deliberate P1b boundaries (reported, not silent):
+//! Deliberate boundaries (reported, not silent):
 //! - Only compile-time *native* plugins (registered via
 //!   [`PluginHost::register_native`]) activate. A discovered package
 //!   with no native implementation is reported disabled with an error;
 //!   TS would execute its JS backend/frontend (deviation).
-//! - `ctx.agents` is a stub whose methods refuse ("not available in
-//!   this build"); the persistent-agents service is P2. There is no
-//!   `documents` field: that service is frontend-context-only in TS.
-//! - Question/problem type contributions are P2; snapshots carry
-//!   instructions + generic tools only.
+//! - P2a fills `ctx.agents` with the real persistent-agents service
+//!   (`crate::plugin_agents`), the worker schema validation, the
+//!   synthesized question/problem descriptors, and the
+//!   background-tool job linkage. There is no `documents` field: that
+//!   service is frontend-context-only in TS.
+//! - Question/problem turn execution wiring is P2b; snapshots carry
+//!   instructions + generic tools plus the P2a descriptor types.
 //! - Native tools are collected at activation (factory-at-activate)
 //!   instead of TS's fresh per-turn factories (structural deviation
 //!   for in-process Rust plugins).
@@ -463,74 +465,17 @@ impl EventsService {
     }
 }
 
-// ─── agents stub (P2) ───────────────────────────────────────────────────────
+// ─── agents facade (P2a) ────────────────────────────────────────────────────
 
-/// `ctx.agents` placeholder for P1b. TS: `PluginAgentService`
-/// (`src/core/plugin-agents.ts`, composed in plugins.ts:61-65). The
-/// persistent-conversations service lands in P2; until then every
-/// operation refuses honestly rather than pretending. Deviation
-/// candidate (reported, not silent).
-#[derive(Clone)]
-pub struct AgentsStub {
-    #[allow(dead_code)]
-    signal: CancellationToken,
-}
-
-impl std::fmt::Debug for AgentsStub {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AgentsStub").finish_non_exhaustive()
-    }
-}
-
-impl AgentsStub {
-    fn unavailable(&self) -> String {
-        "Plugin agents are not available in this build".to_string()
-    }
-
-    pub fn register(&self, _definition: Value) -> Result<UnregisterFn, String> {
-        Err(self.unavailable())
-    }
-
-    pub fn create(&self, _definition: Value) -> Result<Value, String> {
-        Err(self.unavailable())
-    }
-
-    pub fn list(&self) -> Result<Vec<Value>, String> {
-        Err(self.unavailable())
-    }
-
-    pub fn get(&self, _id: &str) -> Result<Value, String> {
-        Err(self.unavailable())
-    }
-
-    pub fn send(&self, _id: &str, _input: Value) -> Result<Value, String> {
-        Err(self.unavailable())
-    }
-
-    pub fn answer(&self, _id: &str, _tool_call_id: &str, _answer: Value) -> Result<Value, String> {
-        Err(self.unavailable())
-    }
-
-    pub fn run(&self, _id: &str) -> Result<Value, String> {
-        Err(self.unavailable())
-    }
-
-    pub fn abort(&self, _id: &str) -> Result<Value, String> {
-        Err(self.unavailable())
-    }
-
-    pub fn subscribe(
-        &self,
-        _id: &str,
-        _listener: Arc<dyn Fn(Value) + Send + Sync>,
-    ) -> Result<UnregisterFn, String> {
-        Err(self.unavailable())
-    }
-
-    pub fn dispose(&self) -> Result<(), String> {
-        Ok(())
-    }
-}
+/// `ctx.agents`: the persistent-conversations service. TS:
+/// `PluginAgentService` (`src/core/plugin-agents.ts`, composed in
+/// plugins.ts:61-65); the implementation is
+/// [`crate::plugin_agents::AgentService`] (register/create/list/get/
+/// send/answer/run/abort/subscribe/dispose, with `status` reading the
+/// persisted status).
+///
+/// `AgentsStub` remains as a compatibility alias for the P1b name.
+pub type AgentsStub = crate::plugin_agents::AgentService;
 
 // ─── learning facade ────────────────────────────────────────────────────────
 
@@ -1037,204 +982,15 @@ impl InferenceFacade {
 
 /// Validate a value against a JSON-schema subset (type/const/enum,
 /// numeric and string bounds, items, required/properties/
-/// additionalProperties, allOf/anyOf/oneOf). Unknown keywords are
-/// permissive. Full TypeBox re-validation is P2 (PORT-PLAN G8 closes
-/// D13/D41 there); this covers host-generated `submit_result` schemas
-/// and typical plugin result schemas. TS: `validatePluginSchema`
-/// (`src/core/plugin-validation.ts`) + the result validator check in
+/// additionalProperties, allOf/anyOf/oneOf, local $ref). The single
+/// implementation lives in `lh_core::plugin_questions` (P2a) so the
+/// host, the agents service, and the question/problem contract all
+/// share one verdict; error strings read `{path}: {message}` there.
+/// TS: `validatePluginSchema` + `checkPluginSchema`
+/// (`src/core/plugin-validation.ts`) as used at
 /// `src/agent/plugin-workers.ts:165,184`.
 pub(crate) fn validate_against_schema(value: &Value, schema: &Value) -> Result<(), String> {
-    validate_at(value, schema, "$")
-}
-
-fn schema_type_ok(value: &Value, ty: &str) -> bool {
-    match ty {
-        "string" => value.is_string(),
-        "boolean" => value.is_boolean(),
-        "null" => value.is_null(),
-        "array" => value.is_array(),
-        "object" => value.is_object(),
-        "number" => value.is_number(),
-        "integer" => value
-            .as_f64()
-            .is_some_and(|f| f.is_finite() && f.fract() == 0.0),
-        _ => true,
-    }
-}
-
-fn validate_at(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
-    match schema {
-        Value::Bool(true) => return Ok(()),
-        Value::Bool(false) => return Err(format!("{path}: rejected by schema")),
-        Value::Object(_) => {}
-        _ => return Err(format!("{path}: schema must be an object")),
-    }
-    let s = schema.as_object().unwrap();
-    if let Some(c) = s.get("const") {
-        if value != c {
-            return Err(format!("{path}: must equal {c}"));
-        }
-    }
-    if let Some(Value::Array(options)) = s.get("enum") {
-        if !options.iter().any(|o| o == value) {
-            return Err(format!("{path}: not an allowed enum value"));
-        }
-    }
-    if let Some(ty) = s.get("type") {
-        let ok = match ty {
-            Value::String(t) => schema_type_ok(value, t),
-            Value::Array(ts) => ts
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|t| schema_type_ok(value, t)),
-            _ => true,
-        };
-        if !ok {
-            return Err(format!("{path}: wrong type"));
-        }
-    }
-    if let Some(Value::Array(subs)) = s.get("allOf") {
-        for sub in subs {
-            validate_at(value, sub, path)?;
-        }
-        return Ok(());
-    }
-    if let Some(Value::Array(subs)) = s.get("anyOf") {
-        if !subs.iter().any(|sub| validate_at(value, sub, path).is_ok()) {
-            return Err(format!("{path}: matches no anyOf schema"));
-        }
-        return Ok(());
-    }
-    if let Some(Value::Array(subs)) = s.get("oneOf") {
-        let hits = subs
-            .iter()
-            .filter(|sub| validate_at(value, sub, path).is_ok())
-            .count();
-        if hits != 1 {
-            return Err(format!("{path}: must match exactly one oneOf schema"));
-        }
-        return Ok(());
-    }
-    if let Some(not) = s.get("not") {
-        if validate_at(value, not, path).is_ok() {
-            return Err(format!("{path}: must not match the not schema"));
-        }
-    }
-    if let Some(n) = value.as_f64() {
-        if let Some(min) = s.get("minimum").and_then(Value::as_f64) {
-            if n < min {
-                return Err(format!("{path}: below minimum"));
-            }
-        }
-        if let Some(max) = s.get("maximum").and_then(Value::as_f64) {
-            if n > max {
-                return Err(format!("{path}: above maximum"));
-            }
-        }
-        if let Some(min) = s.get("exclusiveMinimum").and_then(Value::as_f64) {
-            if n <= min {
-                return Err(format!("{path}: at or below exclusiveMinimum"));
-            }
-        }
-        if let Some(max) = s.get("exclusiveMaximum").and_then(Value::as_f64) {
-            if n >= max {
-                return Err(format!("{path}: at or above exclusiveMaximum"));
-            }
-        }
-        if let Some(m) = s.get("multipleOf").and_then(Value::as_f64) {
-            if m > 0.0 && (n / m).fract() != 0.0 {
-                return Err(format!("{path}: not a multipleOf"));
-            }
-        }
-    }
-    if let Some(text) = value.as_str() {
-        let len = text.chars().count() as i64;
-        if let Some(min) = s.get("minLength").and_then(Value::as_i64) {
-            if len < min {
-                return Err(format!("{path}: shorter than minLength"));
-            }
-        }
-        if let Some(max) = s.get("maxLength").and_then(Value::as_i64) {
-            if len > max {
-                return Err(format!("{path}: longer than maxLength"));
-            }
-        }
-    }
-    if let Some(items) = value.as_array() {
-        if let Some(min) = s.get("minItems").and_then(Value::as_i64) {
-            if (items.len() as i64) < min {
-                return Err(format!("{path}: fewer than minItems"));
-            }
-        }
-        if let Some(max) = s.get("maxItems").and_then(Value::as_i64) {
-            if (items.len() as i64) > max {
-                return Err(format!("{path}: more than maxItems"));
-            }
-        }
-        if let Some(item_schema) = s.get("items") {
-            for (i, item) in items.iter().enumerate() {
-                validate_at(item, item_schema, &format!("{path}[{i}]"))?;
-            }
-        }
-        if let Some(Value::Array(prefix)) = s.get("prefixItems") {
-            for (i, (item, sub)) in items.iter().zip(prefix.iter()).enumerate() {
-                validate_at(item, sub, &format!("{path}[{i}]"))?;
-            }
-        }
-    }
-    if let Some(obj) = value.as_object() {
-        if let Some(min) = s.get("minProperties").and_then(Value::as_i64) {
-            if (obj.len() as i64) < min {
-                return Err(format!("{path}: fewer than minProperties"));
-            }
-        }
-        if let Some(max) = s.get("maxProperties").and_then(Value::as_i64) {
-            if (obj.len() as i64) > max {
-                return Err(format!("{path}: more than maxProperties"));
-            }
-        }
-        if let Some(Value::Array(required)) = s.get("required") {
-            for key in required.iter().filter_map(Value::as_str) {
-                if !obj.contains_key(key) {
-                    return Err(format!("{path}: missing required property `{key}`"));
-                }
-            }
-        }
-        let properties = s.get("properties").and_then(Value::as_object);
-        if let Some(props) = properties {
-            for (key, sub) in props {
-                if let Some(v) = obj.get(key) {
-                    validate_at(v, sub, &format!("{path}.{key}"))?;
-                }
-            }
-        }
-        match s.get("additionalProperties") {
-            Some(Value::Bool(false)) => {
-                let allowed: HashSet<&str> = properties
-                    .map(|p| p.keys().map(String::as_str).collect())
-                    .unwrap_or_default();
-                for key in obj.keys() {
-                    if !allowed.contains(key.as_str()) {
-                        return Err(format!(
-                            "{path}: additional property `{key}` is not allowed"
-                        ));
-                    }
-                }
-            }
-            Some(sub) => {
-                let allowed: HashSet<&str> = properties
-                    .map(|p| p.keys().map(String::as_str).collect())
-                    .unwrap_or_default();
-                for (key, v) in obj {
-                    if !allowed.contains(key.as_str()) {
-                        validate_at(v, sub, &format!("{path}.{key}"))?;
-                    }
-                }
-            }
-            None => {}
-        }
-    }
-    Ok(())
+    lh_core::plugin_questions::validate_against_schema(schema, value)
 }
 
 /// Canonical JSON string (object keys sorted recursively) for the
@@ -1491,6 +1247,9 @@ struct TaskState {
     listeners: Mutex<Vec<(u64, TaskListener)>>,
     created_ms: i64,
     batch_start: Mutex<usize>,
+    last_partial_notify: Mutex<Option<std::time::Instant>>,
+    partial_flush_pending: AtomicBool,
+    partial_gen: AtomicU64,
 }
 
 impl TaskState {
@@ -1514,6 +1273,9 @@ impl TaskState {
             listeners: Mutex::new(Vec::new()),
             created_ms,
             batch_start: Mutex::new(batch_start),
+            last_partial_notify: Mutex::new(None),
+            partial_flush_pending: AtomicBool::new(false),
+            partial_gen: AtomicU64::new(0),
         }
     }
 
@@ -1558,6 +1320,23 @@ impl TaskState {
 }
 
 const TIMEOUT_ERROR: (&str, &str) = ("timeout", "Worker task timed out");
+
+/// Metadata-only live-task projection. TS:
+/// `PluginWorkerActivityMetadata` (`src/agent/plugin-workers.ts:16-17`)
+/// as retained by `pluginWorkerActivities` (`src/server/
+/// plugin-worker-activity.ts:60-63`): queued/running rows only, never
+/// prompts, inputs, transcripts or results.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkerActivity {
+    pub task_id: String,
+    pub definition_id: String,
+    pub status: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub activity: Option<String>,
+    pub model: Option<Value>,
+    pub usage: Option<Value>,
+}
 
 /// The per-plugin worker service: definition registry, durable task
 /// records (`<plugin data>/tasks/`), acceptance-first start, and the
@@ -1714,6 +1493,10 @@ impl WorkerRegistry {
     }
 
     fn notify(&self, task: &TaskState) {
+        // A durable commit supersedes any coalesced partial flush
+        // (TS `notify` clears the flush timer, agent/plugin-workers.ts:92).
+        task.partial_gen.fetch_add(1, Ordering::SeqCst);
+        *task.last_partial_notify.lock().unwrap() = Some(std::time::Instant::now());
         task.done.notify_waiters();
         let snapshot = task.snapshot();
         for listener in self.on_change.lock().unwrap().iter() {
@@ -1724,11 +1507,53 @@ impl WorkerRegistry {
         }
     }
 
-    fn notify_partial(&self, task: &TaskState) {
-        task.done.notify_waiters();
-        let snapshot = task.snapshot();
-        for (_, listener) in task.listeners.lock().unwrap().iter() {
-            listener(snapshot.clone());
+    /// 100 ms-coalesced partial-progress notification (TS: the flush
+    /// timer set once per window on `message_update`,
+    /// agent/plugin-workers.ts:206-208). Status commits notify
+    /// immediately via [`Self::notify`]; only partial streaming
+    /// progress rides this window.
+    fn notify_partial(self: &Arc<Self>, task: &Arc<TaskState>) {
+        if self.disposed.load(Ordering::SeqCst) || task.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let due = {
+            let mut last = task.last_partial_notify.lock().unwrap();
+            match *last {
+                Some(t) if now.duration_since(t) < std::time::Duration::from_millis(100) => false,
+                _ => {
+                    *last = Some(now);
+                    true
+                }
+            }
+        };
+        if due {
+            task.done.notify_waiters();
+            let snapshot = task.snapshot();
+            for (_, listener) in task.listeners.lock().unwrap().iter() {
+                listener(snapshot.clone());
+            }
+            return;
+        }
+        if !task.partial_flush_pending.swap(true, Ordering::SeqCst) {
+            if tokio::runtime::Handle::try_current().is_err() {
+                task.partial_flush_pending.store(false, Ordering::SeqCst);
+                return;
+            }
+            let gen = task.partial_gen.load(Ordering::SeqCst);
+            let registry = self.clone();
+            let task = task.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                task.partial_flush_pending.store(false, Ordering::SeqCst);
+                if task.partial_gen.load(Ordering::SeqCst) != gen {
+                    return; // a commit already notified.
+                }
+                if registry.disposed.load(Ordering::SeqCst) || task.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                registry.notify_partial(&task);
+            });
         }
     }
 
@@ -1866,9 +1691,10 @@ impl WorkerRegistry {
             return Err(format!("Worker already registered: {}", def.id));
         }
         if let Some(schema) = &def.result_schema {
-            if !schema.is_object() && !schema.is_boolean() {
-                return Err("Invalid worker result schema".to_string());
-            }
+            // TS register runs `validatePluginSchema(resultSchema)`
+            // (agent/plugin-workers.ts:255): malformed known keywords
+            // throw `Malformed native schema at $…` at registration.
+            lh_agent::plugin_contributions::validate_plugin_schema(schema)?;
         }
         let def = Arc::new(def);
         let id = def.id.clone();
@@ -2025,6 +1851,41 @@ impl WorkerRegistry {
             registry.execute(execute_task, def).await;
         });
         Ok(task.snapshot())
+    }
+
+    /// Live metadata rows for queued/running tasks (the activity
+    /// dock projection; terminal tasks drop out). TS:
+    /// `pluginWorkerActivities` (plugin-worker-activity.ts:60-63)
+    /// over the metadata picked at agent/plugin-workers.ts:94-98.
+    pub fn worker_activity(&self) -> Vec<WorkerActivity> {
+        let order = self.order.lock().unwrap().clone();
+        let tasks = self.tasks.lock().unwrap();
+        let mut out = Vec::new();
+        for id in &order {
+            let Some(task) = tasks.get(id) else {
+                continue;
+            };
+            let record = task.record.lock().unwrap().clone();
+            let status = record.status().to_string();
+            if status != "queued" && status != "running" {
+                continue;
+            }
+            out.push(WorkerActivity {
+                task_id: record.id().to_string(),
+                definition_id: record.definition_id().to_string(),
+                status,
+                created_at: record.created_at().to_string(),
+                updated_at: record.updated_at().to_string(),
+                activity: record
+                    .0
+                    .get("activity")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                model: record.0.get("model").cloned(),
+                usage: record.0.get("usage").cloned(),
+            });
+        }
+        out
     }
 
     /// Detached snapshots of owned tasks, oldest first. TS: `list`.
@@ -2294,6 +2155,31 @@ impl WorkerRegistry {
                 }
                 self.active_check(task)?;
                 let record = task.record.lock().unwrap().clone();
+                // Provider error: pi-run throws the errored message's
+                // text ("Subagent provider error" fallback), which the
+                // worker catch surfaces as failed/run_error
+                // (pi-run.ts:136-171; plugin-workers.ts:241-244).
+                let provider_error = record
+                    .0
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .and_then(|messages| {
+                        messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+                    })
+                    .filter(|m| m.get("stopReason").and_then(Value::as_str) == Some("error"))
+                    .map(|m| {
+                        m.get("errorMessage")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Subagent provider error")
+                            .to_string()
+                    });
+                if let Some(message) = provider_error {
+                    self.finish(task, "failed", "run_error", &message)?;
+                    return Ok(());
+                }
                 let max_turns = record.0.get("maxTurns").and_then(Value::as_i64);
                 let turns = record.turns().unwrap_or(0);
                 let exhausted = max_turns.is_some_and(|m| turns >= m);
@@ -2334,9 +2220,71 @@ impl WorkerRegistry {
             None => messages.push(message),
         }
         map.insert("messages".into(), Value::Array(messages));
-        if let Err(e) = self.commit(task, map) {
-            *task.fatal.lock().unwrap() = Some(e);
-            task.cancel.cancel();
+        let committed = match self.commit(task, map) {
+            Ok(()) => true,
+            Err(e) => {
+                *task.fatal.lock().unwrap() = Some(e);
+                task.cancel.cancel();
+                false
+            }
+        };
+        if committed {
+            self.maybe_finish_max_turns(task);
+        }
+    }
+
+    /// TS `finishTurn` maxTurns end (pi-run.ts:105-110): once the
+    /// persisted turn count reaches `maxTurns` and the turn's tool
+    /// batch is fully answered (or the turn made no calls), the task
+    /// fails `max_turns` — unless a valid submit already succeeded
+    /// the task inside that turn.
+    fn maybe_finish_max_turns(&self, task: &Arc<TaskState>) {
+        if task.is_terminal() {
+            return;
+        }
+        let record = task.record.lock().unwrap().clone();
+        let Some(max_turns) = record.0.get("maxTurns").and_then(Value::as_i64) else {
+            return;
+        };
+        if record.turns().unwrap_or(0) < max_turns {
+            return;
+        }
+        let messages = record
+            .0
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let Some(assistant_idx) = messages
+            .iter()
+            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+        else {
+            return;
+        };
+        let calls: Vec<String> = messages[assistant_idx]
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|content| {
+                content
+                    .iter()
+                    .filter(|c| c.get("type").and_then(Value::as_str) == Some("toolCall"))
+                    .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let batch_complete = calls.iter().all(|id| {
+            messages[assistant_idx + 1..].iter().any(|m| {
+                m.get("role").and_then(Value::as_str) == Some("toolResult")
+                    && m.get("toolCallId").and_then(Value::as_str) == Some(id.as_str())
+            })
+        });
+        if batch_complete {
+            let _ = self.finish(
+                task,
+                "failed",
+                "max_turns",
+                "Worker exhausted maxTurns without an accepted result",
+            );
         }
     }
 }
@@ -2407,7 +2355,11 @@ impl WorkerHandler {
         };
         if let Some(validate) = &self.def.validate {
             if let Err(e) = validate(&result) {
-                let _ = self.registry.active_check(&self.task);
+                // TS: the catch re-runs `active()` before returning the
+                // correction feedback (agent/plugin-workers.ts:182).
+                if let Err(active) = self.registry.active_check(&self.task) {
+                    return ToolResult::error(active, Value::Null);
+                }
                 let mut r = ToolResult::text(e);
                 r.details = Value::Null;
                 r.is_error = true;
@@ -2601,6 +2553,11 @@ impl RunHandler for WorkerHandler {
                             let message_text = "Duplicate tool call IDs in response".to_string();
                             let _ = registry.finish(task, "failed", "run_error", &message_text);
                             *task.fatal.lock().unwrap() = Some(message_text);
+                        } else {
+                            // A call-less turn at the cap ends here; a
+                            // tool turn ends when its batch completes
+                            // (see save_tool_result).
+                            registry.maybe_finish_max_turns(task);
                         }
                     }
                     "toolResult" => registry.save_tool_result(task, message),
@@ -2669,6 +2626,778 @@ impl RunHandler for WorkerHandler {
     }
 }
 
+// ─── background tools (P2a) ─────────────────────────────────────────────────
+// parity: learnharness/src/server/plugin-background-tools.ts (whole file) —
+// ack-now/result-steer-later over the worker service + the job store.
+// `prepare`/`format` are synchronous in the native Rust model (TS allows
+// promises; a native plugin's closures are plain fns here).
+
+/// A formatted background presentation. TS:
+/// `PluginBackgroundPresentation` (core/plugin-workers.ts:80-83).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundPresentation {
+    pub text: String,
+    pub data: Option<Value>,
+}
+
+/// Derive worker start options from one tool call's input
+/// (side-effect-free; the host supplies requestId and forces the
+/// background purpose). TS: `prepare` (plugin-workers.ts:73-74).
+pub type BackgroundPrepare = Arc<dyn Fn(Value) -> Result<WorkerStartOptions, String> + Send + Sync>;
+
+/// Turn a terminal outcome into presentation text/data
+/// (side-effect-free). TS: `format` (plugin-workers.ts:78).
+pub type BackgroundFormat =
+    Arc<dyn Fn(&Value) -> Result<BackgroundPresentation, String> + Send + Sync>;
+
+/// A background-tool definition. TS: `PluginBackgroundTool`
+/// (core/plugin-workers.ts:69-79) split into the native decl plus
+/// host-owned linkage fields.
+#[derive(Clone)]
+pub struct BackgroundToolDef {
+    pub plugin_id: String,
+    pub tool_name: String,
+    pub worker_id: String,
+    pub label: Option<String>,
+    pub decl: ToolDecl,
+    pub prepare: BackgroundPrepare,
+    pub format: BackgroundFormat,
+}
+
+impl std::fmt::Debug for BackgroundToolDef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackgroundToolDef")
+            .field("plugin_id", &self.plugin_id)
+            .field("tool_name", &self.tool_name)
+            .field("worker_id", &self.worker_id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn bg_patch(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
+    let mut m = Map::new();
+    for (k, v) in pairs {
+        m.insert(k.to_string(), v);
+    }
+    m
+}
+
+/// TS `requestId` derivation (plugin-background-tools.ts:95):
+/// `"background_" + sha256hex(JSON.stringify([chatId, toolCallId]))`.
+pub fn background_request_id(chat_id: &str, tool_call_id: &str) -> String {
+    let serialized = serde_json::to_string(&json!([chat_id, tool_call_id])).unwrap_or_default();
+    let mut hasher = Sha256::new();
+    hasher.update(serialized.as_bytes());
+    format!("background_{}", hasher.hex_digest())
+}
+
+/// TS `acknowledge` (plugin-background-tools.ts:66-68).
+fn background_acknowledge(job: &lh_core::jobs::JobRecord) -> ToolResult {
+    let tool_name = job
+        .plugin()
+        .map(|m| m.tool_name)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "background tool".to_string());
+    let mut r = ToolResult::text(format!(
+        "Dispatched {tool_name} \u{2014} continue your turn. The result will arrive separately."
+    ));
+    r.details = json!({"jobId": job.id(), "dispatched": true});
+    r
+}
+
+/// TS `taskOutcome` (plugin-background-tools.ts:52-56): the canonical
+/// outcome of a terminal task snapshot, `None` while queued/running.
+fn bg_task_outcome(snapshot: &Value) -> Option<Value> {
+    let status = snapshot.get("status").and_then(Value::as_str).unwrap_or("");
+    let id = snapshot.get("id").cloned().unwrap_or(Value::Null);
+    match status {
+        "succeeded" => Some(json!({
+            "id": id,
+            "status": "succeeded",
+            "result": snapshot.get("result").cloned().unwrap_or(Value::Null),
+        })),
+        "queued" | "running" | "" => None,
+        _ => {
+            let error = snapshot.get("error").cloned().unwrap_or_else(|| {
+                json!({
+                    "code": if status == "failed" { "run_error" } else { status },
+                    "message": format!("Worker {status}"),
+                })
+            });
+            Some(json!({"id": id, "status": status, "error": error}))
+        }
+    }
+}
+
+/// TS `fallback` (plugin-background-tools.ts:57-65): the persisted
+/// generic result, before (and independently of) author formatting.
+fn bg_fallback_result(job: &lh_core::jobs::JobRecord, outcome: &Value) -> Value {
+    let meta = job.plugin();
+    let plugin_id = meta
+        .as_ref()
+        .map(|m| m.plugin_id.clone())
+        .unwrap_or_default();
+    let tool_name = meta
+        .as_ref()
+        .map(|m| m.tool_name.clone())
+        .unwrap_or_default();
+    let input = meta
+        .as_ref()
+        .and_then(|m| m.input.clone())
+        .or_else(|| job.input().cloned())
+        .unwrap_or(Value::Null);
+    let status = outcome
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let text = if status == "succeeded" {
+        format!(
+            "Background tool {tool_name} completed successfully. Result:\n{}",
+            serde_json::to_string(&outcome.get("result").cloned().unwrap_or(Value::Null))
+                .unwrap_or_default()
+        )
+    } else {
+        let message = outcome
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        format!("Background tool {tool_name} {status}: {message}")
+    };
+    let mut result = Map::new();
+    result.insert("pluginId".into(), Value::String(plugin_id));
+    result.insert("toolName".into(), Value::String(tool_name));
+    result.insert("input".into(), input);
+    result.insert("outcome".into(), outcome.clone());
+    result.insert("text".into(), Value::String(text));
+    Value::Object(result)
+}
+
+/// TS `deliver` (plugin-background-tools.ts:69-77): queue the result
+/// steer only while the job's delivery is result/pending.
+fn bg_deliver_result(app: &App, job: &lh_core::jobs::JobRecord, result: &Value) {
+    let Some(current) = app.inner.jobs.get_job(job.id()) else {
+        return;
+    };
+    let pending = current.delivery().is_some_and(|d| {
+        d.kind == lh_core::jobs::DeliveryKind::Result
+            && d.status == lh_core::jobs::DeliveryStatus::Pending
+    });
+    if !pending {
+        return;
+    }
+    crate::jobs::deliver(app, lh_core::jobs::build_subagent_steer(&current, result));
+}
+
+/// TS `notifyFailure` (plugin-background-tools.ts:78-84).
+fn bg_notify_failure(app: &App, job: &lh_core::jobs::JobRecord, error: &str) {
+    let Some(current) = app.inner.jobs.get_job(job.id()) else {
+        return;
+    };
+    if current.status() != "running" {
+        return;
+    }
+    app.job_update(
+        job.id(),
+        &bg_patch(vec![
+            ("status", json!("error")),
+            ("error", json!(error)),
+            ("activity", json!("delivery failed")),
+            ("delivery", json!({"kind": "failure", "status": "pending"})),
+        ]),
+    );
+    crate::jobs::deliver(app, lh_core::jobs::build_job_failure_steer(job, error));
+}
+
+struct BackgroundLink {
+    finished: AtomicBool,
+    unsubscribe: Mutex<Option<UnregisterFn>>,
+}
+
+/// The native background tool: acknowledges at once, links a durable
+/// plugin job to a worker task, and delivers the formatted outcome
+/// through the job steer path when the task settles. TS:
+/// `createPluginBackgroundTool` (plugin-background-tools.ts:86-194).
+pub struct BackgroundToolExecutor {
+    app: App,
+    workers: Arc<WorkerRegistry>,
+    def: BackgroundToolDef,
+    signal: CancellationToken,
+    is_active: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl std::fmt::Debug for BackgroundToolExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackgroundToolExecutor")
+            .field("tool_name", &self.def.tool_name)
+            .field("worker_id", &self.def.worker_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BackgroundToolExecutor {
+    pub fn new(
+        app: App,
+        workers: Arc<WorkerRegistry>,
+        def: BackgroundToolDef,
+        signal: CancellationToken,
+        is_active: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            app,
+            workers,
+            def,
+            signal,
+            is_active,
+        }
+    }
+
+    /// The native tool declaration to register for this tool.
+    pub fn decl(&self) -> ToolDecl {
+        self.def.decl.clone()
+    }
+
+    fn active(&self) -> bool {
+        (self.is_active)() && !self.signal.is_cancelled()
+    }
+
+    fn cleanup_abort(&self, job_id: &str, done: &CancellationToken) {
+        self.app.inner.job_runs.lock().unwrap().remove(job_id);
+        done.cancel();
+    }
+
+    fn spawn_finish(
+        self: &Arc<Self>,
+        job: lh_core::jobs::JobRecord,
+        outcome: Value,
+        link: Arc<BackgroundLink>,
+        abort_token: CancellationToken,
+        done_token: CancellationToken,
+    ) {
+        let executor = self.clone();
+        tokio::spawn(async move {
+            executor
+                .finish_outcome(&job, &outcome, &link, &abort_token, &done_token)
+                .await;
+        });
+    }
+
+    /// TS `finish` (plugin-background-tools.ts:124-167): persist the
+    /// generic outcome BEFORE formatting, then format, persist the
+    /// presentation, and deliver — exactly once.
+    async fn finish_outcome(
+        &self,
+        job: &lh_core::jobs::JobRecord,
+        outcome: &Value,
+        link: &BackgroundLink,
+        abort_token: &CancellationToken,
+        done_token: &CancellationToken,
+    ) {
+        if link.finished.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(unsubscribe) = link.unsubscribe.lock().unwrap().take() {
+            unsubscribe();
+        }
+        let app = &self.app;
+        let job_id = job.id().to_string();
+        let mut result = bg_fallback_result(job, outcome);
+        let succeeded = outcome.get("status").and_then(Value::as_str) == Some("succeeded");
+        let current = app.inner.jobs.get_job(&job_id);
+        if current.as_ref().is_some_and(|j| j.status() != "running") {
+            // Learner abort owns its separate durable notice; carry the
+            // real outcome without replacing it or invoking authors.
+            app.job_update(&job_id, &bg_patch(vec![("result", result.clone())]));
+            self.cleanup_abort(&job_id, done_token);
+            return;
+        }
+        let error_text = if succeeded {
+            Value::Null
+        } else {
+            Value::String(
+                outcome
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        };
+        let applied = app.job_update(
+            &job_id,
+            &bg_patch(vec![
+                ("result", result.clone()),
+                ("status", json!(if succeeded { "done" } else { "error" })),
+                ("error", error_text),
+                (
+                    "activity",
+                    json!(if succeeded { "finished" } else { "failed" }),
+                ),
+                ("delivery", json!({"kind": "result", "status": "pending"})),
+            ]),
+        );
+        if applied.is_none() {
+            bg_notify_failure(
+                app,
+                job,
+                "Background result persistence failed: job update failed",
+            );
+            self.cleanup_abort(&job_id, done_token);
+            return;
+        }
+        if self.signal.is_cancelled() || !self.active() {
+            result.as_object_mut().unwrap().insert(
+                "formatError".into(),
+                Value::String("Plugin is disabled; using the persisted worker outcome".to_string()),
+            );
+        } else if !abort_token.is_cancelled() {
+            match (self.def.format)(outcome) {
+                Ok(presentation) => {
+                    if presentation.text.trim().is_empty() {
+                        result.as_object_mut().unwrap().insert(
+                            "formatError".into(),
+                            Value::String(
+                                "Background formatter must return nonempty text".to_string(),
+                            ),
+                        );
+                    } else {
+                        let obj = result.as_object_mut().unwrap();
+                        obj.insert("text".into(), Value::String(presentation.text));
+                        if let Some(data) = presentation.data {
+                            obj.insert("data".into(), data);
+                        }
+                    }
+                }
+                Err(e) => {
+                    result
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("formatError".into(), Value::String(e));
+                }
+            }
+        }
+        let applied = app.job_update(&job_id, &bg_patch(vec![("result", result.clone())]));
+        if applied.is_none() {
+            // TS: the generic outcome is already committed; deliver it.
+            if let Some(saved) = app.inner.jobs.get_job(&job_id) {
+                if saved.result().is_some()
+                    && saved
+                        .delivery()
+                        .is_some_and(|d| d.kind == lh_core::jobs::DeliveryKind::Result)
+                {
+                    let saved_result = saved.result().cloned().unwrap_or(Value::Null);
+                    bg_deliver_result(app, &saved, &saved_result);
+                }
+            }
+            self.cleanup_abort(&job_id, done_token);
+            return;
+        }
+        if !abort_token.is_cancelled() {
+            bg_deliver_result(app, job, &result);
+        }
+        self.cleanup_abort(&job_id, done_token);
+    }
+
+    /// Execute one background tool call: known-job ack, acceptance
+    /// (never replaying `prepare` for a known requestId), durable
+    /// job linkage, then the ack. TS execute (:89-193).
+    pub async fn execute(
+        self: &Arc<Self>,
+        chat_id: &str,
+        tool_call_id: &str,
+        input: Value,
+    ) -> Result<ToolResult, String> {
+        let app = &self.app;
+        if let Some(known) = app
+            .inner
+            .jobs
+            .find_job_by_tool_call_id(chat_id, tool_call_id)
+        {
+            return Ok(background_acknowledge(&known));
+        }
+        if self.signal.is_cancelled() {
+            return Err(
+                "Background tool call aborted: plugin disabled or operation cancelled".to_string(),
+            );
+        }
+        if !self.active() {
+            return Err("Plugin is disabled".to_string());
+        }
+        let request_id = background_request_id(chat_id, tool_call_id);
+        let mut snapshot = self
+            .workers
+            .list()
+            .into_iter()
+            .find(|t| t.get("requestId").and_then(Value::as_str) == Some(request_id.as_str()));
+        if let Some(existing) = &snapshot {
+            let wrong_worker = existing
+                .get("definitionId")
+                .and_then(Value::as_str)
+                .is_some_and(|d| d != self.def.worker_id);
+            let wrong_purpose =
+                existing.get("purpose").and_then(Value::as_str) != Some("background");
+            if wrong_worker || wrong_purpose {
+                return Err(
+                    "Background request identity belongs to a different worker or purpose"
+                        .to_string(),
+                );
+            }
+        }
+        let options = match &snapshot {
+            Some(_) => None,
+            None => Some((self.def.prepare)(input.clone())?),
+        };
+        if let Some(accepted) = app
+            .inner
+            .jobs
+            .find_job_by_tool_call_id(chat_id, tool_call_id)
+        {
+            return Ok(background_acknowledge(&accepted));
+        }
+        if self.signal.is_cancelled() {
+            return Err(
+                "Background tool call aborted before worker dispatch: plugin disabled or operation cancelled"
+                    .to_string(),
+            );
+        }
+        if !self.active() {
+            return Err("Plugin disabled before worker dispatch".to_string());
+        }
+        let snapshot = match snapshot.take() {
+            Some(existing) => existing,
+            None => {
+                let mut fresh = options.expect("prepare ran when no snapshot exists");
+                fresh.request_id = request_id.clone();
+                fresh.purpose = "background".to_string();
+                self.workers.start(&self.def.worker_id, fresh)?
+            }
+        };
+        let task_id = snapshot
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let activity = snapshot
+            .get("activity")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                snapshot
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        let label = self
+            .def
+            .label
+            .clone()
+            .unwrap_or_else(|| self.def.decl.label.clone());
+        let job = match app.job_create(lh_core::jobs::CreateJobInit {
+            kind: "plugin".to_string(),
+            chat_id: chat_id.to_string(),
+            tool_call_id: tool_call_id.to_string(),
+            input: Some(input.clone()),
+            activity,
+            plugin: Some(lh_core::jobs::PluginJobMetadata {
+                plugin_id: self.def.plugin_id.clone(),
+                tool_name: self.def.tool_name.clone(),
+                worker_id: self.def.worker_id.clone(),
+                request_id: request_id.clone(),
+                task_id: Some(task_id.clone()),
+                input: Some(input.clone()),
+                label: (!label.is_empty()).then_some(label),
+                extra: Map::new(),
+            }),
+        }) {
+            Ok(job) => job,
+            Err(e) => {
+                let _ = self.workers.cancel(&task_id);
+                return Err(e.to_string());
+            }
+        };
+        // Register the abort controller (TS registerAbort): a learner
+        // abort cancels the worker task cooperatively.
+        let abort_token = CancellationToken::new();
+        let done_token = CancellationToken::new();
+        app.inner.job_runs.lock().unwrap().insert(
+            job.id().to_string(),
+            crate::jobs::JobRunEntry {
+                run_id: new_id("run"),
+                cancel: abort_token.clone(),
+            },
+        );
+        {
+            let workers = self.workers.clone();
+            let task_id = task_id.clone();
+            let abort_token = abort_token.clone();
+            let done_token = done_token.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = abort_token.cancelled() => {
+                        let _ = workers.cancel(&task_id);
+                    }
+                    _ = done_token.cancelled() => {}
+                }
+            });
+        }
+        let link = Arc::new(BackgroundLink {
+            finished: AtomicBool::new(false),
+            unsubscribe: Mutex::new(None),
+        });
+        // Linkage: subscription progress + terminal finish, with the
+        // canonical waiter as the disposal-proof backstop (TS :168-191).
+        let job_for_listener = job.clone();
+        let listener_link = link.clone();
+        let abort_for_listener = abort_token.clone();
+        let done_for_listener = done_token.clone();
+        let executor = self.clone();
+        let subscribed = self.workers.subscribe(
+            &task_id,
+            Arc::new(move |snapshot: Value| {
+                if listener_link.finished.load(Ordering::SeqCst) {
+                    return;
+                }
+                // Progress: usage + activity while the job runs.
+                let mut pairs: Vec<(&str, Value)> = Vec::new();
+                if let Some(usage) = snapshot.get("usage") {
+                    if !usage.is_null() {
+                        pairs.push(("usage", usage.clone()));
+                    }
+                }
+                let running = executor
+                    .app
+                    .inner
+                    .jobs
+                    .get_job(job_for_listener.id())
+                    .is_some_and(|j| j.status() == "running");
+                if running {
+                    let activity = snapshot
+                        .get("activity")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            snapshot
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        });
+                    if let Some(activity) = activity {
+                        pairs.push(("activity", Value::String(activity)));
+                    }
+                }
+                if !pairs.is_empty() {
+                    executor
+                        .app
+                        .job_update(job_for_listener.id(), &bg_patch(pairs));
+                }
+                if let Some(outcome) = bg_task_outcome(&snapshot) {
+                    executor.spawn_finish(
+                        job_for_listener.clone(),
+                        outcome,
+                        listener_link.clone(),
+                        abort_for_listener.clone(),
+                        done_for_listener.clone(),
+                    );
+                }
+            }),
+        );
+        match subscribed {
+            Ok(unsubscribe) => {
+                *link.unsubscribe.lock().unwrap() = Some(unsubscribe);
+            }
+            Err(e) => {
+                bg_notify_failure(app, &job, &format!("Worker dispatch linkage failed: {e}"));
+                self.cleanup_abort(job.id(), &done_token);
+                return Ok(background_acknowledge(&job));
+            }
+        }
+        {
+            let executor = self.clone();
+            let job = job.clone();
+            let task_id = task_id.clone();
+            let link = link.clone();
+            let abort_token = abort_token.clone();
+            let done_token = done_token.clone();
+            tokio::spawn(async move {
+                match executor.workers.wait(&task_id).await {
+                    Ok(outcome) => {
+                        executor
+                            .finish_outcome(&job, &outcome, &link, &abort_token, &done_token)
+                            .await;
+                    }
+                    Err(e) => {
+                        if link.finished.swap(true, Ordering::SeqCst) {
+                            return;
+                        }
+                        if let Some(unsubscribe) = link.unsubscribe.lock().unwrap().take() {
+                            unsubscribe();
+                        }
+                        bg_notify_failure(
+                            &executor.app,
+                            &job,
+                            &format!("Worker outcome unavailable: {e}"),
+                        );
+                        executor.cleanup_abort(job.id(), &done_token);
+                    }
+                }
+            });
+        }
+        Ok(background_acknowledge(&job))
+    }
+}
+
+/// Build a background tool executor. TS: `createPluginBackgroundTool`
+/// (plugin-background-tools.ts:86), composed per activation in
+/// plugins.ts:76-82 (pluginId bound from the manifest).
+pub fn create_background_tool(
+    app: App,
+    workers: Arc<WorkerRegistry>,
+    def: BackgroundToolDef,
+    signal: CancellationToken,
+    is_active: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> BackgroundToolExecutor {
+    BackgroundToolExecutor::new(app, workers, def, signal, is_active)
+}
+
+/// Read the canonical task record for recovery, without activating
+/// plugin code or creating data. TS `readPluginTaskRecord`
+/// (plugin-task-records.ts:137-152) via plugins.ts:93.
+fn bg_read_canonical_task(
+    app: &App,
+    meta: &lh_core::jobs::PluginJobMetadata,
+) -> Result<Option<PluginTaskRecord>, String> {
+    if !is_plugin_id(&meta.plugin_id) {
+        return Ok(None);
+    }
+    let host = app.plugin_host();
+    let roots = host.roots();
+    let data_dir = if roots.core_ids.iter().any(|id| id == &meta.plugin_id) {
+        roots.core_data_dir.join(&meta.plugin_id)
+    } else {
+        roots.community_dir.join(&meta.plugin_id).join("data")
+    };
+    let store = PluginTaskStore::for_package_data_dir(&data_dir);
+    match &meta.task_id {
+        Some(task_id) => store
+            .read_by_task_id(task_id, Some(meta.request_id.as_str()))
+            .map_err(|e| e.to_string()),
+        None => {
+            if meta.request_id.is_empty() {
+                return Err("A task id or request id is required".to_string());
+            }
+            store
+                .read_by_request_id(&meta.request_id)
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+/// Plugin job recovery: never calls the plugin, never prepares,
+/// never respawns, never re-formats. TS `recoverPluginBackgroundJob`
+/// (plugin-background-tools.ts:196-228). Wired into the jobs
+/// recovery sweep's plugin branch (jobs.rs).
+pub(crate) fn recover_plugin_background_job(app: &App, job: &lh_core::jobs::JobRecord) {
+    if job.kind() != "plugin" {
+        return;
+    }
+    let needs = job.status() == "running"
+        || job.delivery().is_some_and(|d| {
+            d.kind == lh_core::jobs::DeliveryKind::Result
+                && d.status == lh_core::jobs::DeliveryStatus::Pending
+        });
+    if !needs {
+        return;
+    }
+    let abort_token = CancellationToken::new();
+    app.inner.job_runs.lock().unwrap().insert(
+        job.id().to_string(),
+        crate::jobs::JobRunEntry {
+            run_id: new_id("run"),
+            cancel: abort_token,
+        },
+    );
+    let outcome = recover_plugin_background_inner(app, job);
+    if let Err(message) = outcome {
+        bg_notify_failure(app, job, &format!("Plugin job recovery failed: {message}"));
+    }
+    app.inner.job_runs.lock().unwrap().remove(job.id());
+}
+
+fn recover_plugin_background_inner(
+    app: &App,
+    job: &lh_core::jobs::JobRecord,
+) -> Result<(), String> {
+    let mut result: Option<Value> = job.result().cloned();
+    if result.is_none() {
+        let Some(meta) = job.plugin() else {
+            return Err("Plugin job has no durable worker linkage".to_string());
+        };
+        let Some(task) = bg_read_canonical_task(app, &meta)? else {
+            return Err("Canonical worker task is missing; no task was replayed".to_string());
+        };
+        let snapshot = task.as_value();
+        let Some(outcome) = bg_task_outcome(&snapshot) else {
+            return Err(format!(
+                "Canonical worker task is unexpectedly {}; no task was replayed",
+                task.status()
+            ));
+        };
+        let fallback = bg_fallback_result(job, &outcome);
+        let Some(current) = app.inner.jobs.get_job(job.id()) else {
+            return Ok(());
+        };
+        if current.status() != "running" {
+            return Ok(());
+        }
+        let mut patch = bg_patch(vec![]);
+        if let Some(usage) = snapshot.get("usage") {
+            patch.insert("usage".into(), usage.clone());
+        }
+        let mut next_meta = serde_json::to_value(&meta).unwrap_or(Value::Null);
+        if let Value::Object(map) = &mut next_meta {
+            map.insert("taskId".into(), Value::String(task.id().to_string()));
+        }
+        patch.insert("plugin".into(), next_meta);
+        app.job_update(job.id(), &patch);
+        result = Some(fallback);
+    }
+    let result = result.unwrap_or(Value::Null);
+    let Some(current) = app.inner.jobs.get_job(job.id()) else {
+        return Ok(());
+    };
+    if current.status() == "running" {
+        let outcome = result.get("outcome").cloned().unwrap_or(Value::Null);
+        let succeeded = outcome.get("status").and_then(Value::as_str) == Some("succeeded");
+        let error_text = if succeeded {
+            Value::Null
+        } else {
+            Value::String(
+                outcome
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        };
+        app.job_update(
+            job.id(),
+            &bg_patch(vec![
+                ("result", result.clone()),
+                ("status", json!(if succeeded { "done" } else { "error" })),
+                ("error", error_text),
+                (
+                    "activity",
+                    json!(if succeeded { "finished" } else { "failed" }),
+                ),
+                ("delivery", json!({"kind": "result", "status": "pending"})),
+            ]),
+        );
+    }
+    bg_deliver_result(app, job, &result);
+    Ok(())
+}
+
 // ─── native plugin trait & backend context ──────────────────────────────────
 
 /// A compile-time native plugin. TS: `PluginBackendModule`
@@ -2697,8 +3426,8 @@ pub struct PluginCtx {
     pub signal: CancellationToken,
     pub learning: Arc<LearningFacade>,
     pub inference: Arc<InferenceFacade>,
-    /// Persistent-conversations stub (P2 fills it).
-    pub agents: Arc<AgentsStub>,
+    /// The persistent-conversations service for this activation.
+    pub agents: Arc<crate::plugin_agents::AgentService>,
     /// This plugin's worker service for this activation.
     pub workers: Arc<WorkerRegistry>,
     pub events: EventsService,
@@ -2706,6 +3435,7 @@ pub struct PluginCtx {
     /// [`PluginCtx::cleanup`]).
     pub cleanup_stack: CleanupStack,
     pub(crate) state: Arc<ActivationState>,
+    pub(crate) app_inner: Weak<Inner>,
 }
 
 impl std::fmt::Debug for PluginCtx {
@@ -2793,6 +3523,28 @@ impl PluginCtx {
         let state = self.state.clone();
         Ok(Arc::new(move || state.remove_handler(token)))
     }
+
+    /// The background-tool factory for this activation. TS:
+    /// `createServices.createBackgroundTool` (plugins.ts:76-82) —
+    /// pluginId is bound from the manifest (any `def.plugin_id` is
+    /// replaced), `isActive` is the activation signal.
+    pub fn create_background_tool(
+        &self,
+        mut def: BackgroundToolDef,
+    ) -> Result<BackgroundToolExecutor, String> {
+        self.require_live()?;
+        def.plugin_id = self.manifest.id.clone();
+        let app = app_from_weak(&self.app_inner).ok_or_else(|| "app is gone".to_string())?;
+        let signal = self.signal.clone();
+        let active_signal = self.signal.clone();
+        Ok(BackgroundToolExecutor::new(
+            app,
+            self.workers.clone(),
+            def,
+            signal,
+            Arc::new(move || !active_signal.is_cancelled()),
+        ))
+    }
 }
 
 // ─── host roots & package records ───────────────────────────────────────────
@@ -2871,6 +3623,7 @@ struct LoadedPlugin {
     signal: CancellationToken,
     generation: u64,
     workers: Arc<WorkerRegistry>,
+    agents: Arc<crate::plugin_agents::AgentService>,
 }
 
 struct Package {
@@ -2909,6 +3662,10 @@ pub struct PluginHost {
     notifications: broadcast::Sender<PluginNotification>,
     engine_override: Arc<Mutex<Option<EngineResolverOverride>>>,
     global_workers: Arc<WorkerRegistry>,
+    /// Per-package bootstrap task-sweep failures (`Task recovery
+    /// failed: …`), surfaced on the package's info error. TS:
+    /// `installationErrors` (plugins.ts:53,98-100).
+    installation_errors: Mutex<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for PluginHost {
@@ -2925,7 +3682,7 @@ impl PluginHost {
         let global_workers =
             WorkerRegistry::new_global(app.clone(), roots.community_dir.join(".host-workers"));
         let (notifications, _) = broadcast::channel(256);
-        Self {
+        let host = Self {
             app_inner: Arc::downgrade(&app.inner),
             roots,
             state_store,
@@ -2940,7 +3697,72 @@ impl PluginHost {
             notifications,
             engine_override: Arc::new(Mutex::new(None)),
             global_workers,
+            installation_errors: Mutex::new(HashMap::new()),
+        };
+        // Exclusive bootstrap task sweep BEFORE any activation,
+        // including disabled packages (plugins.ts:96-100): every
+        // queued/running task record is interrupted with the
+        // server-restart wording (the store sweep's own message —
+        // distinct from the per-activation service wording). Runs
+        // once here because `new` is the host construction point;
+        // per-package failures are recorded, never fatal.
+        host.bootstrap_task_sweep();
+        host
+    }
+
+    /// The exclusive server-bootstrap task sweep. TS:
+    /// `recoverPluginTaskRecords` (plugin-task-records.ts:157-184)
+    /// via plugins.ts:98-100 — community folder ids plus the core
+    /// ids; each package's whole store validates before any rewrite.
+    fn bootstrap_task_sweep(&self) {
+        let core_ids: HashSet<String> = self.roots.core_ids.iter().cloned().collect();
+        let mut ids: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&self.roots.community_dir) {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if name.starts_with(COMMUNITY_STAGE_PREFIX) || core_ids.contains(&name) {
+                    continue;
+                }
+                let is_dir_or_link = entry
+                    .file_type()
+                    .map(|t| t.is_dir() || t.is_symlink())
+                    .unwrap_or(false);
+                if is_dir_or_link {
+                    ids.push(name);
+                }
+            }
         }
+        ids.extend(self.roots.core_ids.iter().cloned());
+        let now = now_iso();
+        for id in ids {
+            if !is_plugin_id(&id) {
+                continue;
+            }
+            let tasks_dir = if core_ids.contains(&id) {
+                self.roots.core_data_dir.join(&id).join("tasks")
+            } else {
+                self.roots
+                    .community_dir
+                    .join(&id)
+                    .join("data")
+                    .join("tasks")
+            };
+            let store = PluginTaskStore::new(&tasks_dir);
+            if let Err(e) = store.recovery_sweep(&now) {
+                self.installation_errors
+                    .lock()
+                    .unwrap()
+                    .insert(id, format!("Task recovery failed: {e}"));
+            }
+        }
+    }
+
+    /// Bootstrap task-recovery failures by plugin id (empty when the
+    /// sweep was clean).
+    pub fn installation_errors(&self) -> HashMap<String, String> {
+        self.installation_errors.lock().unwrap().clone()
     }
 
     fn app(&self) -> App {
@@ -2971,6 +3793,18 @@ impl PluginHost {
     /// The host-global worker registry (P2 background-tool seam).
     pub fn global_workers(&self) -> Arc<WorkerRegistry> {
         self.global_workers.clone()
+    }
+
+    /// The live per-plugin agents service for a loaded plugin.
+    pub fn agent_service_for(
+        &self,
+        plugin_id: &str,
+    ) -> Option<Arc<crate::plugin_agents::AgentService>> {
+        self.packages
+            .lock()
+            .unwrap()
+            .get(plugin_id)
+            .and_then(|p| p.loaded.as_ref().map(|l| l.agents.clone()))
     }
 
     /// The live per-plugin worker registry for a loaded plugin.
@@ -3174,6 +4008,13 @@ impl PluginHost {
             }
             // New package (or replacement of a blocked-no-manifest one).
             let mut info = candidate_info;
+            if let Some(recovery_error) = self.installation_errors.lock().unwrap().get(id).cloned()
+            {
+                info.error = Some(match &info.error {
+                    Some(existing) => format!("{existing}; {recovery_error}"),
+                    None => recovery_error,
+                });
+            }
             if let Some(install) = state.catalog_install(id) {
                 if !info.revision.is_empty() && install.revision == info.revision {
                     info.repository = Some(install.repository);
@@ -3311,6 +4152,26 @@ impl PluginHost {
                     return;
                 }
             };
+        // The agents service loads (interrupting any `running`
+        // records) before activation, mirroring plugins.ts:61-65
+        // composition order (inference → agents → workers).
+        let agents = match crate::plugin_agents::AgentService::new_with_engine_override(
+            app.clone(),
+            id,
+            data_directory.clone(),
+            signal.clone(),
+            self.engine_override.clone(),
+        ) {
+            Ok(agents) => agents,
+            Err(e) => {
+                let mut packages = self.packages.lock().unwrap();
+                if let Some(pkg) = packages.get_mut(id) {
+                    pkg.info.status = PluginStatus::Error;
+                    pkg.info.error = Some(e);
+                }
+                return;
+            }
+        };
         let learning = Arc::new(LearningFacade {
             app_inner: Arc::downgrade(&app.inner),
         });
@@ -3326,6 +4187,15 @@ impl PluginHost {
             notifications: self.notifications.clone(),
             app_events: app.inner.events.clone(),
         };
+        // plugins.ts:64 — agents-changed live notification.
+        {
+            let events_for_agents = events.clone();
+            agents.add_on_change(Arc::new(move || {
+                if !events_for_agents.signal.is_cancelled() {
+                    let _ = events_for_agents.emit("agents-changed", None);
+                }
+            }));
+        }
         let ctx = PluginCtx {
             manifest,
             directory,
@@ -3333,13 +4203,12 @@ impl PluginHost {
             signal: signal.clone(),
             learning,
             inference,
-            agents: Arc::new(AgentsStub {
-                signal: signal.clone(),
-            }),
+            agents: agents.clone(),
             workers: workers.clone(),
             events,
             cleanup_stack: (*cleanup).clone(),
             state: state.clone(),
+            app_inner: Arc::downgrade(&app.inner),
         };
         {
             let mut packages = self.packages.lock().unwrap();
@@ -3354,6 +4223,7 @@ impl PluginHost {
                 signal.cancel();
                 let failures = cleanup.run_all().await;
                 let _ = workers.dispose().await;
+                let _ = agents.dispose().await;
                 let mut packages = self.packages.lock().unwrap();
                 if let Some(pkg) = packages.get_mut(id) {
                     pkg.loaded = None;
@@ -3372,6 +4242,7 @@ impl PluginHost {
                 if signal.is_cancelled() || state.is_invalidated() {
                     let _ = cleanup.run_all().await;
                     let _ = workers.dispose().await;
+                    let _ = agents.dispose().await;
                     let mut packages = self.packages.lock().unwrap();
                     if let Some(pkg) = packages.get_mut(id) {
                         pkg.loaded = None;
@@ -3385,6 +4256,7 @@ impl PluginHost {
                     signal,
                     generation,
                     workers,
+                    agents,
                 });
                 let mut packages = self.packages.lock().unwrap();
                 if let Some(pkg) = packages.get_mut(id) {
@@ -3413,6 +4285,9 @@ impl PluginHost {
         loaded.signal.cancel();
         let mut failures = loaded.cleanup.run_all().await;
         if let Err(e) = loaded.workers.dispose().await {
+            failures.push(e);
+        }
+        if let Err(e) = loaded.agents.dispose().await {
             failures.push(e);
         }
         failures

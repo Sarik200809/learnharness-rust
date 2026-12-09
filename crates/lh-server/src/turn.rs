@@ -351,6 +351,8 @@ fn claim(app: &App, chat_id: &str) -> Result<(), AppError> {
         streaming: None,
         error: None,
         run_id: None,
+        turn_log: None,
+        started_seq: 0,
     });
     if state.running {
         return Err(AppError::Busy);
@@ -359,16 +361,33 @@ fn claim(app: &App, chat_id: &str) -> Result<(), AppError> {
     state.error = None;
     state.streaming = None;
     state.run_id = Some(new_id("run"));
+    // Register the turn log at claim (TS `registerTurn` right after
+    // the 409 guard, turn-runs.ts:65-67): views attach from here.
+    state.turn_log = Some(crate::turnlog::TurnLog::new());
+    state.started_seq = state.started_seq.wrapping_add(1);
     Ok(())
 }
 
 fn release(app: &App, chat_id: &str, error: Option<String>) {
-    let mut rt = app.inner.runtime.lock().unwrap();
-    if let Some(s) = rt.get_mut(chat_id) {
-        s.running = false;
-        s.streaming = None;
-        s.run_id = None;
-        s.error = error;
+    let log = {
+        let mut rt = app.inner.runtime.lock().unwrap();
+        let mut taken = None;
+        if let Some(s) = rt.get_mut(chat_id) {
+            s.running = false;
+            s.streaming = None;
+            s.run_id = None;
+            s.error = error;
+            // Unregister (TS `unregisterTurn` last, turn-runs.ts:71-74):
+            // every release site runs only after the settlement
+            // persist (or a pre-spawn admission refusal with no run).
+            taken = s.turn_log.take();
+        }
+        taken
+    };
+    // Close after unregistering: pending flushes, then subscribers
+    // drain and see [DONE] (TS closeAll, ui-stream.ts:216-223).
+    if let Some(log) = log {
+        log.close();
     }
 }
 
@@ -955,6 +974,9 @@ struct TurnHandler {
     /// Whether this run is a `retry` input (the fits law's CLI-window
     /// filtering keys on it, chat-handler.ts:398).
     retry: bool,
+    /// The claim-registered turn log: `on_event` records here FIRST
+    /// (TS `send`, ui-stream.ts:169-194), before view filtering.
+    turn_log: Option<Arc<crate::turnlog::TurnLog>>,
 }
 
 #[async_trait]
@@ -1140,6 +1162,12 @@ impl RunHandler for TurnHandler {
     }
 
     fn on_event(&self, event: Value) {
+        // FIRST: capture into the turn log (TS `send` before any
+        // view-side filtering, ui-stream.ts:169-194). The slimming
+        // of `message_update` happens in `TurnLog::record`.
+        if let Some(log) = &self.turn_log {
+            log.record(event.clone());
+        }
         match event.get("type").and_then(Value::as_str) {
             Some("message_update") => {
                 let msg = &event["message"];
@@ -1860,6 +1888,13 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         .get(chat_id)
         .and_then(|s| s.run_id.clone())
         .unwrap_or_else(|| new_id("run"));
+    let turn_log = app
+        .inner
+        .runtime
+        .lock()
+        .unwrap()
+        .get(chat_id)
+        .and_then(|s| s.turn_log.clone());
     let handler = Arc::new(TurnHandler {
         app: app.clone(),
         chat_id: chat_id.to_string(),
@@ -1873,6 +1908,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         pending_side_budget_error: Mutex::new(initial_pending),
         initial_side_entries: initial_entries.clone(),
         retry: is_retry,
+        turn_log,
     });
     let passed_len = history.len() + prompt.as_ref().map(Vec::len).unwrap_or(0);
     let live_run_id = run_id.clone();
@@ -1938,6 +1974,15 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         }
         Err(e) => (vec![], Some(AppError::Pi(e.to_string()).to_string()), true),
     };
+    // Loop-level failure (TS ui-stream.ts:302-306): the error frame
+    // rides the wire BEFORE settlement persists, with the handler's
+    // generic masking (`onError`, chat-handler.ts:855-860 — Rust has
+    // no chatgpt/subscription request cycles to special-case).
+    if pi_threw {
+        if let Some(log) = &handler.turn_log {
+            log.record(json!({"type":"error","errorText":"An error occurred."}));
+        }
+    }
     // Settlement side filter (TS chat-handler.ts:883): only ADMITTED
     // tentative entries publish as delivery watermarks. Initial-call
     // entries rode within `passed_len`, so their admitted subset is

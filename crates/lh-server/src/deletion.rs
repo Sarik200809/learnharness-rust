@@ -1379,6 +1379,8 @@ mod tests {
                 streaming: None,
                 error: Some("stale failure".into()),
                 run_id: Some("run_1".into()),
+                turn_log: None,
+                started_seq: 0,
             },
         );
         let outcome =

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use lh_core::chat::{ChatRecord, SideChatThread};
 use lh_core::question::QuestionAnswer;
+use lh_core::submission_images::{ImageContent, SubmissionImageChannels};
 use lh_pi_client::{PiClient, SidecarConfig};
 use lh_pi_protocol::{FauxScript, ModelInfo};
 use serde_json::Value;
@@ -187,6 +188,43 @@ pub(crate) struct ChatRuntime {
     pub streaming: Option<String>,
     pub error: Option<String>,
     pub run_id: Option<String>,
+    /// The running turn's compacted wire log (TS `__lhTurnRuns`,
+    /// turn-runs.ts:34-42): created at claim, taken + closed at
+    /// release (unregister-last: settlement already persisted).
+    pub turn_log: Option<Arc<crate::turnlog::TurnLog>>,
+    /// Monotonic count of claimed turns for this chat; the
+    /// `handle_chat_input` sibling detection reads its delta.
+    pub started_seq: u64,
+}
+
+/// One `POST /api/chat` input-event dispatch (the H4 subset: TS
+/// `text` / `answer` / `retry` `input-events.ts` variants). Other TS
+/// variants remain lh-http 400s until their dispatchers land.
+#[derive(Debug, Clone)]
+pub enum ChatInput {
+    /// Learner text (+ optional byte images), write-ahead then a turn.
+    Text {
+        text: String,
+        images: Vec<ImageContent>,
+    },
+    /// Answer one pending question; when a sibling question remains
+    /// open no turn starts (TS chat-handler.ts:565-573).
+    Answer {
+        tool_call_id: String,
+        answer: QuestionAnswer,
+        images: SubmissionImageChannels,
+    },
+    /// Re-run after a failed tail.
+    Retry,
+}
+
+/// Outcome of [`App::handle_chat_input`]: `Started` → the HTTP ack
+/// `{ok:true}` (TS chat-handler.ts:987); `SettledNoTurn` → the SSE
+/// settled terminal (the sibling-answer path, :573).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatInputOutcome {
+    Started,
+    SettledNoTurn,
 }
 
 pub(crate) struct Inner {
@@ -397,8 +435,7 @@ impl App {
         // executable + this data dir; no native plugins registered in
         // this build (core plugins land in P3). Lazy `plugin_host()`
         // covers any `App` built without this path.
-        let roots =
-            crate::plugin_host::HostRoots::for_data_dir(&app.inner.config.data_dir);
+        let roots = crate::plugin_host::HostRoots::for_data_dir(&app.inner.config.data_dir);
         *app.inner.plugin_host.lock().unwrap() = Some(Arc::new(
             crate::plugin_host::PluginHost::new(app.clone(), roots),
         ));
@@ -879,6 +916,78 @@ impl App {
         crate::turn::retry(self, chat_id).await
     }
 
+    /// The monotonic claimed-turn counter for a chat (0 when the chat
+    /// has never claimed). `handle_chat_input` detects a started turn
+    /// by its delta across the dispatch: `claim` is the only
+    /// increment, and the sibling-answer path never claims.
+    pub(crate) fn turn_started_seq(&self, chat_id: &str) -> u64 {
+        self.inner
+            .runtime
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .map(|s| s.started_seq)
+            .unwrap_or(0)
+    }
+
+    /// Unified `POST /api/chat` dispatch (TS `handleChatInput`,
+    /// chat-handler.ts:565-573,987): route one input event to its
+    /// existing admission path and report whether a turn started.
+    /// Sibling detection: the answer path returns `Ok` without
+    /// claiming when another question stays open — the started-seq
+    /// delta separates that (`SettledNoTurn`) from a claimed turn
+    /// (`Started`) even if the turn settles before this returns.
+    pub async fn handle_chat_input(
+        &self,
+        chat_id: &str,
+        input: ChatInput,
+    ) -> Result<ChatInputOutcome, AppError> {
+        let before = self.turn_started_seq(chat_id);
+        match input {
+            ChatInput::Text { text, images } => {
+                self.send_message_with_images(chat_id, text, images).await?;
+            }
+            ChatInput::Answer {
+                tool_call_id,
+                answer,
+                images,
+            } => {
+                if images.is_empty() {
+                    self.answer_question(chat_id, &tool_call_id, answer).await?;
+                } else {
+                    self.answer_question_with_images(chat_id, &tool_call_id, answer, images)
+                        .await?;
+                }
+            }
+            ChatInput::Retry => {
+                self.retry(chat_id).await?;
+            }
+        }
+        if self.turn_started_seq(chat_id) > before {
+            Ok(ChatInputOutcome::Started)
+        } else {
+            Ok(ChatInputOutcome::SettledNoTurn)
+        }
+    }
+
+    /// Attach to the chat's running turn log (TS `runningTurn`
+    /// resolution, turn-runs.ts:78-80; `subscribe` attach-then-replay,
+    /// ui-stream.ts:344-345): `Some((replay, live))` while a turn is
+    /// registered, `None` once settled/unregistered.
+    pub fn subscribe_turn(
+        &self,
+        chat_id: &str,
+    ) -> Option<(Vec<Value>, broadcast::Receiver<Value>)> {
+        let log = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .and_then(|s| s.turn_log.clone())?;
+        Some(log.subscribe())
+    }
+
     /// Stop the running turn (partial output is kept).
     pub async fn abort(&self, chat_id: &str) -> Result<(), AppError> {
         let run_id = self
@@ -986,7 +1095,10 @@ impl App {
             .set(env_var, value.clone())
             .map_err(|e| AppError::Store(e.to_string()))?;
         // A real environment variable wins over the file: saving or deleting never touches it.
-        if std::env::var_os(env_var).is_some_and(|v| !v.is_empty()) {
+        // (The file value above is always persisted — TS `saveKey` — the
+        // env copy simply shadows it; LH_IGNORE_ENV_KEYS=1 hides env keys.)
+        let env_ignored = std::env::var_os("LH_IGNORE_ENV_KEYS").is_some_and(|v| v == "1");
+        if !env_ignored && std::env::var_os(env_var).is_some() {
             return Ok(());
         }
         self.inner
@@ -1188,10 +1300,8 @@ const FILE_ACCESS_ERROR: &str = "File-access configuration cannot be read reliab
 /// TS `isFileAccessFolder` (`src/core/file-access.ts:10-12`).
 fn is_file_access_folder(folder: &str) -> bool {
     let b = folder.as_bytes();
-    let drive = b.len() >= 3
-        && b[0].is_ascii_alphabetic()
-        && b[1] == b':'
-        && matches!(b[2], b'\\' | b'/');
+    let drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
     !folder.contains('\0')
         && (folder == "~"
             || folder.starts_with("~/")
@@ -1249,8 +1359,7 @@ fn graph_context_chain_lines(
         .iter()
         .map(|n| (n.id.clone(), n.name.clone()))
         .collect();
-    let selected: std::collections::HashSet<&str> =
-        picked_ids.iter().map(String::as_str).collect();
+    let selected: std::collections::HashSet<&str> = picked_ids.iter().map(String::as_str).collect();
     let mut chained: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut included: Vec<(String, Vec<String>, String)> = Vec::new();
     for chain in chains {
@@ -1293,9 +1402,7 @@ fn clamp_thinking_level(level: &str, supported: &[String]) -> String {
     if supported.is_empty() {
         return level.to_string();
     }
-    const ORDER: [&str; 7] = [
-        "off", "minimal", "low", "medium", "high", "xhigh", "max",
-    ];
+    const ORDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
     let Some(idx) = ORDER.iter().position(|l| *l == level) else {
         return supported[0].clone();
     };
@@ -1349,7 +1456,9 @@ impl App {
         let id = lh_core::ids::new_id("chat");
         let mut record = ChatRecord::new(id.clone(), title.clone(), lh_core::ids::now_iso());
         if kind == Some(lh_core::chat::ChatKind::Practice) {
-            record.0.insert("kind".into(), Value::String("practice".into()));
+            record
+                .0
+                .insert("kind".into(), Value::String("practice".into()));
         }
         // Strong-slot stamp (route :36-42): verbatim provider/id + level.
         // The version key is placed before `settings` to mirror the TS
@@ -1394,7 +1503,10 @@ impl App {
                 .filter_map(|id| by_id.get(id.as_str()).map(|n| (*n).clone()))
                 .collect();
             let chain_lines = graph_context_chain_lines(
-                &picked_nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>(),
+                &picked_nodes
+                    .iter()
+                    .map(|n| n.id.clone())
+                    .collect::<Vec<_>>(),
                 &nodes,
                 &chains,
             );
@@ -1424,30 +1536,19 @@ impl App {
                 }
             }
             let mut details = serde_json::Map::new();
-            details.insert(
-                "propositions".into(),
-                Value::Array(picks),
-            );
+            details.insert("propositions".into(), Value::Array(picks));
             details.insert(
                 "chains".into(),
-                Value::Array(
-                    chain_lines.into_iter().map(Value::String).collect(),
-                ),
+                Value::Array(chain_lines.into_iter().map(Value::String).collect()),
             );
             let mut marker = serde_json::Map::new();
             marker.insert("id".into(), Value::String(lh_core::ids::new_id("msg")));
             marker.insert("role".into(), Value::String("custom".into()));
-            marker.insert(
-                "customType".into(),
-                Value::String("graph-context".into()),
-            );
+            marker.insert("customType".into(), Value::String("graph-context".into()));
             marker.insert("content".into(), Value::String(lines.join("\n")));
             marker.insert("display".into(), Value::Bool(true));
             marker.insert("details".into(), Value::Object(details));
-            marker.insert(
-                "timestamp".into(),
-                Value::from(lh_core::ids::now_ms()),
-            );
+            marker.insert("timestamp".into(), Value::from(lh_core::ids::now_ms()));
             record.messages_mut().push(Value::Object(marker));
             // TS `saveMessages` bumps updatedAt (store/chats.ts:138).
             record.touch(lh_core::ids::now_iso());
@@ -1515,10 +1616,7 @@ impl App {
     /// Read-time session pricing over the record's `turns` log. TS:
     /// `sessionCost` (`src/server/pricing.ts:45-47`), `None` when the
     /// chat is gone.
-    pub fn session_pricing(
-        &self,
-        chat_id: &str,
-    ) -> Option<crate::pricing::SessionPricing> {
+    pub fn session_pricing(&self, chat_id: &str) -> Option<crate::pricing::SessionPricing> {
         let record = self.inner.chats.load(chat_id).ok()??;
         let turns: Vec<lh_core::chat::TurnUsage> = record
             .0
@@ -1566,10 +1664,9 @@ impl App {
         thinking: Option<Option<String>>,
     ) -> Result<ChatSettingsOutcome, AppError> {
         let peek = self.load_chat(chat_id)?;
-        let current_model = peek.model_override().map(|(provider, id)| ModelRef {
-            provider,
-            id,
-        });
+        let current_model = peek
+            .model_override()
+            .map(|(provider, id)| ModelRef { provider, id });
         let current_thinking = peek.thinking_override();
         let desired_model: Option<ModelRef> = match &model {
             None => current_model.clone(),
@@ -1606,10 +1703,7 @@ impl App {
                     .any(|e| e.provider == m.provider && e.id == m.id)
                 {
                     return Ok(ChatSettingsOutcome::UnknownModel {
-                        error: format!(
-                            "No model \"{}\" in the {} catalog",
-                            m.id, m.provider
-                        ),
+                        error: format!("No model \"{}\" in the {} catalog", m.id, m.provider),
                         supported: Vec::new(),
                     });
                 }
@@ -1694,14 +1788,9 @@ impl App {
                 "No demo/figure steer with that message id".into(),
             ));
         }
-        let messages = lh_core::jobs::set_steer_ui_inverted(
-            record.messages(),
-            message_id,
-            inverted,
-        );
-        record
-            .0
-            .insert("messages".into(), Value::Array(messages));
+        let messages =
+            lh_core::jobs::set_steer_ui_inverted(record.messages(), message_id, inverted);
+        record.0.insert("messages".into(), Value::Array(messages));
         record.touch(lh_core::ids::now_iso());
         self.inner
             .chats
@@ -1761,12 +1850,8 @@ impl App {
         if let Some(host) = self.inner.plugin_host.lock().unwrap().clone() {
             return host;
         }
-        let roots =
-            crate::plugin_host::HostRoots::for_data_dir(&self.inner.config.data_dir);
-        let host = Arc::new(crate::plugin_host::PluginHost::new(
-            self.clone(),
-            roots,
-        ));
+        let roots = crate::plugin_host::HostRoots::for_data_dir(&self.inner.config.data_dir);
+        let host = Arc::new(crate::plugin_host::PluginHost::new(self.clone(), roots));
         let mut slot = self.inner.plugin_host.lock().unwrap();
         match &*slot {
             Some(existing) => existing.clone(),
@@ -1856,5 +1941,2910 @@ impl App {
         plugin_id: &str,
     ) -> Option<Arc<crate::plugin_host::WorkerRegistry>> {
         self.plugin_host().worker_registry_for(plugin_id)
+    }
+}
+
+// ─── HTTP H2 surface (settings/models/keys/prompts/custom/claude/search) ─────
+//
+// P0 methods for the lh-http adapter (Batch H2). TS truth:
+// `app/api/settings/**`, `app/api/models|keys|custom-provider|claude-code|
+// search/route.ts`, `src/server/settings-body.ts`, `src/server/model-catalog.ts`,
+// `src/server/keys.ts`, `src/server/custom-provider-http.ts`.
+
+use serde::Serialize;
+use serde_json::{json, Map as JsonMap};
+
+/// TS `SETTINGS_SECTIONS` keys (`src/server/settings-body.ts:532-542`), in
+/// declaration order (the unknown-section 404's `supported` list).
+pub const SETTINGS_SECTIONS: [&str; 9] = [
+    "general",
+    "chat",
+    "agent",
+    "appearance",
+    "graph",
+    "compaction",
+    "models",
+    "dictation",
+    "claudeCode",
+];
+
+/// A section-write refusal. `Invalid` carries the TS parser/gate string
+/// (400) plus the optional route-level `supported` list; `Stt` rides the
+/// dictation section's own status+message mapping; `App` is a storage /
+/// catalog failure (500).
+#[derive(Debug, thiserror::Error)]
+pub enum SectionWriteError {
+    #[error("unknown settings section \"{section}\"")]
+    UnknownSection {
+        section: String,
+        supported: Vec<String>,
+    },
+    #[error("{error}")]
+    Invalid {
+        error: String,
+        supported: Option<Vec<String>>,
+    },
+    #[error("{0}")]
+    Stt(crate::stt::SttError),
+    #[error("{0}")]
+    App(AppError),
+}
+
+fn h2_invalid(error: impl Into<String>) -> SectionWriteError {
+    SectionWriteError::Invalid {
+        error: error.into(),
+        supported: None,
+    }
+}
+
+/// JS string length (UTF-16 code units).
+fn h2_js_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+fn h2_js_trim(s: &str) -> &str {
+    lh_core::custom_provider_auth::js_trim(s)
+}
+
+fn h2_is_hex_color(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() == 4 || b.len() == 7)
+        && b.first() == Some(&b'#')
+        && b[1..].iter().all(|c| c.is_ascii_hexdigit())
+}
+
+/// TS `parseHexOrNull` (settings-body.ts:235-241): `Ok(Value::Null)` for
+/// null, `Ok(String)` for a hex color, else the 400 string.
+fn h2_parse_hex_or_null(value: &Value, field: &str) -> Result<Value, String> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    match value.as_str() {
+        Some(s) if h2_is_hex_color(s) => Ok(Value::String(s.to_string())),
+        _ => Err(format!("{field} must be a #hex color or null")),
+    }
+}
+
+fn h2_is_positive_safe_int(value: &Value) -> bool {
+    const MAX_SAFE: u64 = 9_007_199_254_740_991;
+    if let Some(u) = value.as_u64() {
+        return u > 0 && u <= MAX_SAFE;
+    }
+    if let Some(i) = value.as_i64() {
+        return i > 0 && (i as u64) <= MAX_SAFE;
+    }
+    value.as_f64().is_some_and(|f| {
+        f.is_finite() && f.fract() == 0.0 && f > 0.0 && f < 9_007_199_254_740_992.0
+    })
+}
+
+fn h2_floor_int_value(n: f64) -> Value {
+    let f = n.floor();
+    if f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0 {
+        Value::from(f as i64)
+    } else {
+        serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
+    }
+}
+
+fn h2_integer_in_range(value: &Value, lo: f64, hi: f64) -> bool {
+    value
+        .as_f64()
+        .is_some_and(|n| n.is_finite() && n.fract() == 0.0 && (lo..=hi).contains(&n))
+}
+
+/// TS `parseRoleOverride` (settings-body.ts:113-138).
+fn h2_parse_role_override(value: &Value, role: &str) -> Result<JsonMap<String, Value>, String> {
+    let raw = value
+        .as_object()
+        .ok_or_else(|| format!("{role} must be an object"))?;
+    let mut out = JsonMap::new();
+    if let Some(model) = raw.get("model") {
+        let parsed = model
+            .as_object()
+            .and_then(|m| Some((m.get("provider")?.as_str()?, m.get("id")?.as_str()?)));
+        let Some((provider, id)) = parsed else {
+            return Err(format!("{role}.model must be {{provider, id}}"));
+        };
+        let mut model_obj = JsonMap::new();
+        model_obj.insert("provider".into(), Value::String(provider.to_string()));
+        model_obj.insert("id".into(), Value::String(id.to_string()));
+        out.insert("model".into(), Value::Object(model_obj));
+    }
+    if let Some(level) = raw.get("thinkingLevel") {
+        let Some(level) = level.as_str() else {
+            return Err(format!("{role}.thinkingLevel must be a string"));
+        };
+        out.insert("thinkingLevel".into(), Value::String(level.to_string()));
+    }
+    Ok(out)
+}
+
+/// TS `parseBooleanMap` (settings-body.ts:141-151).
+fn h2_parse_boolean_map(
+    value: Option<&Value>,
+    field: &str,
+) -> Result<Option<JsonMap<String, Value>>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let raw = value
+        .as_object()
+        .ok_or_else(|| format!("{field} must be an object"))?;
+    let mut out = JsonMap::new();
+    for (key, entry) in raw {
+        let Some(b) = entry.as_bool() else {
+            return Err(format!("{field}.{key} must be a boolean"));
+        };
+        out.insert(key.clone(), Value::Bool(b));
+    }
+    Ok(Some(out))
+}
+
+/// TS `parseFileAccessSettings` (core/file-access.ts:20-41): the strict
+/// read/write parser shared by the section write and the store.
+fn h2_parse_file_access(value: &Value) -> Result<Value, String> {
+    let Some(map) = value.as_object() else {
+        return Err("fileAccess must be an object".to_string());
+    };
+    if map.keys().any(|k| k != "restricted" && k != "folders") {
+        return Err("fileAccess contains unsupported fields".to_string());
+    }
+    if let Some(restricted) = map.get("restricted") {
+        if !restricted.is_boolean() {
+            return Err("fileAccess.restricted must be a boolean".to_string());
+        }
+    }
+    if let Some(folders) = map.get("folders") {
+        if !folders.is_array() {
+            return Err("fileAccess.folders must be an array".to_string());
+        }
+    }
+    let entries_error =
+        "fileAccess.folders entries must be absolute paths (or start with ~/), without NUL characters";
+    let mut folders: Vec<String> = Vec::new();
+    if let Some(list) = map.get("folders").and_then(Value::as_array) {
+        for entry in list {
+            let Some(s) = entry.as_str() else {
+                return Err(entries_error.to_string());
+            };
+            let folder = h2_js_trim(s);
+            if !is_file_access_folder(folder) {
+                return Err(entries_error.to_string());
+            }
+            if !folders.iter().any(|f| f == folder) {
+                folders.push(folder.to_string());
+            }
+        }
+    }
+    Ok(json!({
+        "restricted": map.get("restricted") == Some(&Value::Bool(true)),
+        "folders": folders,
+    }))
+}
+
+// ─── section parsers (TS settings-body.ts, one per section) ─────────────────
+
+fn h2_parse_general(body: &Value) -> Result<JsonMap<String, Value>, String> {
+    let raw = body
+        .as_object()
+        .ok_or_else(|| "Invalid JSON body".to_string())?;
+    let mut out = JsonMap::new();
+    if let Some(v) = raw.get("autoUpdate") {
+        let Some(b) = v.as_bool() else {
+            return Err("autoUpdate must be a boolean".to_string());
+        };
+        out.insert("autoUpdate".into(), Value::Bool(b));
+    }
+    Ok(out)
+}
+
+fn h2_parse_claude_code(body: &Value) -> Result<JsonMap<String, Value>, String> {
+    let raw = body
+        .as_object()
+        .ok_or_else(|| "Invalid JSON body".to_string())?;
+    let mut out = JsonMap::new();
+    if let Some(v) = raw.get("enabled") {
+        let Some(b) = v.as_bool() else {
+            return Err("enabled must be a boolean".to_string());
+        };
+        out.insert("enabled".into(), Value::Bool(b));
+    }
+    Ok(out)
+}
+
+/// TS `parseSettingsBody` (settings-body.ts:44-75) — the chat section.
+fn h2_parse_chat(body: &Value) -> Result<JsonMap<String, Value>, String> {
+    let raw = body
+        .as_object()
+        .ok_or_else(|| "Invalid JSON body".to_string())?;
+    let mut out = JsonMap::new();
+    if let Some(model) = raw.get("model") {
+        let parsed = model
+            .as_object()
+            .and_then(|m| Some((m.get("provider")?.as_str()?, m.get("id")?.as_str()?)));
+        let Some((provider, id)) = parsed else {
+            return Err("model must be {provider, id}".to_string());
+        };
+        let mut model_obj = JsonMap::new();
+        model_obj.insert("provider".into(), Value::String(provider.to_string()));
+        model_obj.insert("id".into(), Value::String(id.to_string()));
+        out.insert("model".into(), Value::Object(model_obj));
+    }
+    if let Some(level) = raw.get("thinkingLevel") {
+        let Some(level) = level.as_str() else {
+            return Err("thinkingLevel must be a string".to_string());
+        };
+        out.insert("thinkingLevel".into(), Value::String(level.to_string()));
+    }
+    Ok(out)
+}
+
+/// TS `parseAgentSettingsBody` (settings-body.ts:156-232).
+fn h2_parse_agent(body: &Value) -> Result<JsonMap<String, Value>, String> {
+    let raw = body
+        .as_object()
+        .ok_or_else(|| "Invalid JSON body".to_string())?;
+    let mut out = JsonMap::new();
+    if let Some(v) = raw.get("workerRequestConcurrency") {
+        if !h2_is_positive_safe_int(v) {
+            return Err(
+                "workerRequestConcurrency must be a positive, safely representable whole number"
+                    .to_string(),
+            );
+        }
+        out.insert("workerRequestConcurrency".into(), v.clone());
+    }
+    if let Some(models) = raw.get("models") {
+        let Some(models) = models.as_object() else {
+            return Err("models must be an object".to_string());
+        };
+        let mut parsed = JsonMap::new();
+        for (role, value) in models {
+            if !lh_core::settings::BACKGROUND_MODEL_ROLES.contains(&role.as_str()) {
+                return Err(format!(
+                    "unknown role \"{role}\" (supported: {})",
+                    lh_core::settings::BACKGROUND_MODEL_ROLES.join(", ")
+                ));
+            }
+            let role_override = h2_parse_role_override(value, role)?;
+            if !role_override.is_empty() {
+                parsed.insert(role.clone(), Value::Object(role_override));
+            }
+        }
+        if !parsed.is_empty() {
+            out.insert("models".into(), Value::Object(parsed));
+        }
+    }
+    if let Some(tools) = h2_parse_boolean_map(raw.get("tools"), "tools")? {
+        const WRITABLE_TOOL_KEYS: [&str; 5] = ["research", "demo", "visual", "pdf", "explain"];
+        for key in tools.keys() {
+            if !WRITABLE_TOOL_KEYS.contains(&key.as_str()) {
+                return Err(format!(
+                    "unknown tool \"{key}\" (supported: {})",
+                    WRITABLE_TOOL_KEYS.join(", ")
+                ));
+            }
+        }
+        out.insert("tools".into(), Value::Object(tools));
+    }
+    if let Some(prompts) = h2_parse_boolean_map(raw.get("prompts"), "prompts")? {
+        out.insert("prompts".into(), Value::Object(prompts));
+    }
+    if let Some(search) = raw.get("search") {
+        let Some(search) = search.as_object() else {
+            return Err("search must be an object".to_string());
+        };
+        if let Some(engine) = search.get("engine") {
+            const ENGINE_IDS: [&str; 5] = ["tavily", "brave", "exa", "firecrawl", "ollama"];
+            let Some(engine) = engine.as_str().filter(|e| ENGINE_IDS.contains(e)) else {
+                return Err(
+                    "search.engine must be \"tavily\", \"brave\", \"exa\", \"firecrawl\", \"ollama\""
+                        .to_string(),
+                );
+            };
+            let mut search_obj = JsonMap::new();
+            search_obj.insert("engine".into(), Value::String(engine.to_string()));
+            out.insert("search".into(), Value::Object(search_obj));
+        }
+    }
+    if let Some(graph_tools) = raw.get("graphTools") {
+        let Some(graph_tools) = graph_tools.as_object() else {
+            return Err("graphTools must be an object".to_string());
+        };
+        let mut gt = JsonMap::new();
+        if let Some(enabled) = graph_tools.get("enabled") {
+            let Some(b) = enabled.as_bool() else {
+                return Err("graphTools.enabled must be a boolean".to_string());
+            };
+            gt.insert("enabled".into(), Value::Bool(b));
+        }
+        out.insert("graphTools".into(), Value::Object(gt));
+    }
+    if let Some(file_access) = raw.get("fileAccess") {
+        let parsed = h2_parse_file_access(file_access)?;
+        // The route's server-filesystem absolute-path law
+        // ([section]/route.ts via settings-body.ts:226-228).
+        let absolute_bad = parsed
+            .get("folders")
+            .and_then(Value::as_array)
+            .is_some_and(|folders| {
+                folders.iter().filter_map(Value::as_str).any(|folder| {
+                    folder != "~"
+                        && !folder.starts_with("~/")
+                        && !std::path::Path::new(folder).is_absolute()
+                })
+            });
+        if absolute_bad {
+            return Err(
+                "fileAccess.folders must be absolute on the server filesystem (or start with ~/)"
+                    .to_string(),
+            );
+        }
+        out.insert("fileAccess".into(), parsed);
+    }
+    Ok(out)
+}
+
+/// TS `parseAppearanceSettingsBody` (settings-body.ts:247-365).
+fn h2_parse_appearance(body: &Value) -> Result<JsonMap<String, Value>, String> {
+    const COLOR_KEYS: [&str; 9] = [
+        "surface",
+        "border",
+        "text",
+        "textMuted",
+        "accent",
+        "code",
+        "error",
+        "success",
+        "warning",
+    ];
+    const DISCLOSURE: [&str; 3] = ["userThinking", "why", "agentThinking"];
+    let raw = body
+        .as_object()
+        .ok_or_else(|| "Invalid JSON body".to_string())?;
+    let mut out = JsonMap::new();
+    if let Some(theme) = raw.get("theme") {
+        let Some(theme) = theme.as_str().filter(|t| lh_core::themes::is_theme_id(t)) else {
+            return Err("theme must be a theme id (lowercase slug)".to_string());
+        };
+        out.insert("theme".into(), Value::String(theme.to_string()));
+    }
+    if let Some(bg) = raw.get("background") {
+        out.insert("background".into(), h2_parse_hex_or_null(bg, "background")?);
+    }
+    if let Some(colors) = raw.get("colors") {
+        let Some(colors) = colors.as_object() else {
+            return Err("colors must be an object".to_string());
+        };
+        let mut colors_out = JsonMap::new();
+        for (key, value) in colors {
+            if !COLOR_KEYS.contains(&key.as_str()) {
+                return Err(format!(
+                    "unknown color \"{key}\" (supported: {})",
+                    COLOR_KEYS.join(", ")
+                ));
+            }
+            colors_out.insert(
+                key.clone(),
+                h2_parse_hex_or_null(value, &format!("colors.{key}"))?,
+            );
+        }
+        out.insert("colors".into(), Value::Object(colors_out));
+    }
+    if let Some(font) = raw.get("fontFamily") {
+        let ok = font.is_null() || font.as_str().is_some_and(|s| !h2_js_trim(s).is_empty());
+        if !ok {
+            return Err("fontFamily must be a non-empty string or null".to_string());
+        }
+        out.insert("fontFamily".into(), font.clone());
+    }
+    if let Some(size) = raw.get("proseFontSize") {
+        if !h2_integer_in_range(size, 12.0, 24.0) {
+            return Err("proseFontSize must be an integer between 12 and 24".to_string());
+        }
+        out.insert("proseFontSize".into(), size.clone());
+    }
+    for key in ["codeLigatures", "sessionNameSerif", "compactSessionList"] {
+        if let Some(v) = raw.get(key) {
+            let Some(b) = v.as_bool() else {
+                return Err(format!("{key} must be a boolean"));
+            };
+            out.insert(key.into(), Value::Bool(b));
+        }
+    }
+    if let Some(width) = raw.get("transcriptMaxWidth") {
+        let ok = width.as_f64().is_some_and(|n| {
+            n.is_finite()
+                && n.fract() == 0.0
+                && (46.0..=120.0).contains(&n)
+                && (n - 46.0) % 2.0 == 0.0
+        });
+        if !ok {
+            return Err(
+                "transcriptMaxWidth must be an even integer between 46 and 120 (rem); omit it for Full"
+                    .to_string(),
+            );
+        }
+        out.insert("transcriptMaxWidth".into(), width.clone());
+    }
+    if let Some(v) = raw.get("adaptiveQuestions") {
+        let Some(b) = v.as_bool() else {
+            return Err("adaptiveQuestions must be a boolean".to_string());
+        };
+        out.insert("adaptiveQuestions".into(), Value::Bool(b));
+    }
+    if let Some(md) = raw.get("mdRendering") {
+        let Some(md) = md.as_object() else {
+            return Err("mdRendering must be an object".to_string());
+        };
+        let mut rendering = JsonMap::new();
+        if let Some(w) = md.get("headingWeight") {
+            if !h2_integer_in_range(w, 100.0, 900.0) {
+                return Err(
+                    "mdRendering.headingWeight must be an integer between 100 and 900".to_string(),
+                );
+            }
+            rendering.insert("headingWeight".into(), w.clone());
+        }
+        if let Some(c) = md.get("boldColor") {
+            rendering.insert(
+                "boldColor".into(),
+                h2_parse_hex_or_null(c, "mdRendering.boldColor")?,
+            );
+        }
+        if let Some(c) = md.get("italicColor") {
+            rendering.insert(
+                "italicColor".into(),
+                h2_parse_hex_or_null(c, "mdRendering.italicColor")?,
+            );
+        }
+        if !rendering.is_empty() {
+            out.insert("mdRendering".into(), Value::Object(rendering));
+        }
+    }
+    if let Some(expand) = raw.get("expandByDefault") {
+        let Some(expand) = expand.as_object() else {
+            return Err("expandByDefault must be an object".to_string());
+        };
+        let mut expand_out = JsonMap::new();
+        for (kind, open) in expand {
+            if !DISCLOSURE.contains(&kind.as_str()) {
+                return Err(format!(
+                    "unknown expandByDefault kind \"{kind}\" (supported: {})",
+                    DISCLOSURE.join(", ")
+                ));
+            }
+            let Some(b) = open.as_bool() else {
+                return Err(format!("expandByDefault.{kind} must be a boolean"));
+            };
+            expand_out.insert(kind.clone(), Value::Bool(b));
+        }
+        out.insert("expandByDefault".into(), Value::Object(expand_out));
+    }
+    Ok(out)
+}
+
+/// TS `parseGraphSettingsBody` (settings-body.ts:372-407).
+fn h2_parse_graph(body: &Value) -> Result<JsonMap<String, Value>, String> {
+    let raw = body
+        .as_object()
+        .ok_or_else(|| "Invalid JSON body".to_string())?;
+    let mut out = JsonMap::new();
+    if let Some(v) = raw.get("enabled") {
+        let Some(b) = v.as_bool() else {
+            return Err("enabled must be a boolean".to_string());
+        };
+        out.insert("enabled".into(), Value::Bool(b));
+    }
+    if let Some(v) = raw.get("rendering") {
+        let Some(b) = v.as_bool() else {
+            return Err("rendering must be a boolean".to_string());
+        };
+        out.insert("rendering".into(), Value::Bool(b));
+    }
+    if let Some(v) = raw.get("extractionChunkTokens") {
+        let Some(n) = v.as_f64().filter(|n| n.is_finite()) else {
+            return Err("extractionChunkTokens must be a number".to_string());
+        };
+        let floored = n.floor();
+        if floored < 500.0 {
+            return Err(
+                "extractionChunkTokens must be at least 500 (smaller batches waste the per-run graph overhead)"
+                    .to_string(),
+            );
+        }
+        out.insert("extractionChunkTokens".into(), h2_floor_int_value(floored));
+    }
+    Ok(out)
+}
+
+/// TS `parseModelsSettingsBody` (settings-body.ts:414-443).
+fn h2_parse_models(body: &Value) -> Result<JsonMap<String, Value>, String> {
+    const CACHE_RETENTIONS: [&str; 3] = ["none", "short", "long"];
+    let raw = body
+        .as_object()
+        .ok_or_else(|| "Invalid JSON body".to_string())?;
+    let mut out = JsonMap::new();
+    for (key, value) in raw {
+        if !lh_core::settings::MODEL_SLOTS.contains(&key.as_str()) {
+            return Err(format!(
+                "unknown slot \"{key}\" (supported: {})",
+                lh_core::settings::MODEL_SLOTS.join(", ")
+            ));
+        }
+        let mut slot = h2_parse_role_override(value, key)?;
+        if !slot.contains_key("model") {
+            return Err(format!(
+                "slot \"{key}\" must set a model (thinkingLevel alone cannot run — absent slot = unset)"
+            ));
+        }
+        if let Some(retention) = value.as_object().and_then(|o| o.get("cacheRetention")) {
+            let Some(retention) = retention.as_str().filter(|r| CACHE_RETENTIONS.contains(r))
+            else {
+                return Err(format!("{key}.cacheRetention must be none, short, or long"));
+            };
+            slot.insert(
+                "cacheRetention".into(),
+                Value::String(retention.to_string()),
+            );
+        }
+        out.insert(key.clone(), Value::Object(slot));
+    }
+    Ok(out)
+}
+
+/// TS `parseCompactionSettingsBody` (settings-body.ts:453-477).
+fn h2_parse_compaction(body: &Value) -> Result<JsonMap<String, Value>, String> {
+    let raw = body
+        .as_object()
+        .ok_or_else(|| "Invalid JSON body".to_string())?;
+    let mut out = JsonMap::new();
+    if let Some(v) = raw.get("includeReasoning") {
+        let Some(b) = v.as_bool() else {
+            return Err("includeReasoning must be true or false".to_string());
+        };
+        out.insert("includeReasoning".into(), Value::Bool(b));
+    }
+    if let Some(v) = raw.get("thresholdTokens") {
+        let Some(n) = v.as_f64().filter(|n| n.is_finite()) else {
+            return Err("thresholdTokens must be a number".to_string());
+        };
+        let floored = n.floor();
+        if floored < 32_000.0 {
+            return Err(
+                "thresholdTokens must be at least 32000 (compaction keeps a ~20k-token recent tail — smaller budgets would churn it)"
+                    .to_string(),
+            );
+        }
+        out.insert("thresholdTokens".into(), h2_floor_int_value(floored));
+    }
+    Ok(out)
+}
+
+impl App {
+    /// Replace ONE settings section (whole-section replace), TS
+    /// `PUT /api/settings/[section]` (`app/api/settings/[section]/route.ts`):
+    /// strict per-section parse, catalog gate for chat/models, theme
+    /// existence for appearance (healing an unchanged saved theme),
+    /// orphan-heal for agent prompt switches, clamp-on-write for thinking
+    /// levels, and clear-on-rebind for dictation (delegated to STT1's
+    /// `set_dictation_settings`). Returns the full sanitized record the
+    /// route answers `{settings}` with. Unknown sections refuse before
+    /// any body law runs, exactly as TS checks the parser first.
+    pub async fn write_settings_section(
+        &self,
+        section: &str,
+        body: &Value,
+    ) -> Result<Value, SectionWriteError> {
+        if !SETTINGS_SECTIONS.contains(&section) {
+            return Err(SectionWriteError::UnknownSection {
+                section: section.to_string(),
+                supported: SETTINGS_SECTIONS.iter().map(|s| s.to_string()).collect(),
+            });
+        }
+        if section == "dictation" {
+            self.set_dictation_settings(body)
+                .map_err(SectionWriteError::Stt)?;
+            let record = self
+                .inner
+                .settings
+                .load()
+                .map_err(|e| SectionWriteError::App(AppError::Store(e.to_string())))?;
+            return Ok(Value::Object(record.0));
+        }
+        let mut parsed: JsonMap<String, Value> = match section {
+            "general" => h2_parse_general(body),
+            "claudeCode" => h2_parse_claude_code(body),
+            "chat" => h2_parse_chat(body),
+            "agent" => h2_parse_agent(body),
+            "appearance" => h2_parse_appearance(body),
+            "graph" => h2_parse_graph(body),
+            "compaction" => h2_parse_compaction(body),
+            "models" => h2_parse_models(body),
+            _ => unreachable!("section checked against SETTINGS_SECTIONS above"),
+        }
+        .map_err(h2_invalid)?;
+
+        let record = self
+            .inner
+            .settings
+            .load()
+            .map_err(|e| SectionWriteError::App(AppError::Store(e.to_string())))?;
+
+        match section {
+            "chat" => {
+                self.h2_gate_and_clamp_chat(&mut parsed, &record).await?;
+            }
+            "models" => {
+                self.h2_gate_and_clamp_models(&mut parsed, &record).await?;
+            }
+            "appearance" => {
+                if let Some(theme) = parsed.get("theme").and_then(Value::as_str) {
+                    let theme = theme.to_string();
+                    if !lh_core::themes::is_builtin_theme_id(&theme) {
+                        let customs = lh_store::ThemeStore::new(&self.inner.config.data_dir).list();
+                        if !customs.iter().any(|t| t.id == theme) {
+                            let saved_theme = record
+                                .0
+                                .get("appearance")
+                                .and_then(|a| a.get("theme"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            if saved_theme.as_deref() != Some(theme.as_str()) {
+                                return Err(h2_invalid(format!("unknown theme \"{theme}\"")));
+                            }
+                            parsed.insert("theme".into(), Value::String("default".into()));
+                        }
+                    }
+                }
+            }
+            "agent" => {
+                self.h2_heal_agent_prompts(&mut parsed);
+            }
+            _ => {}
+        }
+
+        let mut next = record.0.clone();
+        next.insert(section.to_string(), Value::Object(parsed));
+        let next = lh_core::settings::Settings(next);
+        self.inner
+            .settings
+            .save(&next)
+            .map_err(|e| SectionWriteError::App(AppError::Store(e.to_string())))?;
+        let stored = self
+            .inner
+            .settings
+            .load()
+            .map_err(|e| SectionWriteError::App(AppError::Store(e.to_string())))?;
+        Ok(Value::Object(stored.0))
+    }
+
+    /// TS `validateChatSettings` + `clampChatLevel`
+    /// (model-catalog.ts:263-281,357-363). DEV: the provider set and model
+    /// lookup run over the sidecar catalog (`models()`), the H1 D67
+    /// pattern extended to this section — chatgpt/subscription bridges
+    /// are not ported.
+    async fn h2_gate_and_clamp_chat(
+        &self,
+        parsed: &mut JsonMap<String, Value>,
+        record: &lh_core::settings::Settings,
+    ) -> Result<(), SectionWriteError> {
+        let model_ref: Option<(String, String)> = parsed
+            .get("model")
+            .and_then(Value::as_object)
+            .and_then(|m| {
+                Some((
+                    m.get("provider")?.as_str()?.to_string(),
+                    m.get("id")?.as_str()?.to_string(),
+                ))
+            });
+        let level = parsed
+            .get("thinkingLevel")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if model_ref.is_none() && level.is_none() {
+            return Ok(());
+        }
+        let catalog = self.models().await.map_err(SectionWriteError::App)?;
+        if let Some((provider, id)) = &model_ref {
+            let mut providers: Vec<String> = Vec::new();
+            for entry in &catalog {
+                if !providers.contains(&entry.provider) {
+                    providers.push(entry.provider.clone());
+                }
+            }
+            if !providers.contains(provider) {
+                return Err(h2_invalid(format!(
+                    "Unknown provider \"{provider}\" — configured: {}",
+                    providers.join(", ")
+                )));
+            }
+            if !catalog
+                .iter()
+                .any(|e| &e.provider == provider && &e.id == id)
+            {
+                return Err(h2_invalid(format!(
+                    "No model \"{id}\" in the {provider} catalog"
+                )));
+            }
+        }
+        if let Some(level) = &level {
+            let target = model_ref
+                .clone()
+                .or_else(|| record.model_slot("strong").map(|s| (s.provider, s.id)));
+            if let Some((provider, id)) = target {
+                if let Some(entry) = catalog
+                    .iter()
+                    .find(|e| e.provider == provider && e.id == id)
+                {
+                    let clamped = clamp_thinking_level(level, &entry.thinking_levels);
+                    parsed.insert("thinkingLevel".into(), Value::String(clamped));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// TS `validateModelsSettings` + `clampModelsLevels`
+    /// (model-catalog.ts:288-350): unchanged saved slot pins skip the
+    /// gate; every slot's pinned level clamps against its own model.
+    async fn h2_gate_and_clamp_models(
+        &self,
+        parsed: &mut JsonMap<String, Value>,
+        record: &lh_core::settings::Settings,
+    ) -> Result<(), SectionWriteError> {
+        fn slot_model_of(parsed: &JsonMap<String, Value>, name: &str) -> Option<(String, String)> {
+            parsed
+                .get(name)
+                .and_then(|s| s.get("model"))
+                .and_then(Value::as_object)
+                .and_then(|m| {
+                    Some((
+                        m.get("provider")?.as_str()?.to_string(),
+                        m.get("id")?.as_str()?.to_string(),
+                    ))
+                })
+        }
+        let needs_catalog = lh_core::settings::MODEL_SLOTS.iter().any(|name| {
+            let Some(slot) = parsed.get(*name) else {
+                return false;
+            };
+            let unchanged = record
+                .model_slot(name)
+                .is_some_and(|prev| Some((prev.provider, prev.id)) == slot_model_of(parsed, name));
+            !unchanged || slot.get("thinkingLevel").is_some()
+        });
+        if !needs_catalog {
+            return Ok(());
+        }
+        let catalog = self.models().await.map_err(SectionWriteError::App)?;
+        let mut providers: Vec<String> = Vec::new();
+        for entry in &catalog {
+            if !providers.contains(&entry.provider) {
+                providers.push(entry.provider.clone());
+            }
+        }
+        for name in lh_core::settings::MODEL_SLOTS {
+            let Some(slot) = parsed.get(name).cloned() else {
+                continue;
+            };
+            let Some((provider, id)) = slot_model_of(parsed, name) else {
+                continue;
+            };
+            let unchanged = record
+                .model_slot(name)
+                .is_some_and(|prev| prev.provider == provider && prev.id == id);
+            if !unchanged {
+                if !providers.contains(&provider) {
+                    return Err(h2_invalid(format!(
+                        "Unknown provider \"{provider}\" — configured: {}",
+                        providers.join(", ")
+                    )));
+                }
+                if !catalog.iter().any(|e| e.provider == provider && e.id == id) {
+                    return Err(h2_invalid(format!(
+                        "No model \"{id}\" in the {provider} catalog"
+                    )));
+                }
+            }
+            if let Some(level) = slot.get("thinkingLevel").and_then(Value::as_str) {
+                let level = level.to_string();
+                if let Some(entry) = catalog
+                    .iter()
+                    .find(|e| e.provider == provider && e.id == id)
+                {
+                    let clamped = clamp_thinking_level(&level, &entry.thinking_levels);
+                    if let Some(slot_obj) = parsed.get_mut(name).and_then(Value::as_object_mut) {
+                        slot_obj.insert("thinkingLevel".into(), Value::String(clamped));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// TS orphan-heal (app/api/settings/[section]/route.ts:105-124): an
+    /// ON prompt switch whose segment left the source tree or whose
+    /// override file is gone drops to off inside the same write.
+    fn h2_heal_agent_prompts(&self, parsed: &mut JsonMap<String, Value>) {
+        let Some(prompts) = parsed.get("prompts").and_then(Value::as_object) else {
+            return;
+        };
+        let segments = self.all_prompt_segment_paths();
+        let dir = self.inner.config.data_dir.join("prompts");
+        let orphans: Vec<String> = prompts
+            .iter()
+            .filter(|(path, on)| {
+                **on == Value::Bool(true)
+                    && (!segments.iter().any(|s| s == *path)
+                        || lh_agent::read_prompt_override(&dir, path).is_none())
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        if orphans.is_empty() {
+            return;
+        }
+        let mut healed = prompts.clone();
+        for path in &orphans {
+            healed.shift_remove(path);
+        }
+        parsed.insert("prompts".into(), Value::Object(healed));
+    }
+
+    /// Whether the raw settings file's dictation routing is trustworthy
+    /// (TS `readSettingsSnapshot` + `dictationRoutingValid`,
+    /// `src/store/settings.ts:88-122`), so the settings GET can omit
+    /// `dictationEngine` (invalid routing) vs emit `null` (valid routing,
+    /// no selection). Mirrors the STT1 snapshot gate
+    /// (`crate::stt::dictation_engine`); duplicated here because the
+    /// gate helper is private to `stt.rs`.
+    pub fn dictation_routing_valid(&self) -> bool {
+        let file = self.inner.config.data_dir.join("settings.json");
+        match std::fs::read(&file) {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(raw) => lh_core::dictation::dictation_routing_valid(&raw),
+                Err(_) => false,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // TS `settingsAreAbsent`: the nearest existing ancestor
+                // is a usable directory.
+                let mut candidate = file.clone();
+                loop {
+                    if std::fs::symlink_metadata(&candidate).is_ok() {
+                        return candidate != file
+                            && std::fs::metadata(&candidate)
+                                .map(|m| m.is_dir())
+                                .unwrap_or(false);
+                    }
+                    match candidate.parent() {
+                        Some(parent) => candidate = parent.to_path_buf(),
+                        None => return false,
+                    }
+                }
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+// ─── keys (GET/PUT/DELETE /api/keys) ────────────────────────────────────────
+//
+// TS: `src/server/keys.ts` + `src/core/auth-keys.ts`. DEV: the real-env
+// set is read live from this process's environment per call (the task's
+// H2 law; TS snapshots it at boot in `initAuthEnv`) — this process never
+// writes keys into its own env, so live presence is the boot snapshot
+// modulo test-time mutation. `LH_IGNORE_ENV_KEYS=1` hides env keys.
+// DEV (provider table): `jobs.rs`'s provider table is module-private and
+// jobs.rs is outside this batch's ownership, so the table is duplicated
+// here from `core/auth-keys.ts` (same rows).
+
+/// Curated key catalog metadata. TS: `AUTH_KEYS` (core/auth-keys.ts:32-69).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyInfo {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub docs_url: String,
+}
+
+/// One key status row. TS: `AuthKeyStatus` (core/auth-keys.ts:234-249).
+/// `source` is `"env" | "file" | "none"`; `masked` is `null` when absent
+/// (last-4 + length for ordinary keys, full redaction for the custom
+/// endpoint's key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyStatusRow {
+    pub id: String,
+    pub info: Option<KeyInfo>,
+    pub present: bool,
+    pub masked: Option<String>,
+    pub source: String,
+    pub shadowed_by_env: bool,
+}
+
+/// One provider-dropdown row. TS: `AuthProviderInfo`
+/// (core/auth-keys.ts:80-86); `legacyEnvVar` is omitted when absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderKeyInfo {
+    pub id: String,
+    pub env_var: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_env_var: Option<String>,
+    pub label: String,
+}
+
+const H2_CURATED_KEYS: [(&str, &str, &str, &str); 6] = [
+    (
+        "DEEPGRAM_API_KEY",
+        "Deepgram",
+        "Speech-to-text key for dictation — needs ≥ Member permission in the Deepgram console to mint tokens.",
+        "https://console.deepgram.com/",
+    ),
+    (
+        "TAVILY_API_KEY",
+        "Tavily",
+        "Web-search engine for the researcher sub-agent (AI-native search API). Setting the key activates it — no engine toggle needed.",
+        "https://app.tavily.com/",
+    ),
+    (
+        "BRAVE_API_KEY",
+        "Brave Search",
+        "Web-search engine for the researcher sub-agent — the alternative to Tavily. Setting the key activates it.",
+        "https://brave.com/search/api/",
+    ),
+    (
+        "EXA_API_KEY",
+        "Exa",
+        "Web-search engine for the researcher. Search requests use your Exa account and its pricing.",
+        "https://dashboard.exa.ai/api-keys",
+    ),
+    (
+        "FIRECRAWL_API_KEY",
+        "Firecrawl",
+        "Web-search engine for the researcher sub-agent — an alternative to Tavily and Brave. Setting the key activates it.",
+        "https://www.firecrawl.dev/app/api-keys",
+    ),
+    (
+        "OLLAMA_API_KEY",
+        "Ollama",
+        "Hosted web search at ollama.com — requires an Ollama API key. Setting it activates search, not local models.",
+        "https://ollama.com/settings/keys",
+    ),
+];
+
+/// TS `AUTH_PROVIDER_KEYS` (core/auth-keys.ts:108-145): (provider id,
+/// env var, legacy env var, label). Duplicated from jobs.rs's private
+/// table (see the section note above).
+const H2_PROVIDER_KEYS: [(&str, &str, Option<&str>, &str); 36] = [
+    ("ant-ling", "ANT_LING_API_KEY", None, "Ant Ling"),
+    ("anthropic", "ANTHROPIC_API_KEY", None, "Anthropic"),
+    ("baseten", "BASETEN_API_KEY", None, "Baseten"),
+    ("cerebras", "CEREBRAS_API_KEY", None, "Cerebras"),
+    ("deepseek", "DEEPSEEK_API_KEY", None, "DeepSeek"),
+    ("fireworks", "FIREWORKS_API_KEY", None, "Fireworks"),
+    ("google", "GEMINI_API_KEY", None, "Google"),
+    ("groq", "GROQ_API_KEY", None, "Groq"),
+    ("huggingface", "HF_TOKEN", None, "Hugging Face"),
+    ("kimi-coding", "KIMI_API_KEY", None, "Kimi For Coding"),
+    ("meta", "META_API_KEY", None, "Meta"),
+    ("minimax", "MINIMAX_API_KEY", None, "MiniMax"),
+    ("minimax-cn", "MINIMAX_CN_API_KEY", None, "MiniMax CN"),
+    ("mistral", "MISTRAL_API_KEY", None, "Mistral"),
+    ("moonshotai", "MOONSHOT_API_KEY", None, "Moonshot AI"),
+    ("moonshotai-cn", "MOONSHOT_API_KEY", None, "Moonshot AI CN"),
+    ("nvidia", "NVIDIA_API_KEY", None, "NVIDIA"),
+    ("openai", "OPENAI_API_KEY", None, "OpenAI"),
+    ("opencode", "OPENCODE_API_KEY", None, "OpenCode Zen"),
+    ("opencode-go", "OPENCODE_API_KEY", None, "OpenCode Go"),
+    ("openrouter", "OPENROUTER_API_KEY", None, "OpenRouter"),
+    (
+        "qwen-token-plan",
+        "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+        Some("QWEN_TOKEN_PLAN_API_KEY"),
+        "Qwen Token Plan Team",
+    ),
+    (
+        "qwen-token-plan-cn",
+        "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+        Some("QWEN_TOKEN_PLAN_CN_API_KEY"),
+        "Qwen Token Plan Team CN",
+    ),
+    (
+        "qwen-token-plan-individual",
+        "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+        Some("QWEN_TOKEN_PLAN_API_KEY"),
+        "Qwen Token Plan Individual",
+    ),
+    (
+        "qwen-token-plan-individual-cn",
+        "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+        Some("QWEN_TOKEN_PLAN_CN_API_KEY"),
+        "Qwen Token Plan Individual CN",
+    ),
+    ("radius", "RADIUS_API_KEY", None, "Radius"),
+    ("together", "TOGETHER_API_KEY", None, "Together"),
+    ("typesafe", "TYPESAFE_API_KEY", None, "TypeSafe"),
+    (
+        "vercel-ai-gateway",
+        "AI_GATEWAY_API_KEY",
+        None,
+        "Vercel AI Gateway",
+    ),
+    ("xai", "XAI_API_KEY", None, "xAI"),
+    ("xiaomi", "XIAOMI_API_KEY", None, "Xiaomi"),
+    (
+        "xiaomi-token-plan-ams",
+        "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+        None,
+        "Xiaomi Token Plan AMS",
+    ),
+    (
+        "xiaomi-token-plan-cn",
+        "XIAOMI_TOKEN_PLAN_CN_API_KEY",
+        None,
+        "Xiaomi Token Plan CN",
+    ),
+    (
+        "xiaomi-token-plan-sgp",
+        "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
+        None,
+        "Xiaomi Token Plan SGP",
+    ),
+    ("zai", "ZAI_API_KEY", None, "Z.AI"),
+    (
+        "zai-coding-cn",
+        "ZAI_CODING_CN_API_KEY",
+        None,
+        "Z.AI Coding CN",
+    ),
+];
+
+fn h2_env_keys_ignored() -> bool {
+    std::env::var_os("LH_IGNORE_ENV_KEYS").is_some_and(|v| v == "1")
+}
+
+/// Live real-env presence (the env-wins snapshot, read per call).
+fn h2_env_present(id: &str) -> bool {
+    !h2_env_keys_ignored() && std::env::var_os(id).is_some()
+}
+
+fn h2_env_value(id: &str) -> Option<String> {
+    if h2_env_keys_ignored() {
+        return None;
+    }
+    std::env::var_os(id).map(|v| v.to_string_lossy().into_owned())
+}
+
+fn h2_is_provider_env_var(id: &str) -> bool {
+    H2_PROVIDER_KEYS
+        .iter()
+        .any(|(_, env_var, legacy, _)| *env_var == id || *legacy == Some(id))
+}
+
+/// TS `maskKey` (core/auth-keys.ts:227-231).
+fn h2_mask_key(value: &str) -> String {
+    let v = h2_js_trim(value);
+    if h2_js_len(v) <= 4 {
+        format!("…{v}")
+    } else {
+        let tail: String = v
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{tail}")
+    }
+}
+
+/// TS `validateKeyShape` / `genericProviderKeyGuard`
+/// (core/auth-keys.ts:186-222). Returns the trimmed value, or the TS
+/// 400 string.
+fn h2_validate_key_shape(id: &str, raw_value: &str) -> Result<String, String> {
+    let value = h2_js_trim(raw_value);
+    let no_ws = !value.chars().any(char::is_whitespace);
+    let non_empty = |min: usize| -> Result<String, String> {
+        if h2_js_len(value) >= min && no_ws {
+            Ok(value.to_string())
+        } else {
+            Err(format!(
+                "{id} must be at least {min} characters with no whitespace"
+            ))
+        }
+    };
+    if h2_is_provider_env_var(id) {
+        return non_empty(12);
+    }
+    match id {
+        "TAVILY_API_KEY" => {
+            if value.starts_with("tvly-") {
+                non_empty(20)
+            } else {
+                Err(format!(
+                    "{id} must start with \"tvly-\" (Tavily's key format)"
+                ))
+            }
+        }
+        "BRAVE_API_KEY" | "DEEPGRAM_API_KEY" => non_empty(20),
+        "EXA_API_KEY" | "OLLAMA_API_KEY" => non_empty(12),
+        "FIRECRAWL_API_KEY" => {
+            if value.starts_with("fc-") {
+                non_empty(20)
+            } else {
+                Err(format!(
+                    "{id} must start with \"fc-\" (Firecrawl's key format)"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "unknown key \"{id}\" (supported: {})",
+            H2_CURATED_KEYS
+                .iter()
+                .map(|(id, _, _, _)| *id)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+impl App {
+    /// TS `isWritableAuthKey` (server/keys.ts:68-70): the curated
+    /// catalog ∪ the model-provider env vars, minus the custom
+    /// endpoint's reserved var and the custom binding record.
+    pub fn is_writable_auth_key(&self, id: &str) -> bool {
+        id != lh_store::auth_keys::CUSTOM_AUTH_BINDING
+            && id != lh_store::auth_keys::CUSTOM_PROVIDER_ENV_VAR
+            && (H2_CURATED_KEYS.iter().any(|(k, _, _, _)| *k == id) || h2_is_provider_env_var(id))
+    }
+
+    fn h2_key_row(
+        &self,
+        id: &str,
+        file: &std::collections::BTreeMap<String, String>,
+    ) -> KeyStatusRow {
+        let env_value = if h2_env_present(id) {
+            h2_env_value(id)
+        } else {
+            None
+        };
+        let file_value = file.get(id).cloned();
+        let is_real_env = env_value.is_some();
+        let live = env_value.clone().or_else(|| file_value.clone());
+        let masked = live.as_ref().map(|v| {
+            if id == lh_store::auth_keys::CUSTOM_PROVIDER_ENV_VAR {
+                "••••".to_string()
+            } else {
+                format!("{} ({} chars)", h2_mask_key(v), h2_js_len(h2_js_trim(v)))
+            }
+        });
+        KeyStatusRow {
+            id: id.to_string(),
+            info: H2_CURATED_KEYS.iter().find(|(k, _, _, _)| *k == id).map(
+                |(i, label, description, docs_url)| KeyInfo {
+                    id: i.to_string(),
+                    label: label.to_string(),
+                    description: description.to_string(),
+                    docs_url: docs_url.to_string(),
+                },
+            ),
+            present: live.is_some(),
+            masked,
+            source: if is_real_env {
+                "env".to_string()
+            } else if live.is_some() {
+                "file".to_string()
+            } else {
+                "none".to_string()
+            },
+            shadowed_by_env: is_real_env && file_value.is_some() && env_value != file_value,
+        }
+    }
+
+    /// The GET /api/keys rows. TS `resolveKeyStatuses`
+    /// (server/keys.ts:138-173): every curated key (present or not),
+    /// every file var (the custom binding record excluded; the
+    /// custom-STT record is already excluded by the store projection),
+    /// and present provider env vars (they never spam when absent).
+    /// DEV: file-var order is the store's sorted projection, not file
+    /// order.
+    pub fn key_statuses(&self) -> Vec<KeyStatusRow> {
+        let file = self.inner.auth.load();
+        let mut ids: Vec<String> = Vec::new();
+        let push = |id: &str, ids: &mut Vec<String>| {
+            if !ids.iter().any(|existing| existing == id) {
+                ids.push(id.to_string());
+            }
+        };
+        for (id, _, _, _) in H2_CURATED_KEYS {
+            push(id, &mut ids);
+        }
+        for id in file.keys() {
+            if id != lh_store::auth_keys::CUSTOM_AUTH_BINDING {
+                push(id, &mut ids);
+            }
+        }
+        for (_, env_var, legacy, _) in H2_PROVIDER_KEYS {
+            for var in [env_var, legacy.unwrap_or("")]
+                .iter()
+                .filter(|v| !v.is_empty())
+            {
+                if h2_env_present(var) || file.contains_key(*var) {
+                    push(var, &mut ids);
+                }
+            }
+        }
+        let custom = lh_store::auth_keys::CUSTOM_PROVIDER_ENV_VAR;
+        if h2_env_present(custom) || file.contains_key(custom) {
+            push(custom, &mut ids);
+        }
+        ids.iter()
+            .filter(|id| id.as_str() != lh_store::auth_keys::CUSTOM_AUTH_BINDING)
+            .map(|id| self.h2_key_row(id, &file))
+            .collect()
+    }
+
+    /// TS `providerKeyList` (server/keys.ts:76-78): every provider-key
+    /// row sorted by provider id.
+    pub fn provider_key_list(&self) -> Vec<ProviderKeyInfo> {
+        let mut rows: Vec<ProviderKeyInfo> = H2_PROVIDER_KEYS
+            .iter()
+            .map(|(id, env_var, legacy, label)| ProviderKeyInfo {
+                id: id.to_string(),
+                env_var: env_var.to_string(),
+                legacy_env_var: legacy.map(str::to_string),
+                label: label.to_string(),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows
+    }
+
+    /// Reflect a saved/deleted key into the sidecar env unless the real
+    /// environment owns the name (env wins; a shadowed file value is
+    /// persisted for later but never reflected — TS `saveKey`/`deleteKey`
+    /// via the boot fill-gap record).
+    async fn h2_reflect_key(&self, id: &str, value: Option<String>) {
+        if h2_env_present(id) {
+            return;
+        }
+        let _ = self.inner.pi.set_env(&[(id.to_string(), value)]).await;
+    }
+
+    /// Save one key (TS `saveKey`, server/keys.ts:215-228): shape gate
+    /// first (400 strings via [`AppError::Invalid`]), then the file
+    /// write (a corrupt auth file refuses as [`AppError::Store`] — the
+    /// route maps it to the TS storage-unavailable 500), then the
+    /// sidecar reflection unless the real env shadows the name. The
+    /// returned row reports `shadowedByEnv` from env presence read at
+    /// call time.
+    pub async fn save_key(&self, id: &str, value: &str) -> Result<KeyStatusRow, AppError> {
+        if id == lh_store::auth_keys::CUSTOM_PROVIDER_ENV_VAR
+            || id == lh_store::auth_keys::CUSTOM_AUTH_BINDING
+        {
+            return Err(AppError::Invalid(
+                "Use the custom endpoint editor".to_string(),
+            ));
+        }
+        let trimmed = h2_validate_key_shape(id, value).map_err(AppError::Invalid)?;
+        self.inner
+            .auth
+            .set(id, Some(trimmed.clone()))
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        self.h2_reflect_key(id, Some(trimmed)).await;
+        let file = self.inner.auth.load();
+        Ok(self.h2_key_row(id, &file))
+    }
+
+    /// Remove one key (TS `deleteKey`, server/keys.ts:235-244):
+    /// idempotent; the env copy is dropped only when the real env does
+    /// not own the name. Returns the post-delete row (built directly
+    /// for the id — a deleted provider var would otherwise have no row
+    /// in the GET list; TS's `find(...)!` reads the same row while the
+    /// fill-gap copy still existed).
+    pub async fn delete_key(&self, id: &str) -> Result<KeyStatusRow, AppError> {
+        if id == lh_store::auth_keys::CUSTOM_PROVIDER_ENV_VAR
+            || id == lh_store::auth_keys::CUSTOM_AUTH_BINDING
+        {
+            return Err(AppError::Invalid(
+                "Use the custom endpoint editor".to_string(),
+            ));
+        }
+        self.inner
+            .auth
+            .set(id, None)
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        self.h2_reflect_key(id, None).await;
+        let file = self.inner.auth.load();
+        Ok(self.h2_key_row(id, &file))
+    }
+}
+
+// ─── model catalog (GET/POST /api/models) ───────────────────────────────────
+
+/// TS `toModelDto` (server/model-catalog.ts:178-195): the client-safe
+/// picker row. Cost and limits are null for the claude-code alias;
+/// cost is also null for the custom endpoint.
+fn h2_model_dto(model: &ModelInfo) -> Value {
+    const CLAUDE_CODE_PROVIDER: &str = "claude-code";
+    const CUSTOM_PROVIDER_ID: &str = "custom";
+    let cost = if model.provider == CLAUDE_CODE_PROVIDER || model.provider == CUSTOM_PROVIDER_ID {
+        Value::Null
+    } else {
+        match &model.cost {
+            Some(cost) => json!({
+                "input": cost.input,
+                "output": cost.output,
+                "cacheRead": cost.cache_read,
+                "cacheWrite": cost.cache_write,
+            }),
+            None => Value::Null,
+        }
+    };
+    json!({
+        "id": model.id,
+        "name": model.name.clone().unwrap_or_else(|| model.id.clone()),
+        "provider": model.provider,
+        "reasoning": model.reasoning,
+        "input": model.input,
+        "supportedLevels": model.thinking_levels,
+        "cost": cost,
+        "contextWindow": if model.provider == CLAUDE_CODE_PROVIDER { Value::Null } else { model.context_window.map(Value::from).unwrap_or(Value::Null) },
+        "maxTokens": if model.provider == CLAUDE_CODE_PROVIDER { Value::Null } else { model.max_tokens.map(Value::from).unwrap_or(Value::Null) },
+    })
+}
+
+fn h2_role_slot(role: &str) -> &'static str {
+    match role {
+        "visualMaker" => "vision",
+        "researcher" | "demoBuilder" | "extractor" | "auditor" => "cheap",
+        _ => "strong",
+    }
+}
+
+impl App {
+    /// The picker payload (TS `modelCatalogHttp`,
+    /// server/model-catalog.ts:240-250): keyed providers' models as
+    /// DTOs (sorted by provider then id), the strong-slot defaults,
+    /// resolved role pins and slot pins, and the provider rows sorted
+    /// by id. Key presence reads the main process (jobs'
+    /// `provider_key_present`: file/env via the auth store, the custom
+    /// endpoint's readiness, the claude-code enable switch) — the same
+    /// truth the turn gates use. DEV: the chatgpt/subscription bridge
+    /// models are not ported (their provider rows report disconnected,
+    /// as in the jobs seam), and the sidecar catalog is the static
+    /// builtin (see `refresh_model_catalog`).
+    pub async fn model_catalog_http(&self) -> Result<Value, AppError> {
+        let settings = self.inner.settings.load().unwrap_or_default();
+        // Provider rows (TS catalogProviders, model-catalog.ts:152-168).
+        let mut providers: Vec<Value> = Vec::new();
+        let mut keyed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let push_provider = |id: &str,
+                             env_var: &str,
+                             keyed: &mut std::collections::HashSet<String>,
+                             providers: &mut Vec<Value>| {
+            let present = crate::jobs::provider_key_present(self, id);
+            if present {
+                keyed.insert(id.to_string());
+            }
+            providers.push(json!({ "id": id, "envVar": env_var, "keyPresent": present }));
+        };
+        for (id, env_var, _, _) in H2_PROVIDER_KEYS {
+            push_provider(id, env_var, &mut keyed, &mut providers);
+        }
+        push_provider("chatgpt", "", &mut keyed, &mut providers);
+        push_provider("claude-code", "", &mut keyed, &mut providers);
+        push_provider(
+            "github-copilot-subscription",
+            "",
+            &mut keyed,
+            &mut providers,
+        );
+        push_provider("xai-subscription", "", &mut keyed, &mut providers);
+        let custom_usable = settings
+            .custom_provider()
+            .is_some_and(|cp| !cp.base_url.is_empty());
+        if custom_usable {
+            push_provider(
+                "custom",
+                lh_store::auth_keys::CUSTOM_PROVIDER_ENV_VAR,
+                &mut keyed,
+                &mut providers,
+            );
+        }
+        providers.sort_by(|a, b| {
+            let ka = a.get("id").and_then(Value::as_str).unwrap_or("");
+            let kb = b.get("id").and_then(Value::as_str).unwrap_or("");
+            ka.cmp(kb)
+        });
+
+        let mut models: Vec<ModelInfo> = self
+            .models()
+            .await?
+            .into_iter()
+            .filter(|m| keyed.contains(&m.provider))
+            .collect();
+        models.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.id.cmp(&b.id)));
+        let models: Vec<Value> = models.iter().map(h2_model_dto).collect();
+
+        // defaults: the strong slot verbatim (TS catalogDefaults).
+        let defaults = match settings.model_slot("strong") {
+            Some(slot) => {
+                let mut obj = json!({
+                    "model": { "provider": slot.provider, "id": slot.id },
+                });
+                if let Some(level) = slot.thinking_level {
+                    obj["thinkingLevel"] = Value::String(level);
+                }
+                obj
+            }
+            None => Value::Null,
+        };
+        // rolePins: override → role slot, field independent.
+        let mut role_pins = JsonMap::new();
+        for role in lh_core::settings::BACKGROUND_MODEL_ROLES {
+            let slot = settings.model_slot(h2_role_slot(role));
+            let over = settings.role_override(role);
+            let model = over
+                .as_ref()
+                .and_then(|o| o.model.clone())
+                .or_else(|| slot.as_ref().map(|s| (s.provider.clone(), s.id.clone())));
+            let pin = match model {
+                None => Value::Null,
+                Some((provider, id)) => {
+                    let mut obj = json!({ "model": { "provider": provider, "id": id } });
+                    let level = over
+                        .as_ref()
+                        .and_then(|o| o.thinking_level.clone())
+                        .or_else(|| slot.as_ref().and_then(|s| s.thinking_level.clone()));
+                    if let Some(level) = level {
+                        obj["thinkingLevel"] = Value::String(level);
+                    }
+                    obj
+                }
+            };
+            role_pins.insert(role.to_string(), pin);
+        }
+        // slots: resolved pins incl. cacheRetention (TS catalogSlots).
+        let mut slots = JsonMap::new();
+        for name in lh_core::settings::MODEL_SLOTS {
+            let pin = match settings.model_slot(name) {
+                None => Value::Null,
+                Some(slot) => {
+                    let mut obj = json!({
+                        "model": { "provider": slot.provider, "id": slot.id },
+                    });
+                    if let Some(level) = slot.thinking_level {
+                        obj["thinkingLevel"] = Value::String(level);
+                    }
+                    let retention = settings
+                        .0
+                        .get("models")
+                        .and_then(|m| m.get(name))
+                        .and_then(|s| s.get("cacheRetention"))
+                        .and_then(Value::as_str)
+                        .filter(|r| ["none", "short", "long"].contains(r));
+                    if let Some(retention) = retention {
+                        obj["cacheRetention"] = Value::String(retention.to_string());
+                    }
+                    obj
+                }
+            };
+            slots.insert(name.to_string(), pin);
+        }
+
+        Ok(json!({
+            "models": models,
+            "defaults": defaults,
+            "rolePins": role_pins,
+            "slots": slots,
+            "providers": providers,
+        }))
+    }
+
+    /// Manual catalog refresh (TS `POST /api/models` →
+    /// `refreshModelCatalog`, server/remote-model-catalog.ts:255-259).
+    /// DEV: the sidecar's catalog is pi-ai's static builtin — there is
+    /// no pi.dev shard overlay to import in this build, so a refresh
+    /// re-calls `models.list`, replaces the cached price catalog, and
+    /// honestly reports `"unchanged"` (or `"no-providers"` when no
+    /// provider-keyed provider is configured, mirroring TS's empty
+    /// configured set).
+    pub async fn refresh_model_catalog(&self) -> Result<String, AppError> {
+        let configured = H2_PROVIDER_KEYS
+            .iter()
+            .any(|(id, _, _, _)| crate::jobs::provider_key_present(self, id));
+        if !configured {
+            return Ok("no-providers".to_string());
+        }
+        let models = self.models().await?;
+        let priced = Arc::new(PriceCatalog::from_models(&models));
+        *self.inner.catalog.lock().unwrap() = Some(priced);
+        Ok("unchanged".to_string())
+    }
+}
+
+// ─── prompt segments (GET/PUT/DELETE /api/settings/prompts) ─────────────────
+
+/// One effective prompt segment view. TS: `PromptSegmentInfo`
+/// (core/prompt-segments.ts) — path, both texts, the effective switch
+/// state (switch on AND override file present), and shared-ness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptSegmentInfo {
+    pub path: String,
+    pub source_text: String,
+    pub override_text: Option<String>,
+    pub enabled: bool,
+    pub shared: bool,
+}
+
+/// A prompt-override IO refusal (the route maps these to the TS 400s /
+/// 500).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PromptOverrideError {
+    #[error("invalid segment path")]
+    InvalidPath,
+    #[error("\"{path}\" is not a current source segment")]
+    NotCurrent {
+        path: String,
+        supported: Vec<String>,
+    },
+    #[error("{0}")]
+    Io(String),
+}
+
+/// The DELETE outcome (TS route body minus `path`, which the route
+/// echoes): the file deletion is idempotent, so `deleted` is always
+/// true (the TS literal); `switch_cleared` reports whether an on-switch
+/// went off with the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptOverrideDelete {
+    pub deleted: bool,
+    pub switch_cleared: bool,
+}
+
+impl App {
+    fn h2_prompt_dir(&self) -> PathBuf {
+        self.inner.config.data_dir.join("prompts")
+    }
+
+    /// Every current source segment path across the three agents,
+    /// sorted. TS `allSegmentPaths` (agent/prompt-segments.ts:128-134).
+    pub fn all_prompt_segment_paths(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        for kind in [
+            lh_agent::AgentKind::Prober,
+            lh_agent::AgentKind::Teacher,
+            lh_agent::AgentKind::Practice,
+        ] {
+            for segment in lh_agent::source_segments(kind) {
+                set.insert(segment.path);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    /// TS `isValidSegmentPath` (core/prompt-segments.ts:45-50) — the
+    /// mirror-layout grammar the routes check before any body law.
+    pub fn prompt_segment_path_valid(&self, path: &str) -> bool {
+        lh_agent::is_valid_segment_path(path)
+    }
+
+    /// The effective segment view for one agent kind
+    /// (`"prober" | "teacher" | "practice"`). TS
+    /// `effectivePromptSegments` (agent/prompt-segments.ts:105-125).
+    pub fn prompt_segments(&self, kind: &str) -> Vec<PromptSegmentInfo> {
+        let agent_kind = match kind {
+            "prober" => lh_agent::AgentKind::Prober,
+            "teacher" => lh_agent::AgentKind::Teacher,
+            "practice" => lh_agent::AgentKind::Practice,
+            _ => return Vec::new(),
+        };
+        let settings = self.inner.settings.load().unwrap_or_default();
+        let switches = settings
+            .0
+            .get("agent")
+            .and_then(|a| a.get("prompts"))
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let dir = self.h2_prompt_dir();
+        lh_agent::source_segments(agent_kind)
+            .iter()
+            .map(|segment| {
+                let override_text = lh_agent::read_prompt_override(&dir, &segment.path);
+                PromptSegmentInfo {
+                    path: segment.path.clone(),
+                    source_text: segment.source.to_string(),
+                    enabled: switches.get(&segment.path) == Some(&Value::Bool(true))
+                        && override_text.is_some(),
+                    shared: segment.path == "system-prompt.md"
+                        || segment.path.starts_with("shared/"),
+                    override_text,
+                }
+            })
+            .collect()
+    }
+
+    /// Write one override file (TS route: validity + current-segment
+    /// laws, then `promptOverrides.writeOverride`). The switch is NOT
+    /// touched here — it lives in `agent.prompts` (the agent section
+    /// write). DEV: a plain fs write (the store's atomic writer is
+    /// crate-private to lh-store); parent dirs are created.
+    pub fn write_prompt_override(
+        &self,
+        segment: &str,
+        text: &str,
+    ) -> Result<(), PromptOverrideError> {
+        if !lh_agent::is_valid_segment_path(segment) {
+            return Err(PromptOverrideError::InvalidPath);
+        }
+        let supported = self.all_prompt_segment_paths();
+        if !supported.iter().any(|p| p == segment) {
+            return Err(PromptOverrideError::NotCurrent {
+                path: segment.to_string(),
+                supported,
+            });
+        }
+        let mut file = self.h2_prompt_dir();
+        for part in segment.split('/') {
+            file.push(part);
+        }
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| PromptOverrideError::Io(e.to_string()))?;
+        }
+        std::fs::write(&file, text).map_err(|e| PromptOverrideError::Io(e.to_string()))
+    }
+
+    /// Delete one override: clear the record's switch FIRST, then
+    /// unlink (crash-safe order, TS route contract). Idempotent.
+    pub fn delete_prompt_override(
+        &self,
+        segment: &str,
+    ) -> Result<PromptOverrideDelete, PromptOverrideError> {
+        if !lh_agent::is_valid_segment_path(segment) {
+            return Err(PromptOverrideError::InvalidPath);
+        }
+        let mut record = self
+            .inner
+            .settings
+            .load()
+            .map_err(|e| PromptOverrideError::Io(e.to_string()))?;
+        let had_switch = record
+            .0
+            .get("agent")
+            .and_then(|a| a.get("prompts"))
+            .and_then(|p| p.get(segment))
+            == Some(&Value::Bool(true));
+        let has_switch = record
+            .0
+            .get("agent")
+            .and_then(|a| a.get("prompts"))
+            .and_then(|p| p.as_object())
+            .is_some_and(|p| p.contains_key(segment));
+        if has_switch {
+            if let Some(prompts) = record
+                .0
+                .get_mut("agent")
+                .and_then(Value::as_object_mut)
+                .and_then(|a| a.get_mut("prompts"))
+                .and_then(Value::as_object_mut)
+            {
+                prompts.shift_remove(segment);
+            }
+            self.inner
+                .settings
+                .save(&record)
+                .map_err(|e| PromptOverrideError::Io(e.to_string()))?;
+        }
+        let mut file = self.h2_prompt_dir();
+        for part in segment.split('/') {
+            file.push(part);
+        }
+        // TS `deleteOverride` swallows unlink failures (absent = done).
+        let _ = std::fs::remove_file(&file);
+        Ok(PromptOverrideDelete {
+            deleted: true,
+            switch_cleared: had_switch,
+        })
+    }
+}
+
+// ─── search status (GET /api/search) ────────────────────────────────────────
+
+impl App {
+    /// `{available, engine, reason}` — never a key. TS `searchStatus`
+    /// (server/search.ts:281-287) over the live provider resolution:
+    /// a pinned engine wins but must be keyed (never falls back);
+    /// unpinned → the first keyed engine in preference order.
+    pub fn search_status(&self) -> Value {
+        let settings = self.inner.settings.load().unwrap_or_default();
+        let pinned = settings
+            .0
+            .get("agent")
+            .and_then(|a| a.get("search"))
+            .and_then(|s| s.get("engine"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(provider) = crate::search::live_search_provider(self) {
+            let id = provider.id().to_string();
+            let reason = if pinned.is_some() {
+                format!("search engine: {id} (chosen)")
+            } else {
+                format!("search engine: {id} (auto)")
+            };
+            return json!({ "available": true, "engine": id, "reason": reason });
+        }
+        let reason = match &pinned {
+            Some(id) => {
+                let env_var = crate::search::SEARCH_ENGINES
+                    .iter()
+                    .find(|(eid, _, _)| eid == id)
+                    .map(|(_, _, env)| *env)
+                    .unwrap_or("undefined");
+                format!(
+                    "search engine is set to \"{id}\" but its API key is missing — set the {env_var} key"
+                )
+            }
+            None => "no search engine configured — set a Tavily, Brave, Exa, Firecrawl, or Ollama search API key"
+                .to_string(),
+        };
+        json!({ "available": false, "engine": null, "reason": reason })
+    }
+}
+
+// ─── claude-code installation (GET /api/claude-code) ────────────────────────
+
+/// TS `CLAUDE_CODE_MINIMUM_VERSION` (core/contracts/claude-code.ts:12).
+const H2_CLAUDE_CODE_MINIMUM: [u64; 3] = [2, 1, 259];
+
+/// Executable claude binary candidates: PATH entries then the known
+/// install dirs (TS `getClaudeBinaryCandidates`,
+/// agent/claude-code/binary.ts:50-126, POSIX spec; the Windows spec
+/// mirrors the same shape with `claude.exe`).
+fn h2_claude_binary_candidates() -> Vec<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(""));
+    #[cfg(windows)]
+    let (names, known_dirs): (Vec<&str>, Vec<PathBuf>) = {
+        let local_app_data = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join("AppData").join("Local"));
+        let scoop = std::env::var_os("SCOOP")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join("scoop"));
+        let app_data = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+        let npm_prefix = std::env::var_os("npm_config_prefix")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| app_data.join("npm"));
+        (
+            vec!["claude.exe"],
+            vec![
+                home.join(".local").join("bin"),
+                home.join(".claude").join("local"),
+                local_app_data
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links"),
+                scoop.join("shims"),
+                npm_prefix.clone(),
+                npm_prefix
+                    .join("node_modules")
+                    .join("@anthropic-ai")
+                    .join("claude-code")
+                    .join("bin"),
+            ],
+        )
+    };
+    #[cfg(not(windows))]
+    let (names, known_dirs): (Vec<&str>, Vec<PathBuf>) = {
+        let npm_bin = std::env::var_os("npm_config_prefix")
+            .map(|p| PathBuf::from(p).join("bin"))
+            .unwrap_or_else(|| home.join(".npm-global").join("bin"));
+        let mut dirs = vec![
+            home.join(".local").join("bin"),
+            home.join(".claude").join("local"),
+            npm_bin,
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Some(user) = std::env::var_os("USER") {
+            if !user.is_empty() {
+                dirs.push(
+                    PathBuf::from("/etc/profiles/per-user")
+                        .join(&user)
+                        .join("bin"),
+                );
+            }
+        }
+        dirs.push(home.join(".nix-profile").join("bin"));
+        dirs.push(PathBuf::from("/run/current-system/sw/bin"));
+        (vec!["claude"], dirs)
+    };
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let path_dirs: Vec<PathBuf> = std::env::split_paths(&path_var)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    let is_executable = |p: &std::path::Path| -> bool {
+        let Ok(meta) = std::fs::metadata(p) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for name in &names {
+        for dir in path_dirs.iter().chain(known_dirs.iter()) {
+            let base = if dir.is_absolute() {
+                dir.clone()
+            } else {
+                cwd.join(dir)
+            };
+            let candidate = base.join(name);
+            let key = candidate.to_string_lossy().into_owned();
+            if seen.contains(&key) || !is_executable(&candidate) {
+                continue;
+            }
+            seen.insert(key);
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// Parse a `--version` banner: `^(?:claude )?(\d+)\.(\d+)\.(\d+)(?:\.\d+)?(?: \(Claude Code\))?$`
+/// over the trimmed output (installation.ts:57).
+fn h2_parse_claude_version(output: &str) -> Option<[u64; 3]> {
+    let trimmed = h2_js_trim(output);
+    let rest = trimmed.strip_prefix("claude ").unwrap_or(trimmed);
+    let rest = rest.strip_suffix(" (Claude Code)").unwrap_or(rest);
+    let mut parts = [0u64; 3];
+    let mut consumed = 0usize;
+    for (i, part) in parts.iter_mut().enumerate() {
+        let numbers_end = rest[consumed..]
+            .find(|c: char| !(c.is_ascii_digit()))
+            .map(|idx| consumed + idx)
+            .unwrap_or(rest.len());
+        let digits = &rest[consumed..numbers_end];
+        if digits.is_empty() || digits.len() > 18 {
+            return None;
+        }
+        *part = digits.parse().ok()?;
+        consumed = numbers_end;
+        if i < 2 {
+            if rest[consumed..].starts_with('.') {
+                consumed += 1;
+                if consumed >= rest.len() {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+    // Optional fourth numeric component, then the end.
+    if consumed < rest.len() {
+        if !rest[consumed..].starts_with('.') {
+            return None;
+        }
+        consumed += 1;
+        let start = consumed;
+        while consumed < rest.len() && rest.as_bytes()[consumed].is_ascii_digit() {
+            consumed += 1;
+        }
+        if consumed == start {
+            return None;
+        }
+    }
+    if consumed != rest.len() {
+        return None;
+    }
+    Some(parts)
+}
+
+impl App {
+    /// The explicit app-wide claude-code opt-in (TS `claudeCodeEnabled`,
+    /// server/claude-code-config.ts:6-8).
+    pub fn claude_code_enabled(&self) -> bool {
+        let settings = self.inner.settings.load().unwrap_or_default();
+        settings
+            .0
+            .get("claudeCode")
+            .and_then(|c| c.get("enabled"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
+    /// Installation/version only (TS `inspectClaudeInstallation`,
+    /// agent/claude-code/installation.ts:76-81): probe each candidate
+    /// with `--version` (5s, no shell, 4 KiB cap, tmp cwd, the desktop
+    /// secrets stripped from the child env) and report the first
+    /// version meeting the minimum, else the best outdated one, else
+    /// `version-unchecked` (candidates existed) / `not-found`.
+    pub async fn claude_code_status(&self) -> Value {
+        let minimum = H2_CLAUDE_CODE_MINIMUM;
+        let minimum_str = format!("{}.{}.{}", minimum[0], minimum[1], minimum[2]);
+        let candidates = h2_claude_binary_candidates();
+        let mut seen_any = false;
+        let mut best_outdated: Option<([u64; 3], String)> = None;
+        for binary in &candidates {
+            seen_any = true;
+            let output = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::process::Command::new(binary)
+                    .arg("--version")
+                    .current_dir(std::env::temp_dir())
+                    .env_remove("LH_DESKTOP_API_SECRET")
+                    .env_remove("LH_DESKTOP_SERVER")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await;
+            let Ok(Ok(out)) = output else {
+                continue;
+            };
+            if !out.status.success() || out.stdout.len() > 4096 {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let Some(parts) = h2_parse_claude_version(&text) else {
+                continue;
+            };
+            let version = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+            if parts >= minimum {
+                return json!({
+                    "state": "meets-minimum",
+                    "version": version,
+                    "minimumVersion": minimum_str,
+                });
+            }
+            let better = match &best_outdated {
+                None => true,
+                Some((best, _)) => parts > *best,
+            };
+            if better {
+                best_outdated = Some((parts, version));
+            }
+        }
+        if let Some((_, version)) = best_outdated {
+            return json!({
+                "state": "update-required",
+                "version": version,
+                "minimumVersion": minimum_str,
+            });
+        }
+        json!({
+            "state": if seen_any { "version-unchecked" } else { "not-found" },
+            "version": null,
+            "minimumVersion": minimum_str,
+        })
+    }
+}
+
+// ─── custom provider (GET/POST/PATCH/DELETE /api/custom-provider) ───────────
+//
+// TS: `src/server/custom-provider-http.ts` (snapshot/etag, authorized
+// mutation flow, commit pair publication) + `discoverModels`/`extractModels`
+// (`src/server/custom-provider.ts:129-259`) + `parseCustomModelOverridesBody`
+// (`src/server/settings-body.ts:496-528`). The lh-http route owns the
+// transport laws (trusted-origin authorization, content-type, the 64 KiB
+// body bound, JSON syntax) and passes the parsed body + If-Match here;
+// this module owns snapshot/commit/discovery. DEV: discover + extract
+// live here as private helpers (lh-core's custom-provider module is a
+// later-wave home; see the batch report). DEV (etag): the digest is a
+// plain SHA-256 hex of the same `[cp, binding, readable]` tuple TS
+// HMACs with its per-process secret — the value is an opaque
+// optimistic-concurrency token either way.
+
+/// A custom-provider mutation refusal carrying the TS status + exact
+/// `{error}` string.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{error}")]
+pub struct CustomProviderFailure {
+    pub status: u16,
+    pub error: String,
+}
+
+impl CustomProviderFailure {
+    fn new(status: u16, error: impl Into<String>) -> Self {
+        Self {
+            status,
+            error: error.into(),
+        }
+    }
+    fn bad(error: impl Into<String>) -> Self {
+        Self::new(400, error)
+    }
+}
+
+const H2_CP_STALE: &str =
+    "Custom configuration or credentials changed. Reload configuration and retry.";
+const H2_CP_SAVE_FAILED: &str =
+    "Unable to save custom configuration. Reload configuration and retry.";
+const H2_CP_UNAVAILABLE: &str =
+    "Custom authorization storage is unavailable. No changes were saved.";
+
+use lh_core::custom_provider_auth::CustomAuthBinding;
+use lh_core::settings::{CustomModel, CustomModelOverride, CustomProviderSettings};
+
+/// TS `CustomAuthState` (`server/custom-provider-auth.ts:9-15`) as the
+/// HTTP snapshot reads it (no required-config gate).
+#[derive(Debug, Clone, PartialEq)]
+struct H2CpAuth {
+    readable: bool,
+    binding: Option<CustomAuthBinding>,
+    file_key: Option<String>,
+    key: Option<String>,
+    source: &'static str,
+}
+
+struct H2CpSnapshot {
+    cp: Option<CustomProviderSettings>,
+    auth: H2CpAuth,
+    etag: String,
+}
+
+/// The sanitized `customProvider` section object (TS record shape), via
+/// the core setter's emission law; `null` when no section is configured.
+fn h2_cp_section_value(cp: Option<&CustomProviderSettings>) -> Value {
+    let Some(cp) = cp else {
+        return Value::Null;
+    };
+    let mut settings = lh_core::settings::Settings::default();
+    settings.set_custom_provider(Some(cp));
+    settings
+        .0
+        .get("customProvider")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn h2_cp_model_value(model: &CustomModel) -> Value {
+    let mut obj = JsonMap::new();
+    obj.insert("id".into(), Value::String(model.id.clone()));
+    if model.image {
+        obj.insert("image".into(), Value::Bool(true));
+    }
+    if model.reasoning {
+        obj.insert("reasoning".into(), Value::Bool(true));
+    }
+    if let Some(context) = model.context {
+        obj.insert("context".into(), Value::from(context));
+    }
+    if let Some(max_tokens) = model.max_tokens {
+        obj.insert("maxTokens".into(), Value::from(max_tokens));
+    }
+    Value::Object(obj)
+}
+
+fn h2_cp_overrides_value(
+    overrides: &std::collections::BTreeMap<String, CustomModelOverride>,
+) -> Value {
+    let mut out = JsonMap::new();
+    for (id, pin) in overrides {
+        let mut obj = JsonMap::new();
+        if let Some(context) = pin.context {
+            obj.insert("context".into(), Value::from(context));
+        }
+        if let Some(max_tokens) = pin.max_tokens {
+            obj.insert("maxTokens".into(), Value::from(max_tokens));
+        }
+        if let Some(reasoning) = pin.reasoning {
+            obj.insert("reasoning".into(), Value::Bool(reasoning));
+        }
+        if !obj.is_empty() {
+            out.insert(id.clone(), Value::Object(obj));
+        }
+    }
+    Value::Object(out)
+}
+
+/// TS `parseModelIds` (core/settings.ts:287-291) through the core
+/// accessor's law (string splits on whitespace/commas, arrays keep
+/// string items; trimmed, deduped first-wins).
+fn h2_parse_model_ids(raw: Option<&Value>) -> Vec<String> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let mut probe = lh_core::settings::Settings::default();
+    let mut section = JsonMap::new();
+    section.insert("manualModels".into(), raw.clone());
+    probe
+        .0
+        .insert("customProvider".into(), Value::Object(section));
+    probe
+        .custom_provider()
+        .map(|cp| cp.manual_models)
+        .unwrap_or_default()
+}
+
+/// TS `sanitizeCustomModelOverrides(parsed, liveIds)`
+/// (core/settings.ts:733-747 region): keep only live ids (when given)
+/// and non-empty pins; token pins were already floor-checked by the
+/// strict body parser, so this re-applies the pin floor only.
+fn h2_sanitize_overrides_pruned(
+    parsed: &std::collections::BTreeMap<String, CustomModelOverride>,
+    live_ids: Option<&[String]>,
+) -> std::collections::BTreeMap<String, CustomModelOverride> {
+    let mut out = std::collections::BTreeMap::new();
+    for (id, pin) in parsed {
+        if let Some(live) = live_ids {
+            if !live.iter().any(|l| l == id) {
+                continue;
+            }
+        }
+        let cleaned = CustomModelOverride {
+            reasoning: pin.reasoning,
+            context: pin.context.map(|c| c.max(1)),
+            max_tokens: pin.max_tokens.map(|t| t.max(1)),
+        };
+        if cleaned.reasoning.is_some() || cleaned.context.is_some() || cleaned.max_tokens.is_some()
+        {
+            out.insert(id.clone(), cleaned);
+        }
+    }
+    out
+}
+
+/// TS `parseCustomModelOverridesBody` (settings-body.ts:496-528):
+/// strict whole-map validation, replace-whole.
+fn h2_parse_overrides_body(
+    body: &JsonMap<String, Value>,
+) -> Result<std::collections::BTreeMap<String, CustomModelOverride>, CustomProviderFailure> {
+    let Some(map) = body.get("overrides").and_then(Value::as_object) else {
+        return Err(CustomProviderFailure::bad(
+            "overrides must be a { modelId: { context?, maxTokens?, reasoning? } } map",
+        ));
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (key, value) in map {
+        let id = h2_js_trim(key);
+        if id.is_empty() {
+            return Err(CustomProviderFailure::bad(
+                "override keys must be non-empty model ids",
+            ));
+        }
+        let Some(entry) = value.as_object() else {
+            return Err(CustomProviderFailure::bad(format!(
+                "override for {id} must be an object"
+            )));
+        };
+        let mut pin = CustomModelOverride::default();
+        for field in ["context", "maxTokens"] {
+            let Some(v) = entry.get(field) else {
+                continue;
+            };
+            let valid = v
+                .as_f64()
+                .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
+                .map(|n| n as u64);
+            let Some(tokens) = valid else {
+                return Err(CustomProviderFailure::bad(format!(
+                    "{field} for {id} must be a whole number of tokens at least 1"
+                )));
+            };
+            if field == "context" {
+                pin.context = Some(tokens);
+            } else {
+                pin.max_tokens = Some(tokens);
+            }
+        }
+        if let Some(reasoning) = entry.get("reasoning") {
+            let Some(b) = reasoning.as_bool() else {
+                return Err(CustomProviderFailure::bad(format!(
+                    "reasoning for {id} must be true or false"
+                )));
+            };
+            pin.reasoning = Some(b);
+        }
+        out.insert(id.to_string(), pin);
+    }
+    Ok(out)
+}
+
+// ─── discovery (TS discoverModels/extractModels, custom-provider.ts) ───────
+
+struct H2Discover {
+    ok: bool,
+    models: Vec<CustomModel>,
+    error: String,
+    status: Option<u16>,
+    fatal: bool,
+}
+
+enum H2ExtractError {
+    NotList,
+    TooMany,
+}
+
+fn h2_is_record(v: &Value) -> bool {
+    v.is_object()
+}
+
+fn h2_detect_image(row: &JsonMap<String, Value>) -> bool {
+    let architecture = row.get("architecture").and_then(Value::as_object);
+    let candidates: [Option<&Value>; 5] = [
+        architecture.and_then(|a| a.get("input_modalities")),
+        row.get("input_modalities"),
+        row.get("modalities"),
+        row.get("supported_modalities"),
+        row.get("capabilities"),
+    ];
+    candidates.iter().any(|c| {
+        c.and_then(Value::as_array).is_some_and(|list| {
+            list.iter().filter_map(Value::as_str).any(|v| {
+                let lower = v.to_lowercase();
+                lower.contains("image") || lower.contains("vision")
+            })
+        })
+    })
+}
+
+fn h2_detect_reasoning(row: &JsonMap<String, Value>) -> bool {
+    for key in ["reasoning", "supports_reasoning", "thinking"] {
+        if row.get(key) == Some(&Value::Bool(true)) {
+            return true;
+        }
+    }
+    let architecture = row.get("architecture").and_then(Value::as_object);
+    let candidates: [Option<&Value>; 4] = [
+        row.get("supported_parameters"),
+        row.get("capabilities"),
+        row.get("tags"),
+        architecture.and_then(|a| a.get("output_modalities")),
+    ];
+    candidates.iter().any(|c| {
+        c.and_then(Value::as_array).is_some_and(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .any(|v| v.to_lowercase().contains("reasoning") || v.to_lowercase() == "thinking")
+        })
+    })
+}
+
+fn h2_first_positive(row: &JsonMap<String, Value>, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        if let Some(v) = row.get(*key).and_then(Value::as_f64) {
+            if v.is_finite() && v.fract() == 0.0 && v > 0.0 {
+                return Some(v as u64);
+            }
+        }
+    }
+    None
+}
+
+/// TS `extractModels` (custom-provider.ts:233-259): rows from a bare
+/// array / `{data}` / `{models}`; dedupe by id (later wins); sorted.
+fn h2_extract_models(body: &Value) -> Result<Vec<CustomModel>, H2ExtractError> {
+    const CONTEXT_KEYS: [&str; 7] = [
+        "max_input_tokens",
+        "context_length",
+        "context_window",
+        "max_context",
+        "n_ctx",
+        "max_seq_len",
+        "max_position_embeddings",
+    ];
+    let rows: &Vec<Value> = match body {
+        Value::Array(list) => list,
+        Value::Object(map) => {
+            if let Some(data) = map.get("data").and_then(Value::as_array) {
+                data
+            } else if let Some(models) = map.get("models").and_then(Value::as_array) {
+                models
+            } else {
+                return Err(H2ExtractError::NotList);
+            }
+        }
+        _ => return Err(H2ExtractError::NotList),
+    };
+    if rows.len() > 10_000 {
+        return Err(H2ExtractError::TooMany);
+    }
+    let mut by_id: std::collections::BTreeMap<String, CustomModel> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        if let Some(text) = row.as_str() {
+            if !h2_js_trim(text).is_empty() {
+                by_id.insert(
+                    text.to_string(),
+                    CustomModel {
+                        id: text.to_string(),
+                        ..Default::default()
+                    },
+                );
+            }
+            continue;
+        }
+        if h2_is_record(row)
+            && row
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !h2_js_trim(id).is_empty())
+        {
+            let row_obj = row.as_object().unwrap();
+            let id = row_obj
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_string();
+            let mut model = CustomModel {
+                id: id.clone(),
+                ..Default::default()
+            };
+            if h2_detect_image(row_obj) {
+                model.image = true;
+            }
+            if h2_detect_reasoning(row_obj) {
+                model.reasoning = true;
+            }
+            let empty = JsonMap::new();
+            let limit = row_obj
+                .get("limit")
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let context = h2_first_positive(row_obj, &CONTEXT_KEYS)
+                .or_else(|| {
+                    row_obj
+                        .get("meta")
+                        .and_then(Value::as_object)
+                        .and_then(|m| h2_first_positive(m, &["n_ctx"]))
+                })
+                .or_else(|| h2_first_positive(limit, &["context"]));
+            if let Some(context) = context {
+                model.context = Some(context);
+            }
+            let max_tokens = h2_first_positive(row_obj, &["max_output_tokens"])
+                .or_else(|| h2_first_positive(limit, &["output"]));
+            if let Some(max_tokens) = max_tokens {
+                model.max_tokens = Some(max_tokens);
+            }
+            by_id.insert(id, model);
+        }
+    }
+    Ok(by_id.into_values().collect())
+}
+
+/// TS `mergeManualModels` (custom-provider.ts:160-164).
+fn h2_merge_manual_models(discovered: Vec<CustomModel>, manual_ids: &[String]) -> Vec<CustomModel> {
+    let mut by_id: std::collections::BTreeMap<String, CustomModel> =
+        discovered.into_iter().map(|m| (m.id.clone(), m)).collect();
+    for id in manual_ids {
+        by_id.entry(id.clone()).or_insert_with(|| CustomModel {
+            id: id.clone(),
+            ..Default::default()
+        });
+    }
+    by_id.into_values().collect()
+}
+
+/// TS `discoverModels` (custom-provider.ts:129-155): GET
+/// `{base}/models`, redirects fatal, 15s timeout, 8 MiB body bound.
+async fn h2_discover_models(base: &str, api_key: Option<&str>) -> H2Discover {
+    let failure = |error: String, status: Option<u16>, fatal: bool| H2Discover {
+        ok: false,
+        models: Vec::new(),
+        error,
+        status,
+        fatal,
+    };
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let mut request = client.get(format!("{base}/models"));
+    if let Some(key) = api_key.map(h2_js_trim).filter(|k| !k.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let mut resp = match request.send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            return failure(
+                if e.is_timeout() {
+                    "Endpoint timed out".to_string()
+                } else {
+                    "Discovery request failed".to_string()
+                },
+                None,
+                false,
+            )
+        }
+    };
+    let status = resp.status().as_u16();
+    if (300..400).contains(&status) {
+        return failure(
+            "Discovery redirects are not allowed".to_string(),
+            None,
+            true,
+        );
+    }
+    if !resp.status().is_success() {
+        return failure(
+            format!("Endpoint returned HTTP {status}"),
+            Some(status),
+            false,
+        );
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                body.extend_from_slice(&chunk);
+                if body.len() > 8 * 1024 * 1024 {
+                    return failure(
+                        "JSON body exceeds the allowed byte limit".to_string(),
+                        None,
+                        true,
+                    );
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return failure(
+                    if e.is_timeout() {
+                        "Endpoint timed out".to_string()
+                    } else {
+                        "Discovery request failed".to_string()
+                    },
+                    None,
+                    false,
+                )
+            }
+        }
+    }
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => return failure("Discovery request failed".to_string(), None, false),
+    };
+    match h2_extract_models(&parsed) {
+        Ok(models) => H2Discover {
+            ok: true,
+            models,
+            error: String::new(),
+            status: None,
+            fatal: false,
+        },
+        Err(H2ExtractError::NotList) => failure(
+            "Endpoint response was not a model list".to_string(),
+            None,
+            false,
+        ),
+        Err(H2ExtractError::TooMany) => {
+            failure("Model list exceeds 10000 entries".to_string(), None, true)
+        }
+    }
+}
+
+fn h2_random_binding_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let material = format!("{}:{}:{n}", std::process::id(), nanos);
+    lh_media::sha256_hex(material.as_bytes())[..32].to_string()
+}
+
+impl App {
+    /// TS `customAuthState` (server/custom-provider-auth.ts:18-30)
+    /// without the required-config gate: with `inspect_key`, resolve
+    /// the effective key (real env wins over the file key, unless
+    /// LH_IGNORE_ENV_KEYS=1); without it, no credential is touched.
+    fn h2_cp_snapshot(&self, inspect_key: bool) -> H2CpSnapshot {
+        let settings = self.inner.settings.load().unwrap_or_default();
+        let cp = settings.custom_provider();
+        let mut auth = H2CpAuth {
+            readable: true,
+            binding: None,
+            file_key: None,
+            key: None,
+            source: "none",
+        };
+        match self.inner.auth.read_custom_auth() {
+            Ok((binding, file_key)) => {
+                auth.binding = binding;
+                if inspect_key {
+                    auth.file_key = file_key.clone();
+                    let env_key =
+                        if std::env::var_os("LH_IGNORE_ENV_KEYS").is_some_and(|v| v == "1") {
+                            None
+                        } else {
+                            std::env::var_os(lh_store::auth_keys::CUSTOM_PROVIDER_ENV_VAR)
+                                .map(|v| v.to_string_lossy().into_owned())
+                        };
+                    auth.source = if env_key.is_some() {
+                        "env"
+                    } else if file_key.is_some() {
+                        "file"
+                    } else {
+                        "none"
+                    };
+                    auth.key = env_key
+                        .or(file_key)
+                        .map(|k| h2_js_trim(&k).to_string())
+                        .filter(|k| !k.is_empty());
+                }
+            }
+            Err(_) => {
+                auth.readable = false;
+            }
+        }
+        let cp_value = h2_cp_section_value(cp.as_ref());
+        let binding_value = match &auth.binding {
+            Some(binding) => serde_json::to_value(binding).unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        let tuple = json!([cp_value, binding_value, auth.readable]);
+        let etag = format!(
+            "\"{}\"",
+            lh_media::sha256_hex(serde_json::to_string(&tuple).unwrap_or_default().as_bytes())
+        );
+        H2CpSnapshot { cp, auth, etag }
+    }
+
+    /// TS `customKeyAuthorized` (server/custom-provider-auth.ts:31-33).
+    fn h2_cp_key_authorized(cp: Option<&CustomProviderSettings>, auth: &H2CpAuth) -> bool {
+        let Some(cp) = cp else {
+            return false;
+        };
+        cp.auth_mode.as_deref() == Some("apiKey")
+            && auth.readable
+            && lh_core::custom_provider_auth::custom_binding_matches(
+                Some(cp),
+                auth.binding.as_ref(),
+            )
+            && auth.key.is_some()
+            && (auth.source == "env"
+                || auth
+                    .binding
+                    .as_ref()
+                    .and_then(|b| b.file_key_base_url.as_deref())
+                    == Some(cp.base_url.as_str()))
+    }
+
+    /// The current optimistic-concurrency etag (TS `snapshot().etag`).
+    pub fn custom_provider_etag(&self) -> String {
+        self.h2_cp_snapshot(false).etag
+    }
+
+    /// The GET view (TS `customProviderGet`,
+    /// server/custom-provider-http.ts:38-48): no secret reaches it —
+    /// `keyPresent`/`keySource`/`keyReuseRequired` only. The key is
+    /// inspected when the caller asks (`?authMode=apiKey`) or the saved
+    /// mode is apiKey.
+    pub fn custom_provider_get(&self, inspect_key: bool) -> Value {
+        let current = self.h2_cp_snapshot(false);
+        let inspect = inspect_key
+            || current.cp.as_ref().and_then(|cp| cp.auth_mode.as_deref()) == Some("apiKey");
+        let s = self.h2_cp_snapshot(inspect);
+        let section = h2_cp_section_value(s.cp.as_ref());
+        let field = |key: &str, default: Value| section.get(key).cloned().unwrap_or(default);
+        json!({
+            "baseUrl": s.cp.as_ref().map(|cp| cp.base_url.clone()).unwrap_or_default(),
+            "authMode": s.cp.as_ref().and_then(|cp| cp.auth_mode.clone()).unwrap_or_else(|| "keyless".to_string()),
+            "models": field("models", json!([])),
+            "overrides": field("overrides", json!({})),
+            "manualModels": field("manualModels", json!([])),
+            "keyPresent": s.auth.key.is_some(),
+            "keySource": s.auth.source,
+            "keyReuseRequired": s.auth.key.is_some()
+                && !Self::h2_cp_key_authorized(s.cp.as_ref(), &s.auth),
+        })
+    }
+
+    /// TS `commit` (custom-provider-http.ts:67-82): publish the auth
+    /// pair FIRST, then the settings section; a failed settings write
+    /// rolls the pair back. One 500 string for every failure.
+    fn h2_cp_commit(
+        &self,
+        cp: Option<&CustomProviderSettings>,
+        binding: Option<&CustomAuthBinding>,
+        file_key: Option<&str>,
+    ) -> Result<(), CustomProviderFailure> {
+        let save_failed = || CustomProviderFailure::new(500, H2_CP_SAVE_FAILED);
+        let old_auth = if binding.is_some() {
+            self.inner.auth.read_custom_auth().ok()
+        } else {
+            None
+        };
+        let mut published = false;
+        if let Some(binding) = binding {
+            self.inner
+                .auth
+                .write_custom_auth(Some(binding), file_key)
+                .map_err(|_| save_failed())?;
+            published = true;
+        }
+        let mut latest = self.inner.settings.load().map_err(|_| save_failed())?;
+        latest.set_custom_provider(cp);
+        if let Err(e) = self.inner.settings.save(&latest) {
+            let _ = e;
+            if published {
+                if let Some((old_binding, old_key)) = &old_auth {
+                    let _ = self
+                        .inner
+                        .auth
+                        .write_custom_auth(old_binding.as_ref(), old_key.as_deref());
+                }
+            }
+            return Err(save_failed());
+        }
+        Ok(())
+    }
+
+    /// POST/PATCH/DELETE dispatch (TS `customProviderMutation`,
+    /// custom-provider-http.ts:84-148) minus the transport laws the
+    /// route owns (authorization, content-type, body bound/JSON
+    /// syntax). `method` is the HTTP verb; `body` is the parsed JSON
+    /// object; `if_match` is the caller's If-Match header value.
+    pub async fn custom_provider_mutate(
+        &self,
+        method: &str,
+        body: &Value,
+        if_match: Option<&str>,
+    ) -> Result<Value, CustomProviderFailure> {
+        let Some(raw) = body.as_object() else {
+            return Err(CustomProviderFailure::bad("Invalid JSON body"));
+        };
+        let before =
+            self.h2_cp_snapshot(raw.get("authMode").and_then(Value::as_str) == Some("apiKey"));
+        if !before.auth.readable {
+            return Err(CustomProviderFailure::new(500, H2_CP_UNAVAILABLE));
+        }
+        if if_match != Some(before.etag.as_str()) {
+            return Err(CustomProviderFailure::new(409, H2_CP_STALE));
+        }
+
+        if method == "DELETE" {
+            let binding = CustomAuthBinding {
+                version: 1,
+                id: h2_random_binding_id(),
+                base_url: None,
+                auth_mode: "disabled".to_string(),
+                file_key_base_url: None,
+            };
+            self.h2_cp_commit(None, Some(&binding), None)?;
+            self.sync_custom_key_env().await;
+            return Ok(json!({ "ok": true }));
+        }
+
+        if method == "PATCH" {
+            let parsed = h2_parse_overrides_body(raw)?;
+            let Some(cp) = before.cp.clone() else {
+                return Err(CustomProviderFailure::new(
+                    409,
+                    "No custom endpoint configured",
+                ));
+            };
+            if cp.base_url.is_empty() {
+                return Err(CustomProviderFailure::new(
+                    409,
+                    "No custom endpoint configured",
+                ));
+            }
+            let live: Vec<String> = cp.models.iter().map(|m| m.id.clone()).collect();
+            let overrides = h2_sanitize_overrides_pruned(&parsed, Some(&live));
+            let committed = CustomProviderSettings {
+                overrides: overrides.clone(),
+                ..cp
+            };
+            self.h2_cp_commit(Some(&committed), None, None)?;
+            self.sync_custom_key_env().await;
+            return Ok(json!({
+                "ok": true,
+                "overrides": h2_cp_overrides_value(&overrides),
+            }));
+        }
+
+        if method != "POST" {
+            return Err(CustomProviderFailure::new(405, "Unsupported method"));
+        }
+
+        let base = lh_core::custom_provider_auth::normalize_base_url(
+            raw.get("baseUrl").and_then(Value::as_str).unwrap_or(""),
+        );
+        if base.is_empty() {
+            return Err(CustomProviderFailure::bad(
+                "Base URL must be http(s), with no credentials, query or fragment.",
+            ));
+        }
+        let auth_mode = raw.get("authMode").and_then(Value::as_str).unwrap_or("");
+        if auth_mode != "keyless" && auth_mode != "apiKey" {
+            return Err(CustomProviderFailure::bad(
+                "Choose Keyless or API key authentication.",
+            ));
+        }
+        if let Some(key) = raw.get("key") {
+            if !key.is_string() {
+                return Err(CustomProviderFailure::bad("API key must be a string."));
+            }
+        }
+        let supplied: Option<String> = raw
+            .get("key")
+            .and_then(Value::as_str)
+            .map(|k| h2_js_trim(k).to_string());
+        if auth_mode == "apiKey" && supplied.as_deref() == Some("") {
+            return Err(CustomProviderFailure::bad(
+                "Choose Keyless to clear authentication.",
+            ));
+        }
+        let env_owned = before.auth.source == "env";
+        if env_owned && supplied.as_deref().is_some_and(|s| !s.is_empty()) {
+            return Err(CustomProviderFailure::bad(
+                "Environment owns the effective key. Change the environment or explicitly reuse that key.",
+            ));
+        }
+        let has_new_effective_key =
+            supplied.as_deref().is_some_and(|s| !s.is_empty()) && !env_owned;
+        let changed_target =
+            before.cp.as_ref().map(|cp| cp.base_url.as_str()) != Some(base.as_str());
+        if auth_mode == "apiKey"
+            && (changed_target || !Self::h2_cp_key_authorized(before.cp.as_ref(), &before.auth))
+            && !has_new_effective_key
+            && raw.get("reuseKey") != Some(&Value::Bool(true))
+        {
+            return Err(CustomProviderFailure::bad(
+                "Enter a new key or explicitly allow reuse of the effective existing key for this URL.",
+            ));
+        }
+        let effective_key: Option<String> = if auth_mode == "apiKey" {
+            if env_owned {
+                before.auth.key.clone()
+            } else {
+                supplied
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| before.auth.key.clone())
+            }
+        } else {
+            None
+        };
+        if auth_mode == "apiKey" && effective_key.is_none() {
+            return Err(CustomProviderFailure::bad(
+                "API key mode requires an effective key.",
+            ));
+        }
+        let manual_models = h2_parse_model_ids(raw.get("manualModels"));
+        if manual_models.len() > 10_000 {
+            return Err(CustomProviderFailure::bad(
+                "Model list exceeds 10000 entries",
+            ));
+        }
+        let found = h2_discover_models(&base, effective_key.as_deref()).await;
+        if !found.ok && (found.fatal || matches!(found.status, Some(401 | 403))) {
+            return Err(CustomProviderFailure::new(502, found.error));
+        }
+        if !found.ok && manual_models.is_empty() {
+            return Err(CustomProviderFailure::new(
+                502,
+                format!(
+                    "{}. If this endpoint has no /models list, add model IDs manually.",
+                    found.error
+                ),
+            ));
+        }
+        let now = self.h2_cp_snapshot(auth_mode == "apiKey");
+        if before.etag != now.etag || before.auth != now.auth {
+            return Err(CustomProviderFailure::new(409, H2_CP_STALE));
+        }
+        let discovered: Vec<CustomModel> = if found.ok {
+            found.models
+        } else if !changed_target {
+            before
+                .cp
+                .as_ref()
+                .map(|cp| cp.models.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let models = h2_merge_manual_models(discovered, &manual_models);
+        if models.len() > 10_000 {
+            return Err(CustomProviderFailure::bad(
+                "Model list exceeds 10000 entries",
+            ));
+        }
+        let live_ids: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+        let overrides = if changed_target {
+            std::collections::BTreeMap::new()
+        } else {
+            let prior = before
+                .cp
+                .as_ref()
+                .map(|cp| cp.overrides.clone())
+                .unwrap_or_default();
+            h2_sanitize_overrides_pruned(&prior, Some(&live_ids))
+        };
+        let id = h2_random_binding_id();
+        let file_key: Option<String> = if auth_mode == "keyless" {
+            None
+        } else if supplied.as_deref().is_some_and(|s| !s.is_empty()) && !env_owned {
+            supplied.clone()
+        } else {
+            now.auth.file_key.clone()
+        };
+        let file_key_base_url: Option<String> = if auth_mode == "apiKey" {
+            if env_owned {
+                now.auth.binding.and_then(|b| b.file_key_base_url.clone())
+            } else {
+                Some(base.clone())
+            }
+        } else {
+            None
+        };
+        let binding = CustomAuthBinding {
+            version: 1,
+            id: id.clone(),
+            base_url: Some(base.clone()),
+            auth_mode: auth_mode.to_string(),
+            file_key_base_url: if file_key.is_some() && file_key_base_url.is_some() {
+                file_key_base_url.clone()
+            } else {
+                None
+            },
+        };
+        let committed = CustomProviderSettings {
+            credential_binding_id: Some(id),
+            auth_mode: Some(auth_mode.to_string()),
+            base_url: base,
+            models: models.clone(),
+            overrides,
+            manual_models: if manual_models.is_empty() {
+                Vec::new()
+            } else {
+                manual_models
+            },
+        };
+        self.h2_cp_commit(Some(&committed), Some(&binding), file_key.as_deref())?;
+        self.sync_custom_key_env().await;
+        Ok(json!({
+            "ok": true,
+            "models": models.iter().map(h2_cp_model_value).collect::<Vec<_>>(),
+        }))
     }
 }

@@ -850,8 +850,11 @@ async fn post_chat_busy_conflict_and_stream_while_running() {
                     json!({ "error": "A turn is already running for this session" })
                 );
                 saw_busy = true;
-                // DEV-H1 pinned: even a running chat gets the settled
-                // terminal from /stream (no TurnLog replay yet).
+                // H4: a running chat's /stream attaches live (replay +
+                // live until close + [DONE]); if the turn settled in
+                // the race gap it is the settled terminal instead.
+                // Either way the body ends at [DONE] (call() drains
+                // the whole stream, so this also proves it ends).
                 let (sstatus, _, bytes) = call(
                     r.clone(),
                     request("GET", &format!("/api/chats/{}/stream", created.id), None),
@@ -859,7 +862,11 @@ async fn post_chat_busy_conflict_and_stream_while_running() {
                 .await;
                 assert_eq!(sstatus, StatusCode::OK);
                 let text = String::from_utf8_lossy(&bytes);
-                assert!(text.contains("turn-settled"), "{text}");
+                assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+                assert!(
+                    text.contains("\"agent_end\"") || text.contains("turn-settled"),
+                    "{text}"
+                );
                 saw_stream_terminal = true;
                 break;
             }
@@ -1381,4 +1388,1181 @@ async fn app_settings_record_and_file_access_error() {
         json!({ "version": 1, "agent": { "fileAccess": { "restricted": true, "folders": ["~/notes"] } } }),
     );
     assert_eq!(app.file_access_error(), None);
+}
+
+// ─── H4 live turn stream + sibling terminal ─────────────────────────────────
+// Appended as a separated module (merge hygiene with concurrent H2 work).
+// parity: learnharness/src/server/pi/ui-stream.ts:310-358,371-379;
+// src/server/turn-runs.ts:92-109; src/server/chat-handler.ts:565-573,987.
+mod h4_live_stream {
+    use super::*;
+
+    fn probe_call(id: &str) -> Value {
+        json!({"type":"toolCall","id":id,"name":"probe","arguments":{
+            "question":"What is 2 + 2?",
+            "options":[{"label":"3","value":"three"},{"label":"4","value":"four"}],
+            "correctAnswer":"four",
+            "explanation":"2 + 2 = 4."
+        }})
+    }
+
+    fn frame_types(text: &str) -> Vec<String> {
+        text.split("\n\n")
+            .filter_map(|frame| frame.strip_prefix("data: "))
+            .filter(|payload| *payload != "[DONE]")
+            .filter_map(|payload| {
+                serde_json::from_str::<Value>(payload)
+                    .ok()
+                    .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string))
+            })
+            .collect()
+    }
+
+    // parity: ui-stream.ts:344-345,371-379 — a stream attached while
+    // the turn runs replays the compacted log then live events,
+    // ending agent_end + [DONE] (no turn-settled on the live path),
+    // with slim message_update frames ({type,message} only).
+    #[tokio::test]
+    async fn live_stream_replays_running_turn_until_done() {
+        let (app, _dir) = app_with(vec![
+            step(vec![
+                json!({"type":"text","text":"Let's see."}),
+                probe_call("call_q1"),
+            ]),
+            step(vec![json!({"type":"text","text":"unused"})]),
+        ])
+        .await;
+        let r = browser_router(&app);
+        let mut rx = app.subscribe();
+        let created = app.create_session(None, None, None).unwrap();
+        // Claim + spawn synchronously, then attach at once.
+        app.send_message(&created.id, "Teach me".into())
+            .await
+            .unwrap();
+        let stream_task = {
+            let r = r.clone();
+            let path = format!("/api/chats/{}/stream", created.id);
+            tokio::spawn(async move {
+                let response = r
+                    .oneshot(request("GET", &path, None))
+                    .await
+                    .expect("stream oneshot");
+                let (parts, body) = response.into_parts();
+                let bytes = to_bytes(body, 1 << 20).await.expect("stream body");
+                (parts.status, parts.headers, bytes.to_vec())
+            })
+        };
+        let (status, headers, bytes) = tokio::time::timeout(Duration::from_secs(30), stream_task)
+            .await
+            .expect("stream timed out")
+            .expect("stream task panicked");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "text/event-stream");
+        assert_eq!(headers["cache-control"], "no-cache, no-transform");
+        assert_eq!(headers["x-accel-buffering"], "no");
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+
+        let types = frame_types(&text);
+        assert_eq!(
+            types.first().map(String::as_str),
+            Some("agent_start"),
+            "{text}"
+        );
+        assert_eq!(
+            types.last().map(String::as_str),
+            Some("agent_end"),
+            "{text}"
+        );
+        assert!(
+            types.iter().any(|t| t == "tool_execution_start"),
+            "{types:?}"
+        );
+        assert!(types.iter().any(|t| t == "tool_execution_end"), "{types:?}");
+        assert!(
+            !types.iter().any(|t| t == "turn-settled"),
+            "live path ends via close+[DONE], not turn-settled: {types:?}"
+        );
+        // Slim law: no `delta`, no duplicate partial on the wire.
+        for payload in text
+            .split("\n\n")
+            .filter_map(|f| f.strip_prefix("data: "))
+            .filter(|p| *p != "[DONE]")
+        {
+            let event: Value = serde_json::from_str(payload).unwrap();
+            if event["type"] == "message_update" {
+                let keys: Vec<&str> = event
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(keys, ["type", "message"], "frame: {payload}");
+            }
+        }
+        assert_eq!(settled(&mut rx, &created.id).await, None);
+        // After settle the route is back to the settled terminal.
+        let (_, _, bytes) = call(
+            r,
+            request("GET", &format!("/api/chats/{}/stream", created.id), None),
+        )
+        .await;
+        assert_eq!(
+            bytes,
+            b"data: {\"type\":\"turn-settled\"}\n\ndata: [DONE]\n\n"
+        );
+    }
+
+    // parity: chat-handler.ts:565-573 — answering one of two pending
+    // questions returns the SSE settled terminal (NOT {ok:true});
+    // the last answer starts the reaction turn and acks {ok:true}.
+    #[tokio::test]
+    async fn sibling_answer_returns_settled_terminal_then_last_starts() {
+        let (app, _dir) = app_with(vec![
+            step(vec![
+                json!({"type":"text","text":"Two questions."}),
+                probe_call("call_q1"),
+                probe_call("call_q2"),
+            ]),
+            step(vec![json!({"type":"text","text":"Both answered."})]),
+        ])
+        .await;
+        let r = browser_router(&app);
+        let mut rx = app.subscribe();
+        let created = app.create_session(None, None, None).unwrap();
+        app.send_message(&created.id, "Teach me".into())
+            .await
+            .unwrap();
+        assert_eq!(settled(&mut rx, &created.id).await, None);
+
+        let answer = |id: &str| {
+            json!({
+                "chatId": created.id,
+                "input": { "type": "answer", "toolCallId": id, "answer": { "selected": [2], "confidence": 80 } }
+            })
+        };
+        // Sibling remains open → settled terminal, SSE headers.
+        let (status, headers, bytes) = call(
+            r.clone(),
+            request("POST", "/api/chat", Some(answer("call_q1"))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], "text/event-stream");
+        assert_eq!(headers["cache-control"], "no-cache, no-transform");
+        assert_eq!(headers["x-accel-buffering"], "no");
+        assert_eq!(
+            bytes, b"data: {\"type\":\"turn-settled\"}\n\ndata: [DONE]\n\n",
+            "sibling POST body is the settled terminal, not JSON"
+        );
+        assert!(!app.is_running(&created.id));
+
+        // Last answer → turn starts, plain ack.
+        let (status, _, value) =
+            call_json(r, request("POST", "/api/chat", Some(answer("call_q2")))).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value, json!({ "ok": true }));
+        assert_eq!(settled(&mut rx, &created.id).await, None);
+        let view = app.view(&created.id).unwrap();
+        assert!(view.items.iter().any(|i| matches!(
+            i,
+            ViewItem::Assistant { markdown, .. } if markdown.contains("Both answered")
+        )));
+    }
+}
+
+// ─── H2: settings / models / keys / prompts / custom / claude-code / search ──
+
+/// Serializes every test that mutates process env (real-env key
+/// presence is read live per call in lh-server). Other tests never
+/// assert on the mutated vars.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct SavedEnv(Vec<(String, Option<String>)>);
+
+impl SavedEnv {
+    fn take(names: &[&str]) -> Self {
+        let mut saved = Vec::new();
+        for name in names {
+            saved.push((
+                name.to_string(),
+                std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()),
+            ));
+            std::env::remove_var(name);
+        }
+        Self(saved)
+    }
+}
+
+impl Drop for SavedEnv {
+    fn drop(&mut self) {
+        for (name, prev) in &self.0 {
+            match prev {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+fn write_auth(dir: &tempfile::TempDir, value: Value) {
+    std::fs::write(
+        dir.path().join("auth.json"),
+        format!("{}\n", serde_json::to_string(&value).unwrap()),
+    )
+    .unwrap();
+}
+
+fn read_auth(dir: &tempfile::TempDir) -> Value {
+    let text = std::fs::read_to_string(dir.path().join("auth.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+// parity: app/api/settings/route.ts:24-33 (null first boot, dictation
+// gating, fileAccessError spread)
+#[tokio::test]
+async fn settings_get_first_boot_and_dictation_gating() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let saved = SavedEnv::take(&["DEEPGRAM_API_KEY", "LH_IGNORE_ENV_KEYS"]);
+    let (app, dir) = app_with(vec![]).await;
+    let r = browser_router(&app);
+
+    // First boot: settings null, routing valid so dictationEngine is
+    // present as null (no saved engine, no Deepgram key).
+    let (status, headers, value) =
+        call_json(r.clone(), request("GET", "/api/settings", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(value, json!({ "settings": null, "dictationEngine": null }));
+
+    // Legacy Deepgram key (file) selects the deepgram engine.
+    write_auth(&dir, json!({ "DEEPGRAM_API_KEY": "dg-test-key-1234567890" }));
+    let (_, _, value) = call_json(r.clone(), request("GET", "/api/settings", None)).await;
+    assert_eq!(value["dictationEngine"], "deepgram");
+    assert_eq!(value["settings"], Value::Null);
+
+    // A saved engine wins over the legacy key.
+    write_settings(
+        &dir,
+        json!({ "version": 1, "dictation": { "engine": "parakeet" } }),
+    );
+    let (_, _, value) = call_json(r.clone(), request("GET", "/api/settings", None)).await;
+    assert_eq!(value["dictationEngine"], "parakeet");
+
+    // Corrupt file: settings null, dictationEngine key ABSENT (invalid
+    // routing), fileAccessError spread.
+    std::fs::write(dir.path().join("data/settings.json"), "{oops").unwrap();
+    let (_, _, value) = call_json(r, request("GET", "/api/settings", None)).await;
+    assert_eq!(value["settings"], Value::Null);
+    assert!(value.get("dictationEngine").is_none(), "{value}");
+    assert_eq!(
+        value["fileAccessError"],
+        "File-access configuration cannot be read reliably. Learner-file access is blocked. Repair File access in Settings → Agent → Tools."
+    );
+    drop(saved);
+}
+
+// parity: app/api/settings/[section]/route.ts + src/server/settings-body.ts
+// (unknown section 404 before body laws, strict parsers, catalog gate,
+// clamp-on-write, theme heal, agent orphan-heal)
+#[tokio::test]
+async fn settings_section_put_laws() {
+    let (app, dir) = app_with(vec![]).await;
+    let r = browser_router(&app);
+    let put = |section: &str, body: Value| {
+        let r = r.clone();
+        let section = section.to_string();
+        async move {
+            call_json(
+                r,
+                request("PUT", &format!("/api/settings/{section}"), Some(body)),
+            )
+            .await
+        }
+    };
+
+    let (status, _, value) = put("bogus", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        value,
+        json!({
+            "error": "unknown settings section \"bogus\"",
+            "supported": ["general", "chat", "agent", "appearance", "graph", "compaction", "models", "dictation", "claudeCode"]
+        })
+    );
+
+    let (status, _, value) = put("general", json!({ "autoUpdate": true })).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["settings"]["general"]["autoUpdate"], true);
+    assert_eq!(value["settings"]["version"], 1);
+
+    for (section, body, error) in [
+        ("general", json!({ "autoUpdate": "yes" }), "autoUpdate must be a boolean"),
+        (
+            "compaction",
+            json!({ "thresholdTokens": 100 }),
+            "thresholdTokens must be at least 32000 (compaction keeps a ~20k-token recent tail — smaller budgets would churn it)",
+        ),
+        (
+            "graph",
+            json!({ "extractionChunkTokens": 100 }),
+            "extractionChunkTokens must be at least 500 (smaller batches waste the per-run graph overhead)",
+        ),
+        ("graph", json!({ "enabled": "x" }), "enabled must be a boolean"),
+        (
+            "appearance",
+            json!({ "theme": "Bad Theme" }),
+            "theme must be a theme id (lowercase slug)",
+        ),
+        (
+            "appearance",
+            json!({ "theme": "no-such-theme" }),
+            "unknown theme \"no-such-theme\"",
+        ),
+        (
+            "appearance",
+            json!({ "proseFontSize": 99 }),
+            "proseFontSize must be an integer between 12 and 24",
+        ),
+        (
+            "agent",
+            json!({ "tools": { "bogus": true } }),
+            "unknown tool \"bogus\" (supported: research, demo, visual, pdf, explain)",
+        ),
+        (
+            "agent",
+            json!({ "workerRequestConcurrency": 0 }),
+            "workerRequestConcurrency must be a positive, safely representable whole number",
+        ),
+        (
+            "agent",
+            json!({ "search": { "engine": "bogus" } }),
+            "search.engine must be \"tavily\", \"brave\", \"exa\", \"firecrawl\", \"ollama\"",
+        ),
+        (
+            "models",
+            json!({ "strong": { "thinkingLevel": "high" } }),
+            "slot \"strong\" must set a model (thinkingLevel alone cannot run — absent slot = unset)",
+        ),
+        (
+            "models",
+            json!({ "bogus": { "model": { "provider": "anthropic", "id": "x" } } }),
+            "unknown slot \"bogus\" (supported: strong, cheap, vision)",
+        ),
+        ("dictation", json!({ "engine": "bogus" }), "Unsupported dictation engine"),
+    ] {
+        let (status, _, value) = put(section, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{section}: {value}");
+        assert_eq!(value, json!({ "error": error }), "{section}");
+    }
+
+    // Models section: valid pin clamps on write (off → minimal).
+    let (status, _, value) = put(
+        "models",
+        json!({ "strong": { "model": { "provider": "anthropic", "id": "claude-fable-5" }, "thinkingLevel": "off" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["settings"]["models"]["strong"]["thinkingLevel"], "minimal");
+
+    // Chat catalog gate: unknown provider, no `supported` key (TS
+    // verdict.supported is undefined and drops).
+    let (status, _, value) = put(
+        "chat",
+        json!({ "model": { "provider": "nope-xyz", "id": "m1" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error = value["error"].as_str().unwrap();
+    assert!(error.starts_with("Unknown provider \"nope-xyz\" — configured: "), "{error}");
+    assert!(value.get("supported").is_none(), "{value}");
+
+    // The dead `chat` section writes through the gate/clamp but the
+    // sanitizer drops the key (owner 2026-09-28) — other sections ride.
+    let (status, _, value) = put("chat", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(value["settings"].get("chat").is_none(), "{value}");
+    assert_eq!(value["settings"]["models"]["strong"]["model"]["id"], "claude-fable-5");
+
+    // Appearance heal: an unchanged saved theme whose file vanished
+    // heals to "default" instead of trapping the write.
+    write_settings(
+        &dir,
+        json!({ "version": 1, "appearance": { "theme": "ghost-theme" } }),
+    );
+    let (status, _, value) = put("appearance", json!({ "theme": "ghost-theme" })).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["settings"]["appearance"]["theme"], "default");
+
+    // Agent orphan-heal: an ON switch with no override file drops.
+    let (status, _, value) =
+        put("agent", json!({ "prompts": { "system-prompt.md": true } })).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(
+        value["settings"].get("agent").and_then(|a| a.get("prompts")).is_none(),
+        "orphaned switch healed away: {value}"
+    );
+
+    // claudeCode section round-trips.
+    let (status, _, value) = put("claudeCode", json!({ "enabled": true })).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["settings"]["claudeCode"]["enabled"], true);
+}
+
+// parity: app/api/settings/[section]/route.ts:148-156 (clear-on-rebind
+// via the STT1 dictation write)
+#[tokio::test]
+async fn settings_dictation_rebind_clears_custom_stt_key() {
+    let (app, dir) = app_with(vec![]).await;
+    let r = browser_router(&app);
+    let (status, _, value) = call_json(
+        r.clone(),
+        request(
+            "PUT",
+            "/api/settings/dictation",
+            Some(json!({
+                "engine": "custom",
+                "customBaseUrl": "http://localhost:8000/v1",
+                "customModel": "whisper-1"
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value["settings"]["dictation"]["customBaseUrl"],
+        "http://localhost:8000/v1"
+    );
+
+    app.set_custom_stt_key("http://localhost:8000/v1", Some("secret-key-1"))
+        .unwrap();
+    assert!(app.custom_stt_key_present());
+    assert_eq!(
+        read_auth(&dir)["LH_CUSTOM_STT_AUTH"]["key"],
+        "secret-key-1"
+    );
+
+    // Rebinding the URL clears the bound credential before the write.
+    let (status, _, value) = call_json(
+        r,
+        request(
+            "PUT",
+            "/api/settings/dictation",
+            Some(json!({
+                "engine": "custom",
+                "customBaseUrl": "http://localhost:9000/v1"
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert!(!app.custom_stt_key_present());
+    assert!(read_auth(&dir).get("LH_CUSTOM_STT_AUTH").is_none());
+}
+
+// parity: app/api/settings/prompts/route.ts +
+// app/api/settings/prompts/[...segment]/route.ts
+#[tokio::test]
+async fn prompts_listing_and_override_io() {
+    let (app, dir) = app_with(vec![]).await;
+    let r = browser_router(&app);
+
+    let (status, _, value) =
+        call_json(r.clone(), request("GET", "/api/settings/prompts", None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    for kind in ["prober", "teacher", "practice"] {
+        assert!(value[kind].as_array().is_some_and(|a| !a.is_empty()), "{kind}");
+    }
+    let teacher = value["teacher"].as_array().unwrap();
+    assert_eq!(teacher[0]["path"], "system-prompt.md");
+    assert_eq!(teacher[0]["shared"], true);
+    assert_eq!(teacher[0]["enabled"], false);
+    assert_eq!(teacher[0]["overrideText"], Value::Null);
+    assert!(!teacher[0]["sourceText"].as_str().unwrap().is_empty());
+    assert!(
+        value["practice"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["path"] != "system-prompt.md"),
+        "practice has its own base"
+    );
+    let own = teacher
+        .iter()
+        .find(|s| s["path"].as_str().unwrap().starts_with("teacher/"))
+        .expect("a teacher fragment")
+        ["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Traversal rejects before any body law.
+    let (status, _, value) = call_json(
+        r.clone(),
+        raw_request(
+            "PUT",
+            "http://localhost/api/settings/prompts/../evil.md",
+            &[("host", "localhost"), ("content-type", "application/json")],
+            br#"{"text":"x"}"#.to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(value, json!({ "error": "invalid segment path" }));
+
+    // Body shape next.
+    let (status, _, value) = call_json(
+        r.clone(),
+        request("PUT", &format!("/api/settings/prompts/{own}"), Some(json!({ "text": 5 }))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(value, json!({ "error": "body must be {text: string}" }));
+
+    // Valid grammar, not a current segment.
+    let (status, _, value) = call_json(
+        r.clone(),
+        request(
+            "PUT",
+            "/api/settings/prompts/teacher/99-nope.md",
+            Some(json!({ "text": "x" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(
+        value["error"],
+        "\"teacher/99-nope.md\" is not a current source segment"
+    );
+    assert!(value["supported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s == "system-prompt.md"));
+
+    // Write the override (file only; switch still off).
+    let (status, _, value) = call_json(
+        r.clone(),
+        request(
+            "PUT",
+            &format!("/api/settings/prompts/{own}"),
+            Some(json!({ "text": "custom override text" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, json!({ "path": own, "text": "custom override text" }));
+    let file = dir.path().join("data/prompts").join(&own);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "custom override text");
+
+    let (_, _, listing) = call_json(r.clone(), request("GET", "/api/settings/prompts", None)).await;
+    let seg = listing["teacher"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["path"] == own)
+        .unwrap()
+        .clone();
+    assert_eq!(seg["overrideText"], "custom override text");
+    assert_eq!(seg["enabled"], false, "file presence alone is never the override");
+
+    // Switch on through the agent section (file exists → not healed).
+    let (status, _, value) = call_json(
+        r.clone(),
+        request(
+            "PUT",
+            "/api/settings/agent",
+            Some(json!({ "prompts": { own.as_str(): true } })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["settings"]["agent"]["prompts"][own.as_str()], true);
+
+    // DELETE clears the switch first, then unlinks.
+    let (status, _, value) = call_json(
+        r.clone(),
+        request("DELETE", &format!("/api/settings/prompts/{own}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value,
+        json!({ "path": own, "deleted": true, "switchCleared": true })
+    );
+    assert!(!file.exists());
+    let (_, _, settings) = call_json(r.clone(), request("GET", "/api/settings", None)).await;
+    assert!(
+        settings["settings"]
+            .get("agent")
+            .and_then(|a| a.get("prompts"))
+            .is_none(),
+        "switch cleared with the file: {settings}"
+    );
+
+    // Idempotent second delete.
+    let (status, _, value) = call_json(
+        r,
+        request("DELETE", &format!("/api/settings/prompts/{own}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value["deleted"], true);
+    assert_eq!(value["switchCleared"], false);
+}
+
+// parity: app/api/keys/route.ts + app/api/keys/[id]/route.ts +
+// src/core/auth-keys.ts (masking, shape gate, writable ids)
+#[tokio::test]
+async fn keys_flow_and_shape_laws() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let saved = SavedEnv::take(&[
+        "DEEPGRAM_API_KEY",
+        "TAVILY_API_KEY",
+        "BRAVE_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "LH_IGNORE_ENV_KEYS",
+    ]);
+    let (app, dir) = app_with(vec![]).await;
+    let r = browser_router(&app);
+
+    let (status, _, value) = call_json(r.clone(), request("GET", "/api/keys", None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let rows = value["keys"].as_array().unwrap();
+    let deepgram = rows.iter().find(|row| row["id"] == "DEEPGRAM_API_KEY").unwrap();
+    assert_eq!(deepgram["info"]["label"], "Deepgram");
+    assert_eq!(deepgram["present"], false);
+    assert_eq!(deepgram["source"], "none");
+    assert_eq!(deepgram["masked"], Value::Null);
+    assert_eq!(deepgram["shadowedByEnv"], false);
+
+    let providers = value["providers"].as_array().unwrap();
+    let anthropic = providers.iter().find(|p| p["id"] == "anthropic").unwrap();
+    assert_eq!(
+        anthropic,
+        &json!({ "id": "anthropic", "envVar": "ANTHROPIC_API_KEY", "label": "Anthropic" })
+    );
+    let qwen = providers.iter().find(|p| p["id"] == "qwen-token-plan").unwrap();
+    assert_eq!(qwen["legacyEnvVar"], "QWEN_TOKEN_PLAN_API_KEY");
+    let ids: Vec<&str> = providers.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(ids, sorted, "providers sorted by id");
+
+    // Unknown / unwritable ids 404 before body laws.
+    for id in ["NOPE_KEY", "CUSTOM_OPENAI_API_KEY"] {
+        let (status, _, value) = call_json(
+            r.clone(),
+            request("PUT", &format!("/api/keys/{id}"), Some(json!({ "value": "whatever-long-enough" }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+        assert_eq!(value, json!({ "error": format!("unknown key \"{id}\"") }));
+    }
+
+    // Non-JSON body.
+    let (status, _, value) = call_json(
+        r.clone(),
+        raw_request(
+            "PUT",
+            "http://localhost/api/keys/OPENAI_API_KEY",
+            &[("host", "localhost")],
+            b"junk".to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(value, json!({ "error": "body must be JSON" }));
+
+    for (id, body, error) in [
+        ("OPENAI_API_KEY", json!({}), "body must be {value: string}"),
+        (
+            "OPENAI_API_KEY",
+            json!({ "value": "short" }),
+            "OPENAI_API_KEY must be at least 12 characters with no whitespace",
+        ),
+        (
+            "TAVILY_API_KEY",
+            json!({ "value": "nope" }),
+            "TAVILY_API_KEY must start with \"tvly-\" (Tavily's key format)",
+        ),
+    ] {
+        let (status, _, value) =
+            call_json(r.clone(), request("PUT", &format!("/api/keys/{id}"), Some(body))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{id}: {value}");
+        assert_eq!(value, json!({ "error": error }));
+    }
+
+    // Provider save: trimmed, masked last-4 + length, source file.
+    let (status, _, value) = call_json(
+        r.clone(),
+        request(
+            "PUT",
+            "/api/keys/OPENROUTER_API_KEY",
+            Some(json!({ "value": "  sk-or-file-value-1234  " })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value["status"],
+        json!({
+            "id": "OPENROUTER_API_KEY",
+            "info": null,
+            "present": true,
+            "masked": "…1234 (21 chars)",
+            "source": "file",
+            "shadowedByEnv": false
+        })
+    );
+    assert_eq!(read_auth(&dir)["OPENROUTER_API_KEY"], "sk-or-file-value-1234");
+
+    // Curated save carries catalog info.
+    let (status, _, value) = call_json(
+        r.clone(),
+        request(
+            "PUT",
+            "/api/keys/TAVILY_API_KEY",
+            Some(json!({ "value": "tvly-1234567890123456" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["status"]["masked"], "…3456 (21 chars)");
+    assert_eq!(value["status"]["info"]["id"], "TAVILY_API_KEY");
+
+    // Delete: idempotent, row reports absence.
+    for _ in 0..2 {
+        let (status, _, value) = call_json(
+            r.clone(),
+            request("DELETE", "/api/keys/OPENROUTER_API_KEY", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["status"]["present"], false);
+        assert_eq!(value["status"]["source"], "none");
+        assert_eq!(value["status"]["masked"], Value::Null);
+    }
+    assert!(read_auth(&dir).get("OPENROUTER_API_KEY").is_none());
+    drop(saved);
+}
+
+// parity: app/api/keys/[id]/route.ts:8-10 (env-owned persisted-but-
+// shadowed) + src/server/keys.ts:161-169 (live value is the env's)
+#[tokio::test]
+async fn keys_env_shadowed_persists_file_value() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let saved = SavedEnv::take(&["BRAVE_API_KEY", "LH_IGNORE_ENV_KEYS"]);
+    std::env::set_var("BRAVE_API_KEY", "env-brave-value-9999");
+    let (app, dir) = app_with(vec![]).await;
+    let r = browser_router(&app);
+
+    let (status, _, value) = call_json(
+        r.clone(),
+        request(
+            "PUT",
+            "/api/keys/BRAVE_API_KEY",
+            Some(json!({ "value": "brave-file-value-123456" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["status"]["source"], "env");
+    assert_eq!(value["status"]["shadowedByEnv"], true);
+    assert_eq!(value["status"]["present"], true);
+    assert_eq!(value["status"]["masked"], "…9999 (20 chars)", "live value is the env's");
+    // …but the file value persisted for when the env goes away.
+    assert_eq!(read_auth(&dir)["BRAVE_API_KEY"], "brave-file-value-123456");
+
+    // Delete removes the file copy; the env copy stays live.
+    let (status, _, value) = call_json(
+        r,
+        request("DELETE", "/api/keys/BRAVE_API_KEY", None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["status"]["present"], true);
+    assert_eq!(value["status"]["source"], "env");
+    assert_eq!(value["status"]["shadowedByEnv"], false);
+    assert!(read_auth(&dir).get("BRAVE_API_KEY").is_none());
+    drop(saved);
+}
+
+// parity: app/api/models/route.ts + src/server/model-catalog.ts
+// (modelCatalogHttp DTO, catalogProviders, defaults/rolePins/slots;
+// POST outcome shape)
+#[tokio::test]
+async fn models_catalog_dto_and_refresh() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let saved = SavedEnv::take(&["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LH_IGNORE_ENV_KEYS"]);
+    let (app, dir) = app_with(vec![]).await;
+    write_auth(&dir, json!({ "ANTHROPIC_API_KEY": "anthropic-test-key-1" }));
+    let r = browser_router(&app);
+
+    let (status, headers, catalog) =
+        call_json(r.clone(), request("GET", "/api/models", None)).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    assert_eq!(headers["cache-control"], "no-store");
+    let models = catalog["models"].as_array().unwrap();
+    assert!(!models.is_empty());
+    assert!(models.iter().all(|m| m["provider"] == "anthropic"), "{catalog}");
+    let pairs: Vec<(String, String)> = models
+        .iter()
+        .map(|m| (m["provider"].as_str().unwrap().into(), m["id"].as_str().unwrap().into()))
+        .collect();
+    let mut sorted_pairs = pairs.clone();
+    sorted_pairs.sort();
+    assert_eq!(pairs, sorted_pairs, "models sorted by provider then id");
+    let fable = models.iter().find(|m| m["id"] == "claude-fable-5").expect("catalog carries the pin");
+    assert!(fable["supportedLevels"].as_array().is_some_and(|l| l.iter().any(|v| v == "minimal")));
+    assert!(fable["cost"].is_object(), "builtin models carry cost: {fable}");
+    assert!(fable["cost"]["input"].is_number());
+    assert!(fable["contextWindow"].is_number());
+    assert!(fable["maxTokens"].is_number());
+    assert!(fable["input"].as_array().is_some());
+
+    assert_eq!(catalog["defaults"], Value::Null);
+    assert_eq!(
+        catalog["slots"],
+        json!({ "strong": null, "cheap": null, "vision": null })
+    );
+    for role in ["researcher", "demoBuilder", "visualMaker", "extractor", "auditor", "sideQuestion"] {
+        assert_eq!(catalog["rolePins"][role], Value::Null, "{role}");
+    }
+    let providers = catalog["providers"].as_array().unwrap();
+    let anthropic = providers.iter().find(|p| p["id"] == "anthropic").unwrap();
+    assert_eq!(anthropic["keyPresent"], true);
+    assert_eq!(anthropic["envVar"], "ANTHROPIC_API_KEY");
+    let openai = providers.iter().find(|p| p["id"] == "openai").unwrap();
+    assert_eq!(openai["keyPresent"], false);
+
+    // POST refresh: outcome + catalog, content unchanged (static
+    // builtin catalog re-listed).
+    let (status, headers, refreshed) =
+        call_json(r.clone(), request("POST", "/api/models", None)).await;
+    assert_eq!(status, StatusCode::OK, "{refreshed}");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(refreshed["outcome"], "unchanged");
+    assert_eq!(
+        refreshed["catalog"]["models"].as_array().unwrap().len(),
+        models.len()
+    );
+
+    // Pinning the strong slot surfaces in defaults/slots/rolePins.
+    let (status, _, _) = call_json(
+        r.clone(),
+        request(
+            "PUT",
+            "/api/settings/models",
+            Some(json!({ "strong": { "model": { "provider": "anthropic", "id": "claude-fable-5" }, "thinkingLevel": "high" } })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, catalog) = call_json(r, request("GET", "/api/models", None)).await;
+    assert_eq!(
+        catalog["defaults"],
+        json!({ "model": { "provider": "anthropic", "id": "claude-fable-5" }, "thinkingLevel": "high" })
+    );
+    assert_eq!(catalog["slots"]["strong"]["model"]["id"], "claude-fable-5");
+    assert_eq!(catalog["rolePins"]["sideQuestion"]["model"]["id"], "claude-fable-5");
+    assert_eq!(catalog["rolePins"]["researcher"], Value::Null);
+    drop(saved);
+}
+
+// parity: app/api/search/route.ts + src/server/search.ts:281-287
+#[tokio::test]
+async fn search_status_flows() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let saved = SavedEnv::take(&[
+        "TAVILY_API_KEY",
+        "BRAVE_API_KEY",
+        "EXA_API_KEY",
+        "FIRECRAWL_API_KEY",
+        "OLLAMA_API_KEY",
+        "LH_IGNORE_ENV_KEYS",
+    ]);
+    let (app, dir) = app_with(vec![]).await;
+    let r = browser_router(&app);
+
+    let (status, _, value) = call_json(r.clone(), request("GET", "/api/search", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        value,
+        json!({
+            "available": false,
+            "engine": null,
+            "reason": "no search engine configured — set a Tavily, Brave, Exa, Firecrawl, or Ollama search API key"
+        })
+    );
+
+    write_auth(&dir, json!({ "TAVILY_API_KEY": "tvly-test-key" }));
+    let (_, _, value) = call_json(r.clone(), request("GET", "/api/search", None)).await;
+    assert_eq!(
+        value,
+        json!({ "available": true, "engine": "tavily", "reason": "search engine: tavily (auto)" })
+    );
+
+    // Pinned but keyless: honestly unavailable, never a fallback.
+    let (status, _, _) = call_json(
+        r.clone(),
+        request("PUT", "/api/settings/agent", Some(json!({ "search": { "engine": "exa" } }))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, value) = call_json(r, request("GET", "/api/search", None)).await;
+    assert_eq!(
+        value,
+        json!({
+            "available": false,
+            "engine": null,
+            "reason": "search engine is set to \"exa\" but its API key is missing — set the EXA_API_KEY key"
+        })
+    );
+    drop(saved);
+}
+
+/// A local stub OpenAI-compatible `/models` endpoint.
+fn stub_models_server(body: String) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || loop {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let body = body.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        });
+    });
+    port
+}
+
+// parity: app/api/custom-provider/route.ts →
+// src/server/custom-provider-http.ts (etag gate, discovery, pins,
+// disconnect, 64 KiB bound) + custom-provider.ts discoverModels
+#[tokio::test]
+async fn custom_provider_discover_pins_and_disconnect() {
+    let port = stub_models_server(
+        r#"{"data":[{"id":"stub-model-2"},{"id":"stub-model-1","image":true,"reasoning":true,"context_length":64000}]}"#
+            .to_string(),
+    );
+    let base_url = format!("http://127.0.0.1:{port}/v1");
+    let (app, _dir) = app_with(vec![]).await;
+    let r = browser_router(&app);
+    let cp_headers = |etag: Option<&str>| -> Vec<(String, String)> {
+        let mut headers = vec![
+            ("host".to_string(), "localhost".to_string()),
+            ("origin".to_string(), "http://localhost".to_string()),
+            ("content-type".to_string(), "application/json".to_string()),
+        ];
+        if let Some(etag) = etag {
+            headers.push(("if-match".to_string(), etag.to_string()));
+        }
+        headers
+    };
+    let raw = |method: &str,
+               headers: &[(String, String)],
+               bytes: Vec<u8>|
+     -> Request<Body> {
+        let pairs: Vec<(&str, &str)> =
+            headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        raw_request(method, "http://localhost/api/custom-provider", &pairs, bytes)
+    };
+
+    let (status, headers, value) =
+        call_json(r.clone(), request("GET", "/api/custom-provider", None)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(headers["cache-control"], "no-store");
+    let etag = headers["etag"].to_str().unwrap().to_string();
+    assert_eq!(
+        value,
+        json!({
+            "baseUrl": "",
+            "authMode": "keyless",
+            "models": [],
+            "overrides": {},
+            "manualModels": [],
+            "keyPresent": false,
+            "keySource": "none",
+            "keyReuseRequired": false
+        })
+    );
+
+    // Trusted-origin law: headerless non-browser mutation refuses.
+    let (status, _, value) = call_json(
+        r.clone(),
+        request(
+            "POST",
+            "/api/custom-provider",
+            Some(json!({ "baseUrl": base_url, "authMode": "keyless" })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        value,
+        json!({ "error": "Custom configuration requires a trusted same-origin request." })
+    );
+
+    // Stale/missing revision refuses before any discovery.
+    let body = serde_json::to_vec(&json!({ "baseUrl": base_url, "authMode": "keyless" })).unwrap();
+    let (status, _, value) =
+        call_json(r.clone(), raw("POST", &cp_headers(None), body.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        value,
+        json!({ "error": "Custom configuration or credentials changed. Reload configuration and retry." })
+    );
+
+    // Connect: discovery against the stub returns its models, sorted.
+    let (status, headers, value) =
+        call_json(r.clone(), raw("POST", &cp_headers(Some(&etag)), body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value,
+        json!({
+            "ok": true,
+            // TS detectImage reads modality lists only — a bare
+            // `image: true` in the stub row is not a signal.
+            "models": [
+                { "id": "stub-model-1", "reasoning": true, "context": 64000 },
+                { "id": "stub-model-2" }
+            ]
+        })
+    );
+    let etag2 = headers["etag"].to_str().unwrap().to_string();
+    assert_ne!(etag, etag2, "connect rotated the revision");
+
+    let (_, _, value) = call_json(r.clone(), request("GET", "/api/custom-provider", None)).await;
+    assert_eq!(value["baseUrl"], base_url);
+    assert_eq!(value["authMode"], "keyless");
+    assert_eq!(value["models"].as_array().unwrap().len(), 2);
+    assert_eq!(value["keyPresent"], false);
+    assert_eq!(value["keySource"], "none");
+
+    // Pins: replace-whole, pruned to live model ids.
+    let pins = serde_json::to_vec(&json!({
+        "overrides": {
+            "stub-model-1": { "context": 32768, "reasoning": true },
+            "ghost-model": { "context": 1000 }
+        }
+    }))
+    .unwrap();
+    let (status, _, value) =
+        call_json(r.clone(), raw("PATCH", &cp_headers(Some(&etag2)), pins)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(
+        value,
+        json!({ "ok": true, "overrides": { "stub-model-1": { "context": 32768, "reasoning": true } } })
+    );
+
+    let (_, headers, _) = call_json(r.clone(), request("GET", "/api/custom-provider", None)).await;
+    let etag3 = headers["etag"].to_str().unwrap().to_string();
+    let bad_pin = serde_json::to_vec(&json!({
+        "overrides": { "stub-model-1": { "context": 0 } }
+    }))
+    .unwrap();
+    let (status, _, value) =
+        call_json(r.clone(), raw("PATCH", &cp_headers(Some(&etag3)), bad_pin)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        value,
+        json!({ "error": "context for stub-model-1 must be a whole number of tokens at least 1" })
+    );
+
+    // 64 KiB body bound (before any revision law).
+    let oversize = serde_json::to_vec(&json!({ "data": "a".repeat(70_000) })).unwrap();
+    let (status, _, value) =
+        call_json(r.clone(), raw("POST", &cp_headers(Some(&etag3)), oversize)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(value, json!({ "error": "Configuration body exceeds 64 KiB." }));
+
+    // Disconnect restores the unconfigured view.
+    let (status, headers, value) =
+        call_json(r.clone(), raw("DELETE", &cp_headers(Some(&etag3)), vec![])).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value, json!({ "ok": true }));
+    let _ = headers;
+    let (_, _, value) = call_json(r, request("GET", "/api/custom-provider", None)).await;
+    assert_eq!(value["baseUrl"], "");
+    assert_eq!(value["authMode"], "keyless");
+    assert_eq!(value["models"], json!([]));
+}
+
+// parity: app/api/claude-code/route.ts + src/server/claude-code.ts
+// (intent headers, disabled gate, installation shape)
+#[tokio::test]
+async fn claude_code_status_gating() {
+    let (app, _dir) = app_with(vec![]).await;
+    let r = browser_router(&app);
+    let intent_headers: &[(&str, &str)] = &[
+        ("host", "localhost"),
+        ("origin", "http://localhost"),
+        ("x-learnharness-claude-code", "1"),
+    ];
+
+    // Missing intent headers refuse.
+    let (status, headers, value) =
+        call_json(r.clone(), request("GET", "/api/claude-code", None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        value,
+        json!({ "error": "Claude Code checks require a same-origin LearnHarness request." })
+    );
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+
+    // Intent present but the opt-in is off.
+    let (status, _, value) = call_json(
+        r.clone(),
+        raw_request("GET", "http://localhost/api/claude-code", intent_headers, vec![]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(value, json!({ "error": "Claude Code is disabled." }));
+
+    // Opt in, then the installation shape (no version pin: whatever
+    // binary presence this machine has).
+    let (status, _, _) = call_json(
+        r.clone(),
+        request(
+            "PUT",
+            "/api/settings/claudeCode",
+            Some(json!({ "enabled": true })),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, headers, value) = call_json(
+        r,
+        raw_request("GET", "http://localhost/api/claude-code", intent_headers, vec![]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(value["minimumVersion"], "2.1.259");
+    let state = value["state"].as_str().unwrap();
+    assert!(
+        ["not-found", "meets-minimum", "update-required", "version-unchecked"].contains(&state),
+        "{value}"
+    );
+    if state == "not-found" || state == "version-unchecked" {
+        assert_eq!(value["version"], Value::Null);
+    } else {
+        assert!(value["version"].as_str().is_some_and(|v| v
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))));
+    }
 }

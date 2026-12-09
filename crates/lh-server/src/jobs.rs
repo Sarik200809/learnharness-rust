@@ -3991,7 +3991,8 @@ async fn pump(app: &App, chat_id: &str) {
 }
 
 /// Lazy stale-job sweep (jobs.ts:779-815), 30s-throttled and
-/// liveness-gated. Plugin orphans are a no-op branch this wave.
+/// liveness-gated. Plugin orphans recover through the canonical
+/// task read (P2a, see the plugin branch below).
 pub(crate) fn recover_stale_jobs(app: &App) {
     let now = now_ms();
     {
@@ -4026,7 +4027,13 @@ pub(crate) fn recover_stale_jobs(app: &App) {
                 spawn_pump(app, job.chat_id());
             } else if job.status() == "running" && job.result().is_none() {
                 if job.kind() == "plugin" {
-                    continue; // plugin recovery seam: not ported this wave
+                    // Plugin recovery (P2a): read the canonical task,
+                    // restore or failure-notice — never respawn, prepare
+                    // or format. TS: recoverPluginBackgroundJob
+                    // (plugin-background-tools.ts:196-228), wired via
+                    // setPluginJobRecovery (plugins.ts:91-95).
+                    crate::plugin_host::recover_plugin_background_job(app, &job);
+                    continue;
                 }
                 app.job_update(
                     job.id(),

@@ -668,8 +668,12 @@ async fn learning_and_inference_facades_and_agents_stub() {
         .unwrap()
         .clone()
         .expect("agents captured");
-    let err = agents.create(json!({"id": "x"})).expect_err("stub refuses");
-    assert!(err.contains("not available in this build"), "{err}");
+    // P2a replaced the P1b stub with the real agents service: an
+    // unknown definition refuses with the TS wording.
+    let err = agents
+        .create("missing-def")
+        .expect_err("unknown definition");
+    assert_eq!(err, "Plugin agent definition unavailable: missing-def");
 }
 
 // parity: agent/plugin-workers.ts acceptance-first start + submit +

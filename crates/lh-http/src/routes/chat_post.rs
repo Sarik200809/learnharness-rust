@@ -3,13 +3,13 @@
 //! (`src/server/chat-handler.ts:201-224`) + `parseChatInput`
 //! (`src/core/input-events.ts:222-288`).
 //!
-//! DEV-H1 (deferred to the `handle_chat_input` P0 + TurnLog batch, H4):
-//! - the sibling-answer case (answering one of several pending
-//!   questions leaves the turn open) answers `{ok:true}` here instead
-//!   of the SSE `settledTurnResponse` terminal;
-//! - the remaining input kinds (continue/thinking/next/retry-question/
-//!   plugin-*) refuse with the parse layer's `unknown input type: …`
-//!   wording (400) until they have dispatchers.
+//! H4: dispatch goes through `App::handle_chat_input`; the
+//! sibling-answer case (answering one of several pending questions
+//! leaves the turn open, chat-handler.ts:565-573) answers the SSE
+//! `settledTurnResponse` terminal instead of `{ok:true}`. The
+//! remaining input kinds (continue/thinking/next/retry-question/
+//! plugin-*) still refuse with the parse layer's
+//! `unknown input type: …` wording (400) until they have dispatchers.
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -21,8 +21,11 @@ use lh_core::submission_images::{
 };
 use serde_json::{json, Map, Value};
 
+use lh_server::{ChatInput, ChatInputOutcome};
+
 use crate::body::parse_json_body_strict;
 use crate::error::{err, from_app_error};
+use crate::routes::chats::settled_turn_response;
 use crate::HttpState;
 
 /// JS `String(value)` for the `unknown input type` message
@@ -158,7 +161,7 @@ pub async fn post_chat(State(state): State<HttpState>, body: Bytes) -> Response 
         .cloned()
         .unwrap_or_default();
     let type_str = input_obj.get("type").and_then(Value::as_str);
-    let dispatch: Result<(), lh_server::AppError> = match type_str {
+    let dispatch: Result<ChatInput, lh_server::AppError> = match type_str {
         Some("text") => {
             // Images parse before the text law (input-events.ts:242-248).
             let mut images: Vec<ImageContent> = Vec::new();
@@ -173,17 +176,10 @@ pub async fn post_chat(State(state): State<HttpState>, body: Bytes) -> Response 
             let has_images = !images.is_empty();
             let text = input_obj.get("text").and_then(Value::as_str);
             match text {
-                Some(text) if !text.trim().is_empty() || has_images => {
-                    let text = text.to_string();
-                    if has_images {
-                        state
-                            .app
-                            .send_message_with_images(&chat_id, text, images)
-                            .await
-                    } else {
-                        state.app.send_message(&chat_id, text).await
-                    }
-                }
+                Some(text) if !text.trim().is_empty() || has_images => Ok(ChatInput::Text {
+                    text: text.to_string(),
+                    images,
+                }),
                 _ => {
                     return err(
                         StatusCode::BAD_REQUEST,
@@ -234,20 +230,13 @@ pub async fn post_chat(State(state): State<HttpState>, body: Bytes) -> Response 
                     "Image-bearing submissions require an exact occurrence",
                 );
             }
-            let answer = parse_question_answer(&answer_value);
-            if channels.is_empty() {
-                state
-                    .app
-                    .answer_question(&chat_id, &tool_call_id, answer)
-                    .await
-            } else {
-                state
-                    .app
-                    .answer_question_with_images(&chat_id, &tool_call_id, answer, channels)
-                    .await
-            }
+            Ok(ChatInput::Answer {
+                tool_call_id,
+                answer: parse_question_answer(&answer_value),
+                images: channels,
+            })
         }
-        Some("retry") => state.app.retry(&chat_id).await,
+        Some("retry") => Ok(ChatInput::Retry),
         _ => {
             return err(
                 StatusCode::BAD_REQUEST,
@@ -255,8 +244,18 @@ pub async fn post_chat(State(state): State<HttpState>, body: Bytes) -> Response 
             )
         }
     };
-    match dispatch {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
+    let input = match dispatch {
+        Ok(input) => input,
+        Err(e) => return from_app_error(&e, "Unknown chat"),
+    };
+    // Started → ack `{ok:true}` (chat-handler.ts:987); the sibling
+    // no-turn case → the settled terminal with NO chat-scoped
+    // failure notice (`settledTurnResponse()`, :573).
+    match state.app.handle_chat_input(&chat_id, input).await {
+        Ok(ChatInputOutcome::Started) => {
+            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+        }
+        Ok(ChatInputOutcome::SettledNoTurn) => settled_turn_response(None),
         Err(e) => from_app_error(&e, "Unknown chat"),
     }
 }

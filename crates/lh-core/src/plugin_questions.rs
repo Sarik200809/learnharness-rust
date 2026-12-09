@@ -785,7 +785,10 @@ pub fn read_plugin_problem_submission(value: &Value) -> Option<PluginProblemSubm
         contract_version: safe_nonneg_int(value.get("contractVersion")?).unwrap_or(0),
         submission: value.get("submission").cloned().unwrap_or(Value::Null),
         thinking: value["thinking"].as_str().unwrap_or_default().to_string(),
-        submitted_at: value["submittedAt"].as_str().unwrap_or_default().to_string(),
+        submitted_at: value["submittedAt"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
         images,
     })
 }
@@ -909,15 +912,12 @@ pub fn plugin_problem_for_call(
         if result.get("role").and_then(Value::as_str) == Some("toolResult")
             && result.get("toolCallId").and_then(Value::as_str)
                 == Some(occurrence.tool_call_id.as_str())
-            && result.get("toolName").and_then(Value::as_str)
-                == Some(occurrence.tool_name.as_str())
+            && result.get("toolName").and_then(Value::as_str) == Some(occurrence.tool_name.as_str())
         {
             if result.get("isError") == Some(&Value::Bool(true)) {
                 return None;
             }
-            let snapshot = result
-                .get("details")
-                .and_then(|d| d.get("pluginProblem"))?;
+            let snapshot = result.get("details").and_then(|d| d.get("pluginProblem"))?;
             return read_plugin_problem_snapshot(snapshot);
         }
     }
@@ -997,6 +997,893 @@ pub fn read_plugin_question_answer(
             .and_then(Value::as_str)
             .map(str::to_string),
     })
+}
+
+// ─── schema preparation & checking (P2a additive) ───────────────────────────
+// parity: learnharness/src/core/plugin-questions.ts:247-327
+// (preparePluginQuestionSchema) and :383-385 (schemaAccepts over
+// checkPluginSchema, plugin-validation.ts:76-84). The TS compile step
+// (TypeBox→AJV) is approximated by the JSON-Schema subset validator
+// below; `lh-agent` adds the malformed-known-keyword shape check
+// (`validatePluginSchema`, plugin-validation.ts:30-69) at register
+// sites. Ignored-by-design keywords are listed at
+// `validate_against_schema`.
+
+/// The TypeBox builtin formats a prepared question schema may name.
+/// TS: `builtinFormats` (`plugin-questions.ts:251-260`).
+pub const BUILTIN_SCHEMA_FORMATS: [&str; 21] = [
+    "date-time",
+    "date",
+    "duration",
+    "email",
+    "hostname",
+    "idn-email",
+    "idn-hostname",
+    "ipv4",
+    "ipv6",
+    "iri-reference",
+    "iri",
+    "json-pointer-uri-fragment",
+    "json-pointer",
+    "regex",
+    "relative-json-pointer",
+    "time",
+    "uri-reference",
+    "uri-template",
+    "uri",
+    "url",
+    "uuid",
+];
+
+const SCHEMA_MAPS: [&str; 5] = [
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+const SCHEMA_LISTS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
+const SCHEMA_CHILDREN: [&str; 11] = [
+    "additionalProperties",
+    "additionalItems",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "contains",
+    "propertyNames",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contentSchema",
+];
+const JSON_SCHEMA_TYPES: [&str; 7] = [
+    "object", "array", "boolean", "integer", "number", "null", "string",
+];
+const FORBIDDEN_SCHEMA_KEYS: [&str; 6] = [
+    "$id",
+    "$anchor",
+    "$dynamicAnchor",
+    "$dynamicRef",
+    "$recursiveAnchor",
+    "$recursiveRef",
+];
+
+fn escape_pointer_segment(seg: &str) -> String {
+    seg.replace('~', "~0").replace('/', "~1")
+}
+
+/// Percent-decode a URI fragment (TS `decodeURIComponent`, :284):
+/// malformed escapes or non-UTF-8 results refuse.
+fn percent_decode(s: &str) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = |at: usize| -> Result<u8, String> {
+                let pair = bytes
+                    .get(at..at + 2)
+                    .ok_or_else(|| "Malformed plugin question schema reference".to_string())?;
+                let hi = char::from(pair[0]).to_digit(16);
+                let lo = char::from(pair[1]).to_digit(16);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => Ok((h * 16 + l) as u8),
+                    _ => Err("Malformed plugin question schema reference".to_string()),
+                }
+            };
+            out.push(hex(i + 1)?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Malformed plugin question schema reference".to_string())
+}
+
+/// TS `pointerTarget` (`plugin-questions.ts:281-296`), returning the
+/// canonical (escaped-segment) JSON Pointer of the target.
+fn schema_pointer_target(root: &Value, reference: &Value) -> Result<String, String> {
+    let Some(reference) = reference.as_str() else {
+        return Err(
+            "Plugin question schemas require self-contained local JSON Pointer references"
+                .to_string(),
+        );
+    };
+    if !reference.starts_with('#') {
+        return Err(
+            "Plugin question schemas require self-contained local JSON Pointer references"
+                .to_string(),
+        );
+    }
+    let path = percent_decode(&reference[1..])?;
+    if path.is_empty() {
+        return Ok(String::new());
+    }
+    if !path.starts_with('/') {
+        return Err("Plugin question schema anchors are not supported".to_string());
+    }
+    let mut current = root;
+    let mut canonical = String::new();
+    for part in path[1..].split('/') {
+        // `~` must be followed by 0 or 1.
+        let mut chars = part.chars();
+        while let Some(c) = chars.next() {
+            if c == '~' && !matches!(chars.next(), Some('0') | Some('1')) {
+                return Err("Malformed plugin question JSON Pointer".to_string());
+            }
+        }
+        let key = part.replace("~1", "/").replace("~0", "~");
+        let next = match current {
+            Value::Object(map) => map.get(&key),
+            Value::Array(items) => key
+                .parse::<usize>()
+                .ok()
+                .filter(|i| key == i.to_string())
+                .and_then(|i| items.get(i)),
+            _ => None,
+        };
+        let Some(next) = next else {
+            return Err("Unresolved plugin question schema reference".to_string());
+        };
+        canonical.push('/');
+        canonical.push_str(&escape_pointer_segment(&key));
+        current = next;
+    }
+    if !current.is_object() && !current.is_boolean() {
+        return Err("Plugin question schema reference must target a schema".to_string());
+    }
+    Ok(canonical)
+}
+
+/// TS `walkSchema` (`plugin-questions.ts:262-280`): collect every
+/// schema node with its JSON Pointer, validating map/list shapes.
+fn collect_schema_nodes<'a>(
+    value: &'a Value,
+    pointer: &str,
+    nodes: &mut Vec<(&'a Value, String)>,
+) -> Result<(), String> {
+    if value.is_boolean() {
+        return Ok(());
+    }
+    let Some(obj) = value.as_object() else {
+        return Err("Plugin question schema must be a JSON schema".to_string());
+    };
+    nodes.push((value, pointer.to_string()));
+    for (key, child) in obj {
+        let child_pointer = format!("{pointer}/{}", escape_pointer_segment(key));
+        if SCHEMA_MAPS.contains(&key.as_str()) || key == "dependencies" {
+            let Some(map) = child.as_object() else {
+                return Err("Malformed plugin question schema map".to_string());
+            };
+            for (name, entry) in map {
+                if key == "dependencies"
+                    && entry
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_string))
+                {
+                    continue;
+                }
+                collect_schema_nodes(
+                    entry,
+                    &format!("{child_pointer}/{}", escape_pointer_segment(name)),
+                    nodes,
+                )?;
+            }
+        } else if SCHEMA_LISTS.contains(&key.as_str()) || (key == "items" && child.is_array()) {
+            let Some(list) = child.as_array() else {
+                return Err("Malformed plugin question schema list".to_string());
+            };
+            for (i, entry) in list.iter().enumerate() {
+                collect_schema_nodes(entry, &format!("{child_pointer}/{i}"), nodes)?;
+            }
+        } else if SCHEMA_CHILDREN.contains(&key.as_str()) || key == "items" {
+            collect_schema_nodes(child, &child_pointer, nodes)?;
+        }
+    }
+    Ok(())
+}
+
+fn finite_json(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Number(n) => {
+            if n.as_f64().is_some_and(|f| f.is_finite()) {
+                Ok(())
+            } else {
+                Err("Plugin question data must be finite JSON".to_string())
+            }
+        }
+        Value::Array(items) => items.iter().try_for_each(finite_json),
+        Value::Object(map) => map.values().try_for_each(finite_json),
+        _ => Ok(()),
+    }
+}
+
+/// TS `preparePluginQuestionSchema` (`plugin-questions.ts:299-327`):
+/// the exact persistable representation of a question/problem schema —
+/// finite JSON, schema-position walk, forbidden `$id`/`$anchor`/…
+/// keys refused, JSON types and builtin formats only, and every local
+/// `$ref` must resolve to a schema position in the same document.
+/// The TS `preparePluginSchema` compile tail is approximated: the
+/// register sites run `lh-agent`'s malformed-keyword shape check.
+pub fn prepare_plugin_question_schema(schema: &Value) -> Result<Value, String> {
+    finite_json(schema)?;
+    let mut nodes: Vec<(&Value, String)> = Vec::new();
+    collect_schema_nodes(schema, "", &mut nodes)?;
+    let pointers: std::collections::HashSet<&str> = nodes.iter().map(|(_, p)| p.as_str()).collect();
+    for (node, _) in &nodes {
+        let obj = node.as_object().unwrap();
+        for forbidden in FORBIDDEN_SCHEMA_KEYS {
+            if obj.contains_key(forbidden) {
+                return Err(format!(
+                    "Plugin question schema does not support {forbidden}"
+                ));
+            }
+        }
+        if let Some(ty) = obj.get("type") {
+            let types: Vec<&Value> = match ty {
+                Value::Array(items) => items.iter().collect(),
+                other => vec![other],
+            };
+            if types.is_empty()
+                || types
+                    .iter()
+                    .any(|t| !t.as_str().is_some_and(|s| JSON_SCHEMA_TYPES.contains(&s)))
+            {
+                return Err("Plugin question schemas support JSON types only".to_string());
+            }
+        }
+        if let Some(format) = obj.get("format") {
+            if !format
+                .as_str()
+                .is_some_and(|f| BUILTIN_SCHEMA_FORMATS.contains(&f))
+            {
+                return Err("Unsupported plugin question schema format".to_string());
+            }
+        }
+        if let Some(reference) = obj.get("$ref") {
+            let target = schema_pointer_target(schema, reference)?;
+            if !pointers.contains(target.as_str()) {
+                return Err("Plugin question references must target schema positions".to_string());
+            }
+        }
+    }
+    Ok(schema.clone())
+}
+
+/// Rebase every schema-position `$ref` in `schema` from `#…` to
+/// `#/properties/payload…` (TS `buildParameters`,
+/// `plugin-questions.ts:365-369`): the prepared schema becomes the
+/// `payload` subschema of the host-built parameter wrapper, so its
+/// self-references must address the wrapper document.
+pub fn rebase_schema_refs_for_payload(schema: &Value) -> Value {
+    fn walk(value: &mut Value) {
+        if let Value::Object(obj) = value {
+            if let Some(Value::String(reference)) = obj.get_mut("$ref") {
+                if let Some(rest) = reference.strip_prefix('#') {
+                    *reference = format!("#/properties/payload{rest}");
+                }
+            }
+            for (key, child) in obj.iter_mut() {
+                if SCHEMA_MAPS.contains(&key.as_str()) || key == "dependencies" {
+                    if let Value::Object(map) = child {
+                        for entry in map.values_mut() {
+                            walk(entry);
+                        }
+                    }
+                } else if SCHEMA_LISTS.contains(&key.as_str())
+                    || (key == "items" && child.is_array())
+                {
+                    if let Value::Array(list) = child {
+                        for entry in list.iter_mut() {
+                            walk(entry);
+                        }
+                    }
+                } else if SCHEMA_CHILDREN.contains(&key.as_str()) || key == "items" {
+                    walk(child);
+                }
+            }
+        } else if let Value::Array(_) = value {
+            // Not a schema position (tuple items ride `items` inside an
+            // object node); element schemas are visited by the parent.
+        }
+    }
+    let mut out = schema.clone();
+    walk(&mut out);
+    out
+}
+
+// ─── JSON-Schema subset validator ───────────────────────────────────────────
+
+fn schema_type_matches(value: &Value, ty: &str) -> bool {
+    match ty {
+        "string" => value.is_string(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "number" => value.is_number(),
+        "integer" => value
+            .as_f64()
+            .is_some_and(|f| f.is_finite() && f.fract() == 0.0),
+        _ => true,
+    }
+}
+
+fn resolve_local_ref<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
+    let path = percent_decode(reference.strip_prefix('#')?).ok()?;
+    if path.is_empty() {
+        return Some(root);
+    }
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut current = root;
+    for part in path[1..].split('/') {
+        let key = part.replace("~1", "/").replace("~0", "~");
+        current = match current {
+            Value::Object(map) => map.get(&key)?,
+            Value::Array(items) => items.get(key.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn hostname_ok(s: &str) -> bool {
+    let s = s.strip_suffix('.').unwrap_or(s);
+    if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    s.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+fn email_ok(s: &str) -> bool {
+    let mut parts = s.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !local.is_empty()
+        && local.len() <= 64
+        && !local.chars().any(|c| c.is_whitespace() || c.is_control())
+        && hostname_ok(domain)
+}
+
+fn uuid_ok(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn time_ok(s: &str) -> bool {
+    // HH:MM:SS[.frac][Z|±HH:MM|±HHMM]
+    let main = s.split(['Z', 'z', '+', '-']).next().unwrap_or(s);
+    let mut parts = main.split(':');
+    let (Some(h), Some(m), Some(sec), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let sec_digits = sec.split('.').next().unwrap_or(sec);
+    let digits = |t: &str, len: usize| t.len() == len && t.bytes().all(|b| b.is_ascii_digit());
+    digits(h, 2)
+        && digits(m, 2)
+        && digits(sec_digits, 2)
+        && h.parse::<u32>().is_ok_and(|v| v <= 23)
+        && m.parse::<u32>().is_ok_and(|v| v <= 59)
+        && sec_digits.parse::<u32>().is_ok_and(|v| v <= 60)
+}
+
+fn duration_ok(s: &str) -> bool {
+    // ISO 8601 duration subset: P[nY][nM][nW][nD][T[nH][nM][n(.f)S]].
+    let Some(rest) = s.strip_prefix('P') else {
+        return false;
+    };
+    let (date, time) = match rest.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (rest, None),
+    };
+    let scan = |part: &str, units: &[char]| -> Option<usize> {
+        let bytes = part.as_bytes();
+        let mut i = 0;
+        let mut any = false;
+        while i < bytes.len() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if i == start || i >= bytes.len() || !units.contains(&(bytes[i] as char)) {
+                return None;
+            }
+            any = true;
+            i += 1;
+        }
+        if part.is_empty() {
+            Some(0)
+        } else if any {
+            Some(i)
+        } else {
+            None
+        }
+    };
+    let mut ok = scan(date, &['Y', 'M', 'W', 'D']).is_some();
+    if let Some(time) = time {
+        ok = ok && scan(time, &['H', 'M', 'S']).is_some() && !time.is_empty();
+        ok = ok && (date.is_empty() || scan(date, &['Y', 'M', 'W', 'D']).is_some());
+    }
+    ok && (!date.is_empty() || time.is_some_and(|t| !t.is_empty()))
+}
+
+fn relative_json_pointer_ok(s: &str) -> bool {
+    let digits: usize = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || (digits > 1 && s.starts_with('0')) {
+        return false;
+    }
+    let rest = &s[digits..];
+    rest.is_empty() || rest == "#" || rest.starts_with('/')
+}
+
+fn format_ok(format: &str, value: &str) -> bool {
+    match format {
+        "uuid" => uuid_ok(value),
+        "ipv4" => value
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.to_string() == value),
+        "ipv6" => value.parse::<std::net::Ipv6Addr>().is_ok(),
+        "email" | "idn-email" => email_ok(value),
+        "hostname" | "idn-hostname" => hostname_ok(value),
+        "date" => value.len() == 10 && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok(),
+        "date-time" => {
+            chrono::DateTime::parse_from_rfc3339(value).is_ok()
+                || chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
+        }
+        "time" => time_ok(value),
+        "duration" => duration_ok(value),
+        "uri-reference" | "iri-reference" => {
+            !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        }
+        "uri" | "url" | "iri" => {
+            let valid_scheme = value.split(':').next().is_some_and(|scheme| {
+                !scheme.is_empty()
+                    && scheme
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                    && scheme
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            });
+            valid_scheme && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        }
+        "uri-template" => {
+            let mut depth = 0i32;
+            for c in value.chars() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        if c.is_whitespace() {
+                            return false;
+                        }
+                    }
+                }
+            }
+            depth == 0
+        }
+        "json-pointer" => value.is_empty() || value.starts_with('/'),
+        "json-pointer-uri-fragment" => value == "#" || value.starts_with("#/"),
+        "relative-json-pointer" => relative_json_pointer_ok(value),
+        "regex" => regex::Regex::new(value).is_ok(),
+        _ => true,
+    }
+}
+
+fn validate_at(
+    root: &Value,
+    schema: &Value,
+    value: &Value,
+    path: &str,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 1000 {
+        return Err(format!("{path}: schema validation too deep"));
+    }
+    match schema {
+        Value::Bool(true) => return Ok(()),
+        Value::Bool(false) => return Err(format!("{path}: rejected by schema")),
+        Value::Object(_) => {}
+        _ => return Err(format!("{path}: schema must be an object")),
+    }
+    let s = schema.as_object().unwrap();
+    if let Some(Value::String(reference)) = s.get("$ref") {
+        let Some(target) = resolve_local_ref(root, reference) else {
+            return Err(format!("{path}: unsupported schema reference"));
+        };
+        validate_at(root, target, value, path, depth + 1)?;
+    }
+    if let Some(c) = s.get("const") {
+        if value != c {
+            return Err(format!("{path}: must equal {c}"));
+        }
+    }
+    if let Some(Value::Array(options)) = s.get("enum") {
+        if !options.iter().any(|o| o == value) {
+            return Err(format!("{path}: not an allowed enum value"));
+        }
+    }
+    if let Some(ty) = s.get("type") {
+        let ok = match ty {
+            Value::String(t) => schema_type_matches(value, t),
+            Value::Array(ts) => ts
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|t| schema_type_matches(value, t)),
+            _ => true,
+        };
+        if !ok {
+            return Err(format!("{path}: wrong type"));
+        }
+    }
+    if let Some(Value::Array(subs)) = s.get("allOf") {
+        for sub in subs {
+            validate_at(root, sub, value, path, depth + 1)?;
+        }
+    }
+    if let Some(Value::Array(subs)) = s.get("anyOf") {
+        if !subs
+            .iter()
+            .any(|sub| validate_at(root, sub, value, path, depth + 1).is_ok())
+        {
+            return Err(format!("{path}: matches no anyOf schema"));
+        }
+        return Ok(());
+    }
+    if let Some(Value::Array(subs)) = s.get("oneOf") {
+        let hits = subs
+            .iter()
+            .filter(|sub| validate_at(root, sub, value, path, depth + 1).is_ok())
+            .count();
+        if hits != 1 {
+            return Err(format!("{path}: must match exactly one oneOf schema"));
+        }
+        return Ok(());
+    }
+    if let Some(not) = s.get("not") {
+        if validate_at(root, not, value, path, depth + 1).is_ok() {
+            return Err(format!("{path}: must not match the not schema"));
+        }
+    }
+    if s.contains_key("if") {
+        let cond = validate_at(root, &s["if"], value, path, depth + 1).is_ok();
+        if cond {
+            if let Some(then) = s.get("then") {
+                validate_at(root, then, value, path, depth + 1)?;
+            }
+        } else if let Some(els) = s.get("else") {
+            validate_at(root, els, value, path, depth + 1)?;
+        }
+    }
+    if let Some(n) = value.as_f64() {
+        let exclusive_min = s.get("exclusiveMinimum");
+        let exclusive_max = s.get("exclusiveMaximum");
+        if let Some(min) = s.get("minimum").and_then(Value::as_f64) {
+            let bad = if matches!(exclusive_min, Some(Value::Bool(true))) {
+                n <= min
+            } else {
+                n < min
+            };
+            if bad {
+                return Err(format!("{path}: below minimum"));
+            }
+        }
+        if let Some(max) = s.get("maximum").and_then(Value::as_f64) {
+            let bad = if matches!(exclusive_max, Some(Value::Bool(true))) {
+                n >= max
+            } else {
+                n > max
+            };
+            if bad {
+                return Err(format!("{path}: above maximum"));
+            }
+        }
+        if let Some(min) = exclusive_min.and_then(Value::as_f64) {
+            if n <= min {
+                return Err(format!("{path}: at or below exclusiveMinimum"));
+            }
+        }
+        if let Some(max) = exclusive_max.and_then(Value::as_f64) {
+            if n >= max {
+                return Err(format!("{path}: at or above exclusiveMaximum"));
+            }
+        }
+        if let Some(m) = s.get("multipleOf").and_then(Value::as_f64) {
+            if m > 0.0 {
+                let q = n / m;
+                if (q - q.round()).abs() > 1e-9 {
+                    return Err(format!("{path}: not a multipleOf"));
+                }
+            }
+        }
+    }
+    if let Some(text) = value.as_str() {
+        // Code-point count (AJV counts UTF-16 units; equal off the
+        // astral plane — the core schemas' text is BMP).
+        let len = text.chars().count() as i64;
+        if let Some(min) = s.get("minLength").and_then(Value::as_i64) {
+            if len < min {
+                return Err(format!("{path}: shorter than minLength"));
+            }
+        }
+        if let Some(max) = s.get("maxLength").and_then(Value::as_i64) {
+            if len > max {
+                return Err(format!("{path}: longer than maxLength"));
+            }
+        }
+        if let Some(pattern) = s.get("pattern").and_then(Value::as_str) {
+            let compiled = regex::Regex::new(pattern)
+                .map_err(|_| format!("{path}: invalid schema pattern"))?;
+            if !compiled.is_match(text) {
+                return Err(format!("{path}: does not match pattern"));
+            }
+        }
+        if let Some(format) = s.get("format").and_then(Value::as_str) {
+            if BUILTIN_SCHEMA_FORMATS.contains(&format) && !format_ok(format, text) {
+                return Err(format!("{path}: does not match format {format}"));
+            }
+        }
+    }
+    if let Some(items) = value.as_array() {
+        if let Some(min) = s.get("minItems").and_then(Value::as_i64) {
+            if (items.len() as i64) < min {
+                return Err(format!("{path}: fewer than minItems"));
+            }
+        }
+        if let Some(max) = s.get("maxItems").and_then(Value::as_i64) {
+            if (items.len() as i64) > max {
+                return Err(format!("{path}: more than maxItems"));
+            }
+        }
+        if s.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
+            for i in 0..items.len() {
+                for j in i + 1..items.len() {
+                    if items[i] == items[j] {
+                        return Err(format!("{path}: duplicate items"));
+                    }
+                }
+            }
+        }
+        let prefix: &[Value] = match s.get("prefixItems") {
+            Some(Value::Array(list)) => list,
+            _ => &[],
+        };
+        for (i, (item, sub)) in items.iter().zip(prefix.iter()).enumerate() {
+            validate_at(root, sub, item, &format!("{path}[{i}]"), depth + 1)?;
+        }
+        match s.get("items") {
+            Some(Value::Array(tuple)) => {
+                for (i, (item, sub)) in items.iter().zip(tuple.iter()).enumerate() {
+                    validate_at(root, sub, item, &format!("{path}[{i}]"), depth + 1)?;
+                }
+                if items.len() > tuple.len() {
+                    match s.get("additionalItems") {
+                        Some(Value::Bool(false)) => {
+                            return Err(format!("{path}: too many items"));
+                        }
+                        Some(sub @ (Value::Object(_) | Value::Bool(_))) => {
+                            for (i, item) in items.iter().enumerate().skip(tuple.len()) {
+                                validate_at(root, sub, item, &format!("{path}[{i}]"), depth + 1)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some(sub) if !prefix.is_empty() => {
+                for (i, item) in items.iter().enumerate().skip(prefix.len()) {
+                    validate_at(root, sub, item, &format!("{path}[{i}]"), depth + 1)?;
+                }
+            }
+            Some(sub) => {
+                for (i, item) in items.iter().enumerate() {
+                    validate_at(root, sub, item, &format!("{path}[{i}]"), depth + 1)?;
+                }
+            }
+            None => {}
+        }
+        if let Some(contains) = s.get("contains") {
+            let hits = items
+                .iter()
+                .filter(|item| validate_at(root, contains, item, path, depth + 1).is_ok())
+                .count() as i64;
+            let min_contains = s.get("minContains").and_then(Value::as_i64).unwrap_or(1);
+            if hits < min_contains {
+                return Err(format!("{path}: fewer than minContains"));
+            }
+            if let Some(max_contains) = s.get("maxContains").and_then(Value::as_i64) {
+                if hits > max_contains {
+                    return Err(format!("{path}: more than maxContains"));
+                }
+            }
+        }
+    }
+    if let Some(obj) = value.as_object() {
+        if let Some(min) = s.get("minProperties").and_then(Value::as_i64) {
+            if (obj.len() as i64) < min {
+                return Err(format!("{path}: fewer than minProperties"));
+            }
+        }
+        if let Some(max) = s.get("maxProperties").and_then(Value::as_i64) {
+            if (obj.len() as i64) > max {
+                return Err(format!("{path}: more than maxProperties"));
+            }
+        }
+        if let Some(Value::Array(required)) = s.get("required") {
+            for key in required.iter().filter_map(Value::as_str) {
+                if !obj.contains_key(key) {
+                    return Err(format!("{path}: missing required property `{key}`"));
+                }
+            }
+        }
+        if let Some(Value::Object(dependent_required)) = s.get("dependentRequired") {
+            for (key, needed) in dependent_required {
+                if obj.contains_key(key) {
+                    if let Value::Array(needed) = needed {
+                        for need in needed.iter().filter_map(Value::as_str) {
+                            if !obj.contains_key(need) {
+                                return Err(format!("{path}: missing required property `{need}`"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let properties = s.get("properties").and_then(Value::as_object);
+        if let Some(props) = properties {
+            for (key, sub) in props {
+                if let Some(v) = obj.get(key) {
+                    validate_at(root, sub, v, &format!("{path}.{key}"), depth + 1)?;
+                }
+            }
+        }
+        let pattern_properties: Vec<(regex::Regex, &str, &Value)> = match s.get("patternProperties")
+        {
+            Some(Value::Object(map)) => map
+                .iter()
+                .filter_map(|(pattern, sub)| {
+                    regex::Regex::new(pattern)
+                        .ok()
+                        .map(|re| (re, pattern.as_str(), sub))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let matched_extra =
+            |key: &str| -> bool { pattern_properties.iter().any(|(re, _, _)| re.is_match(key)) };
+        for (pattern_re, _, sub) in &pattern_properties {
+            for (key, v) in obj {
+                if pattern_re.is_match(key) {
+                    validate_at(root, sub, v, &format!("{path}.{key}"), depth + 1)?;
+                }
+            }
+        }
+        if let Some(property_names) = s.get("propertyNames") {
+            for key in obj.keys() {
+                validate_at(
+                    root,
+                    property_names,
+                    &Value::String(key.clone()),
+                    &format!("{path}.{key}"),
+                    depth + 1,
+                )
+                .map_err(|_| format!("{path}: invalid property name `{key}`"))?;
+            }
+        }
+        let allowed = |key: &str| -> bool {
+            properties.is_some_and(|p| p.contains_key(key)) || matched_extra(key)
+        };
+        match s.get("additionalProperties") {
+            Some(Value::Bool(false)) => {
+                for key in obj.keys() {
+                    if !allowed(key) {
+                        return Err(format!(
+                            "{path}: additional property `{key}` is not allowed"
+                        ));
+                    }
+                }
+            }
+            Some(sub) => {
+                for (key, v) in obj {
+                    if !allowed(key) {
+                        validate_at(root, sub, v, &format!("{path}.{key}"), depth + 1)?;
+                    }
+                }
+            }
+            None => {}
+        }
+        if let Some(Value::Object(deps)) = s.get("dependencies") {
+            for (key, dep) in deps {
+                if !obj.contains_key(key) {
+                    continue;
+                }
+                match dep {
+                    Value::Array(needed) => {
+                        for need in needed.iter().filter_map(Value::as_str) {
+                            if !obj.contains_key(need) {
+                                return Err(format!("{path}: missing required property `{need}`"));
+                            }
+                        }
+                    }
+                    Value::Object(_) | Value::Bool(_) => {
+                        validate_at(root, dep, value, path, depth + 1)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate `value` against a JSON-Schema subset, sufficient for the
+/// core plugins' schemas and the host-built parameter wrappers:
+/// local `$ref`, `type` (all seven JSON types), `const`/`enum`,
+/// numeric bounds/`multipleOf`, string bounds/`pattern`/builtin
+/// `format`, array `items`/`prefixItems`/`contains`/bounds/
+/// `uniqueItems`, object `properties`/`patternProperties`/
+/// `additionalProperties`/`required`/`propertyNames`/
+/// `dependentRequired`/`dependencies`/bounds, and
+/// `allOf`/`anyOf`/`oneOf`/`not`/`if`/`then`/`else`. Errors read
+/// `{path}: {message}` with `$` the root (TS TypeBox/AJV messages are
+/// not reproduced; callers that pin TS wording map the verdict).
+/// Keywords outside this subset (`unevaluatedProperties`, `content*`,
+/// `dependentSchemas`, `$dynamicRef` chains, JS-only regex dialect
+/// corners) are permissive — deviation candidates, not silent wins:
+/// `prepare_plugin_question_schema` still refuses the `$dynamic*`/
+/// `$recursive*` reference family outright.
+pub fn validate_against_schema(schema: &Value, value: &Value) -> Result<(), String> {
+    validate_at(schema, schema, value, "$", 0)
+}
+
+/// Boolean verdict of [`validate_against_schema`]. TS:
+/// `checkPluginSchema` (`plugin-validation.ts:84`).
+pub fn check_plugin_schema(schema: &Value, value: &Value) -> bool {
+    validate_against_schema(schema, value).is_ok()
 }
 
 /// Compact answer text is the sole text authority; labels identify
