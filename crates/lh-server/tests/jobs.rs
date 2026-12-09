@@ -372,3 +372,343 @@ async fn list_jobs_returns_all_jobs_for_chat() {
     })
     .await;
 }
+
+// ─── D3: the researcher with real web_search/web_fetch ──────────────────────
+// parity: learnharness/tests/jobs.test.ts:529-784 (research dispatch,
+// runner completion, keyless fetch-only) + :935-944 (tool set) — spec 03 §4.
+// No network: search/fetch are injected stubs; the model is scripted faux.
+
+struct StubSearch {
+    result: Result<Vec<SearchHit>, String>,
+    calls: Arc<Mutex<Vec<(String, u32)>>>,
+}
+
+#[async_trait::async_trait]
+impl SearchProvider for StubSearch {
+    fn id(&self) -> &str {
+        "tavily"
+    }
+    async fn search(&self, query: &str, count: u32) -> Result<Vec<SearchHit>, String> {
+        self.calls.lock().unwrap().push((query.to_string(), count));
+        self.result.clone()
+    }
+}
+
+struct StubFetch {
+    pages: HashMap<String, FetchedPage>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl WebFetch for StubFetch {
+    async fn get(&self, url: &str, _accept: &str) -> Result<FetchedPage, String> {
+        self.calls.lock().unwrap().push(url.to_string());
+        self.pages
+            .get(url)
+            .cloned()
+            .ok_or_else(|| format!("no stub page for {url}"))
+    }
+}
+
+fn fetched_page(status: u16, content_type: &str, body: &str, final_url: &str) -> FetchedPage {
+    FetchedPage {
+        status,
+        status_text: "OK".into(),
+        final_url: final_url.to_string(),
+        content_type: content_type.into(),
+        content_length: None,
+        body: body.into(),
+    }
+}
+
+fn html_fixture(title: &str, sentence: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html><head><title>{title}</title></head><body><nav>chrome</nav><article><h1>{title}</h1><p>{sentence} {sentence} {sentence}</p></article><footer>chrome</footer></body></html>"
+    )
+}
+
+fn tool_call(id: &str, name: &str, args: Value) -> Value {
+    json!({"type": "toolCall", "id": id, "name": name, "arguments": args})
+}
+
+fn scripted(steps: Vec<Vec<Value>>) -> FauxScript {
+    FauxScript {
+        steps: steps
+            .into_iter()
+            .map(|content| FauxStep {
+                content,
+                ..Default::default()
+            })
+            .collect(),
+    }
+}
+
+fn text_content(text: &str) -> Value {
+    json!({"type": "text", "text": text})
+}
+
+async fn wait_job_settled(
+    app: &App,
+    data_dir: &Path,
+    chat_id: &str,
+    job_id: &str,
+) -> JobRecord {
+    let app2 = app.clone();
+    let data2 = data_dir.to_path_buf();
+    let chat = chat_id.to_string();
+    let job = job_id.to_string();
+    wait_until("job settled and delivered", move || {
+        let steer_in = chat_messages(&app2, &chat)
+            .iter()
+            .any(|m| m.get("id").and_then(Value::as_str) == Some(format!("steer_{job}").as_str()));
+        get_job(&data2, &job).is_some_and(|j| delivered(&j)) && steer_in
+    })
+    .await;
+    get_job(data_dir, job_id).unwrap()
+}
+
+// parity: jobs.test.ts:625-659 — scripted web_search + 2× web_fetch →
+// brief; sources parsed from the brief (deduped); steer carries it.
+#[tokio::test]
+async fn research_runs_web_tools_and_delivers_sourced_brief() {
+    let brief = "## Summary\nsigma.js v3 is current.\n\n## Findings\n1. **v3 is the latest major.** [sigma.js docs](https://www.sigmajs.org/docs) [guide](https://example.com/guide) [again](https://www.sigmajs.org/docs)\n\n## Sources\n- sigma.js docs (https://www.sigmajs.org/docs)";
+    let script = scripted(vec![
+        vec![tool_call("ws1", "web_search", json!({"query": "sigma.js latest version"}))],
+        vec![
+            tool_call("wf1", "web_fetch", json!({"url": "https://www.sigmajs.org/docs"})),
+            tool_call("wf2", "web_fetch", json!({"url": "https://example.com/guide"})),
+        ],
+        vec![text_content(brief)],
+    ]);
+    let (app, _dir, data_dir) = app_with(
+        vec![text_step("Teaching from the brief now.")],
+        vec![("research", vec![script])],
+    )
+    .await;
+    seed_chat(&data_dir, "chat_d3", vec![]);
+    let job = seed_job(
+        &data_dir,
+        "research",
+        "chat_d3",
+        "call_d3",
+        json!({"question": "which sigma version?"}),
+    );
+    let job_id = job.id().to_string();
+
+    let search_calls = Arc::new(Mutex::new(Vec::new()));
+    app.set_search_provider(Some(Arc::new(StubSearch {
+        result: Ok(vec![SearchHit {
+            title: "sigma.js".into(),
+            url: "https://www.sigmajs.org/".into(),
+            snippet: "v3 released".into(),
+        }]),
+        calls: search_calls.clone(),
+    })));
+    let fetch_calls = Arc::new(Mutex::new(Vec::new()));
+    let sentence = "Offline synthetic page content written long enough to pass the two hundred character usefulness floor of the extractor so the markdown conversion succeeds deterministically in tests without any network access at all.";
+    app.set_web_fetch(Some(Arc::new(StubFetch {
+        pages: HashMap::from([
+            (
+                "https://www.sigmajs.org/docs".to_string(),
+                fetched_page(200, "text/html", &html_fixture("Sigma docs", sentence), ""),
+            ),
+            (
+                "https://example.com/guide".to_string(),
+                fetched_page(200, "text/html", &html_fixture("Guide", sentence), ""),
+            ),
+        ]),
+        calls: fetch_calls.clone(),
+    })));
+
+    let _ = app.list_jobs("chat_d3");
+    let done = wait_job_settled(&app, &data_dir, "chat_d3", &job_id).await;
+    assert_eq!(done.status(), "done");
+    assert_eq!(done.activity(), "finished");
+    let result = done.result().unwrap().clone();
+    assert_eq!(result["brief"], brief);
+    assert_eq!(
+        result["sources"],
+        json!([
+            {"title": "sigma.js docs", "url": "https://www.sigmajs.org/docs"},
+            {"title": "guide", "url": "https://example.com/guide"},
+        ]),
+        "brief links win, deduped (runner.ts:588-606)"
+    );
+    assert_eq!(
+        search_calls.lock().unwrap().as_slice(),
+        [("sigma.js latest version".to_string(), 5)],
+        "the injected stub saw the scripted query at the default count (jobs.test.ts:583)"
+    );
+    let fetched = fetch_calls.lock().unwrap().clone();
+    assert!(
+        fetched.iter().any(|u| u == "https://www.sigmajs.org/docs")
+            && fetched.iter().any(|u| u == "https://example.com/guide"),
+        "both fetches ran: {fetched:?}"
+    );
+    let steer = chat_messages(&app, "chat_d3")
+        .into_iter()
+        .find(|m| m.get("customType").and_then(Value::as_str) == Some("subagent-steer"))
+        .expect("delivery steer inserted on the wake turn");
+    assert!(steer["content"].as_str().unwrap().contains("sigma.js v3 is current"));
+}
+
+// parity: jobs.test.ts:687-721 — keyless: search honestly unavailable
+// (tool string), web_fetch still carries the run to a sourced brief.
+#[tokio::test]
+async fn research_keyless_search_unavailable_fetch_still_works() {
+    let url = "https://example.com/supplied-source";
+    let brief = format!("## Summary\nVerified supplied source. [Source]({url})\n\n## Sources\n- Source ({url})");
+    let script = scripted(vec![
+        vec![tool_call("ws1", "web_search", json!({"query": "anything"}))],
+        vec![tool_call("wf1", "web_fetch", json!({"url": url}))],
+        vec![text_content(&brief)],
+    ]);
+    let (app, _dir, data_dir) = app_with(
+        vec![text_step("Noted.")],
+        vec![("research", vec![script])],
+    )
+    .await;
+    seed_chat(&data_dir, "chat_keyless", vec![]);
+    let job = seed_job(
+        &data_dir,
+        "research",
+        "chat_keyless",
+        "call_k1",
+        json!({"question": format!("Verify {url}")}),
+    );
+    let job_id = job.id().to_string();
+    app.set_search_provider(None); // explicit keyless pin
+    app.set_web_fetch(Some(Arc::new(StubFetch {
+        pages: HashMap::from([(
+            url.to_string(),
+            fetched_page(200, "text/plain", "Synthetic verified source content", ""),
+        )]),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    })));
+
+    let _ = app.list_jobs("chat_keyless");
+    let done = wait_job_settled(&app, &data_dir, "chat_keyless", &job_id).await;
+    assert_eq!(done.status(), "done");
+    let result = done.result().unwrap().clone();
+    assert_eq!(result["brief"], brief);
+    assert_eq!(
+        result["sources"],
+        json!([{"title": "Source", "url": url}]),
+        "jobs.test.ts:718 sources carry the fetched URL"
+    );
+}
+
+// parity: web.ts:154-158 — a provider failure is a tool string; the
+// researcher loop continues to its brief (no crash, job done).
+#[tokio::test]
+async fn research_search_failure_is_surfaced_and_loop_continues() {
+    let brief = "## Summary\nCame from fetch alone. [Page](https://example.com/p)";
+    let script = scripted(vec![
+        vec![tool_call("ws1", "web_search", json!({"query": "q"}))],
+        vec![text_content(brief)],
+    ]);
+    let (app, _dir, data_dir) = app_with(
+        vec![text_step("Noted.")],
+        vec![("research", vec![script])],
+    )
+    .await;
+    seed_chat(&data_dir, "chat_fail", vec![]);
+    let job = seed_job(
+        &data_dir,
+        "research",
+        "chat_fail",
+        "call_f1",
+        json!({"question": "q?"}),
+    );
+    let job_id = job.id().to_string();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    app.set_search_provider(Some(Arc::new(StubSearch {
+        result: Err("Tavily search API 401: bad key".into()),
+        calls: calls.clone(),
+    })));
+
+    let _ = app.list_jobs("chat_fail");
+    let done = wait_job_settled(&app, &data_dir, "chat_fail", &job_id).await;
+    assert_eq!(done.status(), "done");
+    assert_eq!(calls.lock().unwrap().len(), 1, "the failing search ran once");
+    assert_eq!(done.result().unwrap()["brief"], brief);
+}
+
+// parity: runner.ts:353-357 — blank question refuses BEFORE any model
+// call: the job faux queue is untouched, the failure shape lands, and
+// the failure steer is delivered.
+#[tokio::test]
+async fn research_blank_question_refuses_without_model_call() {
+    let (app, _dir, data_dir) = app_with(
+        vec![text_step("Understood — moving on.")],
+        vec![("research", vec![text_step("SHOULD NOT RUN")])],
+    )
+    .await;
+    let queue = app.config().job_faux_scripts.clone().expect("queue");
+    seed_chat(&data_dir, "chat_blank", vec![]);
+    let job = seed_job(
+        &data_dir,
+        "research",
+        "chat_blank",
+        "call_b1",
+        json!({"question": "   "}),
+    );
+    let job_id = job.id().to_string();
+
+    let _ = app.list_jobs("chat_blank");
+    let done = wait_job_settled(&app, &data_dir, "chat_blank", &job_id).await;
+    assert_eq!(done.status(), "error");
+    assert_eq!(done.error(), Some("research question unavailable"));
+    assert_eq!(
+        done.result().unwrap().clone(),
+        json!({"brief": "Research failed: the research question is unavailable.", "sources": []})
+    );
+    assert_eq!(
+        queue.lock().unwrap()["research"].len(),
+        1,
+        "no model call happened — the scripted queue is untouched"
+    );
+    let steer = chat_messages(&app, "chat_blank")
+        .into_iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some(format!("steer_{job_id}").as_str()))
+        .expect("failure steer delivered");
+    assert!(steer["content"]
+        .as_str()
+        .unwrap()
+        .contains("Research failed: the research question is unavailable."));
+    assert!(steer["content"].as_str().unwrap().contains("flag the uncertainty"));
+}
+
+// parity: runner.ts:605 — sources cap at 10 even when the brief cites
+// more (and duplicates collapse).
+#[tokio::test]
+async fn research_brief_sources_capped_at_ten() {
+    let mut brief = String::from("## Summary\nMany. ");
+    for n in 0..12 {
+        brief.push_str(&format!("[t{n}](https://x.test/{n}) "));
+    }
+    brief.push_str("[dup](https://x.test/0)");
+    let (app, _dir, data_dir) = app_with(
+        vec![text_step("Noted.")],
+        vec![("research", vec![text_step(&brief)])],
+    )
+    .await;
+    seed_chat(&data_dir, "chat_cap", vec![]);
+    let job = seed_job(
+        &data_dir,
+        "research",
+        "chat_cap",
+        "call_c1",
+        json!({"question": "q?"}),
+    );
+    let job_id = job.id().to_string();
+    app.set_search_provider(None);
+
+    let _ = app.list_jobs("chat_cap");
+    let done = wait_job_settled(&app, &data_dir, "chat_cap", &job_id).await;
+    assert_eq!(done.status(), "done");
+    let sources = done.result().unwrap()["sources"].as_array().unwrap().clone();
+    assert_eq!(sources.len(), 10);
+    assert_eq!(sources[0]["url"], "https://x.test/0");
+    assert_eq!(sources[9]["url"], "https://x.test/9");
+}

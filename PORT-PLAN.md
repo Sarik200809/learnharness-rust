@@ -131,13 +131,31 @@ as TS; App APIs only (lh-http routes later batch).
 Status: D1 done. D2 done — runner/wake/abort/recovery/dispatch in lh-server,
 FIFO-8 sidecar pool (12 node tests), probe scans, settlement split; interim
 kind runners + admission subset logged as D18/D19 (decls still hidden).
+D3 done — researcher real (5 search providers, web_fetch, research decl
+enabled); deviations D20 (pdf tools deferred), D21 (readability approx),
+D22 (SSRF guard missing, hardening next).
 
 **Batch E — media (G7).** After D: image snapshots make `show_image` executable
 (currently pinned-but-not-sent, D6); vision slot for attachments.
 
+Design (09 Dec 2026): new `lh-media` crate (mime sniff, header dimensions, EXIF
+hand-port, Lanczos3 resize core via `image` crate — `fast_image_resize` deferred
+until profiled). E1 show_image execution + snapshot store (sha256-verified,
+deduped, in-record; re-encode byte divergence accepted per spec 08 tolerance,
+deviation at E1) + practice `canAnnotate:false` decl variant → E2 byte-image
+ingress on existing surfaces only (text/thinking/answer; `inputLimits` plumbed
+from sidecar catalog as with `cost`, fallback TS defaults + deviation) + GPUI
+path-chip attach (CLI: none, paths-as-text) → E3 model envelope + `read` images
+→ E4 pdf render primitive behind `PdfEngine` trait (pdfium per spec 07, gated
+on pdf batch D4 engine decision). No snapshot GC (TS parity).
+
 **Batch F — knowledge graph (G5).** Coverage fingerprint first (byte-exact, golden
 chats must show zero uncovered where TS shows zero), then extractor/auditor subagents
 (reuse D's runner), then graph UI (M6).
+
+Status: F1 coverage core done (09 Dec 2026) — byte-exact fingerprints pinned vs
+TS-computed golden values (teach 32 slots/6257 tok, practice 5/758 uncovered on
+empty ledger); SHA-256 via `sha2` crate (central swap from agent's hand-rolled).
 
 **Batch G — side chats / HTTP / plugins (G4/G6/G8).** Side chats need D's delivery
 watermark machinery; HTTP adapter (`lh-http`) only if a consumer appears — desktop

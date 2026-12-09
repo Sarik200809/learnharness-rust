@@ -14,7 +14,6 @@ use serde_json::{json, Map, Value};
 /// definitions are ported and pinned below, but they are not sent to the model
 /// until `execute_tool` handles them (spec/parity-deviations.md D6).
 const NOT_YET_EXECUTABLE: &[&str] = &[
-    "research",
     "pdf",
     "demo",
     "visual",
@@ -680,7 +679,7 @@ fn send_to_user() -> ToolDecl {
     ))
 }
 
-// ─── not yet executable (see NOT_YET_EXECUTABLE) ────────────────────────────
+// ─── job-dispatch + not yet executable (see NOT_YET_EXECUTABLE) ─────────────
 
 /// `src/agent/tools/jobs.ts`.
 fn research() -> ToolDecl {
@@ -704,6 +703,47 @@ fn research() -> ToolDecl {
             ),
         ]),
     )
+}
+
+// ─── researcher web tools (`src/agent/tools/web.ts`) ────────────────────────
+// Sub-agent-only declarations: deliberately NOT part of any teacher
+// registry above (the researcher loop is the only carrier).
+
+/// `webSearchInput` + the `web_search` tool (`web.ts:127-146`).
+fn web_search() -> ToolDecl {
+    decl(
+        "web_search",
+        "Search the web. One search per call — use one call per search angle. Returns an array of results with title, url, and snippet.",
+        object([
+            (
+                "query",
+                string("The search query (a normal search string, phrases included)"),
+                true,
+            ),
+            (
+                "count",
+                json!({"type":"integer","minimum":1,"maximum":10,"description":"Number of results (default 5, max 10)"}),
+                false,
+            ),
+        ]),
+    )
+}
+
+/// `webFetchInput` + the `web_fetch` tool (`web.ts:134-168`).
+fn web_fetch() -> ToolDecl {
+    decl(
+        "web_fetch",
+        "Fetch a web page and extract its readable content as markdown (Readability). Handles HTML pages and plain text; JS-rendered pages fall back to a reader service.",
+        object([("url", string("The URL to fetch"), true)]),
+    )
+}
+
+/// The researcher's tool set: web tools only (D3; the PDF tools join in
+/// D4 behind the per-job temp dir). TS: `createWebTools`
+/// (`web.ts:138-189`), consumed by `runResearcherAgent`
+/// (`researcher.ts:94-96`).
+pub fn web_tool_decls() -> Vec<ToolDecl> {
+    vec![web_search(), web_fetch()]
 }
 
 /// `src/agent/tools/jobs.ts`.

@@ -6,7 +6,7 @@ pub mod heal;
 pub mod options;
 pub use options::{answer_tool_result, display_options, question_kind, DisplayOption};
 
-pub use decls::tool_decls;
+pub use decls::{tool_decls, web_tool_decls};
 
 use lh_core::{
     citations::expand_citations_for_model,
@@ -97,6 +97,12 @@ impl Default for ToolSettings {
         }
     }
 }
+
+/// The researcher sub-agent's system prompt, verbatim.
+/// parity: learnharness/src/agent/subagents/researcher.ts:19-68 — spec 03 §4
+/// (stored as a prompt file like the teacher segments; it is NOT a
+/// composable segment — the TS const is unconditional, pdf tools or not).
+pub const RESEARCHER_PROMPT: &str = include_str!("../prompts/researcher/10-researcher.md");
 
 const BASE_PROMPT: &str = include_str!("../prompts/system-prompt.md");
 const PROBER_PROMPTS: &[(&str, &str)] = &[(
@@ -1508,6 +1514,7 @@ mod tests {
                 "ls",
                 "find",
                 "grep",
+                "research",
                 "probe_done"
             ]
         );
@@ -1520,12 +1527,13 @@ mod tests {
                 "ls",
                 "find",
                 "grep",
-                "plan_init"
+                "plan_init",
+                "research"
             ]
         );
         assert_eq!(
             names(AgentKind::Practice),
-            vec!["problem", "conclude", "read", "ls", "find", "grep"]
+            vec!["problem", "conclude", "read", "ls", "find", "grep", "research"]
         );
         assert!(
             tool_decls(

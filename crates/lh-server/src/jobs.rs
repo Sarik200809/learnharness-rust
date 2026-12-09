@@ -4,13 +4,15 @@
 //! (dispatch/admission/acks), `src/agent/subagents/pi-run.ts` (usage fold),
 //! `src/agent/subagents/aborts.ts` (live registry). Spec 03 §4, design D2.
 //!
-//! INTERIM (D2, documented deviations — decls for these tools stay
-//! `NOT_YET_EXECUTABLE` in `lh-agent` this wave, so production models
-//! cannot dispatch them; the paths below are reached by tests and by
+//! INTERIM (D2/D3, documented deviations — the pdf/demo/visual decls
+//! stay `NOT_YET_EXECUTABLE` in `lh-agent`, so production models cannot
+//! dispatch them; the paths below are reached by tests and by
 //! crash-recovery of seeded jobs):
-//! - The research kind runner runs the sub-agent loop with `tools: []`
-//!   and takes the final text as the brief (`parse_sources` over it).
-//!   TS's researcher carries web tools; D3 replaces the tool set.
+//! - The research kind runner (D3) carries the real
+//!   `web_search`/`web_fetch` tool set with the verbatim researcher
+//!   prompt. The PDF tools (`web_fetch_pdf`, `pdf_*`) are DEFERRED to
+//!   D4: no per-job temp dir is created, and the prompt's PDF step
+//!   (`researcher.ts:36-39`) has no tools behind it yet.
 //! - The pdf/demo/visual kind runners likewise run `tools: []` and
 //!   shape the result from the final text (empty text yields the TS
 //!   failure shapes, delivered as failure steers — never a fabricated
@@ -32,8 +34,8 @@ use async_trait::async_trait;
 use lh_core::ids::{new_id, now_ms};
 use lh_core::jobs::{
     accumulate_job_usage, build_abort_steer, build_job_failure_steer, build_probe_handoff_steer,
-    build_subagent_steer, is_builtin_job_kind, is_subagent_failure, pi_usage_to_step,
-    steer_delivered, CreateJobInit, JobRecord, JobUsage,
+    build_subagent_steer, host_of, is_builtin_job_kind, is_subagent_failure, parse_sources,
+    pi_usage_to_step, steer_delivered, CreateJobInit, JobRecord, JobUsage,
 };
 use lh_core::messages;
 use lh_core::settings::Settings;
@@ -670,8 +672,8 @@ fn refuse(app: &App, job_id: &str, reason: &str, input: Option<Value>) {
 
 // ─── the sub-agent loop (kind runners) ──────────────────────────────────────
 
-/// The handler seam every interim kind runner drives. One impl serves
-/// all kinds this wave; D3/D4 narrow the tool sets per kind.
+/// The handler seam every kind runner drives. Research routes its web
+/// tools here (D3); the other kinds still delegate to `lh_agent`.
 struct JobHandler {
     app: App,
     job_id: String,
@@ -680,6 +682,9 @@ struct JobHandler {
     cancel: CancellationToken,
     usage: Arc<Mutex<Option<JobUsage>>>,
     ctx: Mutex<lh_agent::ToolContext>,
+    /// Fetched-URL tracking for the research fallback sources
+    /// (runner.ts:386-392); `None` for the other kinds.
+    fetched_urls: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 fn dirs_home() -> PathBuf {
@@ -699,27 +704,9 @@ fn activity_line(tool_name: &str, args: &Value) -> String {
         ),
         "web_fetch" => format!(
             "web_fetch: {}",
-            host_of(args.get("url").and_then(Value::as_str))
+            host_of(args.get("url").and_then(Value::as_str).unwrap_or_default())
         ),
         _ => tool_name.to_string(),
-    }
-}
-
-fn host_of(url: Option<&str>) -> String {
-    let Some(url) = url else {
-        return "(no url)".to_string();
-    };
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split(['/', '?', '#', ':'])
-        .next()
-        .unwrap_or_default();
-    if host.is_empty() {
-        url.chars().take(40).collect()
-    } else {
-        host.to_string()
     }
 }
 
@@ -739,8 +726,51 @@ impl RunHandler for JobHandler {
         };
         self.app
             .job_update(&self.job_id, &patch(vec![("activity", json!(activity))]));
-        let mut ctx = self.ctx.lock().unwrap();
-        lh_agent::execute_tool(&p.tool_name, &p.tool_call_id, &p.args, &mut ctx)
+        // Fetched tracking (runner.ts:386-392): recorded at tool start,
+        // BEFORE the fetch tool validates the scheme; `parse_sources`
+        // gates http(s) when it falls back to fetched URLs.
+        if p.tool_name == "web_fetch" {
+            if let Some(url) = p.args.get("url").and_then(Value::as_str) {
+                if let Some(fetched) = &self.fetched_urls {
+                    fetched.lock().unwrap().push(url.to_string());
+                }
+            }
+        }
+        match p.tool_name.as_str() {
+            // The researcher web tools (web.ts): the search seam is
+            // resolved fresh per call through the App slot; both tools
+            // report failures as result strings, never error results.
+            "web_search" => {
+                let query = p
+                    .args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let count = p
+                    .args
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                    .unwrap_or(5);
+                let provider = self.app.search_provider_seam();
+                crate::search::execute_web_search(provider.as_deref(), &query, count).await
+            }
+            "web_fetch" => {
+                let url = p
+                    .args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let fetcher = self.app.web_fetch_seam();
+                crate::search::execute_web_fetch(&*fetcher, &url).await
+            }
+            _ => {
+                let mut ctx = self.ctx.lock().unwrap();
+                lh_agent::execute_tool(&p.tool_name, &p.tool_call_id, &p.args, &mut ctx)
+            }
+        }
     }
 
     async fn convert_to_llm(&self, messages: Vec<Value>) -> Vec<Value> {
@@ -777,8 +807,11 @@ impl RunHandler for JobHandler {
     }
 }
 
-/// One tool-less interim sub-agent run; returns the final assistant
-/// text (pi-run.ts:179-187 text law), or the thrown-reason string.
+/// One sub-agent run (tool-less interim for demo/visual/pdf; the
+/// researcher passes its web tool set, prompt, and fetched tracker);
+/// returns the final assistant text (pi-run.ts:179-187 text law), or
+/// the thrown-reason string.
+#[allow(clippy::too_many_arguments)]
 async fn run_subagent_loop(
     app: &App,
     job: &JobRecord,
@@ -787,6 +820,9 @@ async fn run_subagent_loop(
     cancel: &CancellationToken,
     usage: Arc<Mutex<Option<JobUsage>>>,
     run_id: &str,
+    system_prompt: &str,
+    tools: Vec<lh_pi_protocol::ToolDecl>,
+    fetched_urls: Option<Arc<Mutex<Vec<String>>>>,
 ) -> Result<String, String> {
     let model_stamp = format!("{}:{}", engine.provider, engine.id);
     let handler = Arc::new(JobHandler {
@@ -805,6 +841,7 @@ async fn run_subagent_loop(
             plan_changed: false,
             active_problem: false,
         }),
+        fetched_urls,
     });
     let settings = app.inner.settings.load().unwrap_or_default();
     // Job runs carry the fresh-settings worker limit (D2a protocol:
@@ -814,8 +851,8 @@ async fn run_subagent_loop(
     let params = AgentRunParams {
         run_id: run_id.to_string(),
         model: engine.clone(),
-        system_prompt: String::new(),
-        tools: vec![],
+        system_prompt: system_prompt.to_string(),
+        tools,
         messages: vec![],
         prompt: Some(vec![messages::user_text(
             new_id("msg"),
@@ -867,50 +904,9 @@ async fn run_subagent_loop(
         .unwrap_or_default())
 }
 
-/// TS `parseSources` (runner.ts:588-606): markdown links in the brief,
-/// else fetched URLs (none interim).
-fn parse_sources(brief: &str, fetched_urls: &[&str]) -> Value {
-    let mut sources: Vec<Value> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let bytes = brief.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            if let Some(close) = brief[i..].find("](") {
-                let title = brief[i + 1..i + close].trim().to_string();
-                let url_start = i + close + 2;
-                if let Some(end) = brief[url_start..].find(|c: char| c == ')' || c.is_whitespace())
-                {
-                    let url = &brief[url_start..url_start + end];
-                    if (url.starts_with("http://") || url.starts_with("https://"))
-                        && !title.is_empty()
-                        && seen.insert(url.to_string())
-                    {
-                        sources.push(json!({"title": title, "url": url}));
-                    }
-                    i = url_start + end;
-                    continue;
-                }
-            }
-        }
-        i += 1;
-    }
-    if sources.is_empty() {
-        for url in fetched_urls {
-            if (*url).starts_with("http://") || (*url).starts_with("https://") {
-                if seen.insert((*url).to_string()) {
-                    sources.push(json!({"title": host_of(Some(url)), "url": url}));
-                }
-            }
-        }
-    }
-    sources.truncate(10);
-    Value::Array(sources)
-}
-
 /// The kind-runner seam. TS: `KIND_RUNNERS` (runner.ts:185-193).
-/// D2 ships the interim tool-less runner for every kind (see module
-/// doc); D3/D4/D5 replace the per-kind bodies behind this trait.
+/// Research carries the real web tools (D3); demo/visual/pdf keep the
+/// D2 interim tool-less bodies (see module doc).
 #[async_trait]
 pub(crate) trait KindRunner: Send + Sync {
     async fn run(
@@ -972,14 +968,30 @@ impl KindRunner for InterimKindRunner {
                 }
                 prompt.push_str("\n\nProduce your final brief in the required format.");
                 app.job_update(&job_id, &patch(vec![("activity", json!("researching"))]));
-                let text =
-                    run_subagent_loop(app, job, engine, &prompt, cancel, usage, run_id).await?;
+                // D3: the real researcher — verbatim prompt + the web
+                // tool set (web_search/web_fetch). No PDF temp dir
+                // (pdfDir is D4); fetched URLs tracked by the handler.
+                let fetched_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let text = run_subagent_loop(
+                    app,
+                    job,
+                    engine,
+                    &prompt,
+                    cancel,
+                    usage,
+                    run_id,
+                    lh_agent::RESEARCHER_PROMPT,
+                    lh_agent::web_tool_decls(),
+                    Some(fetched_urls.clone()),
+                )
+                .await?;
                 // parity: runner.ts:394 — empty text is a thrown failure
                 if text.trim().is_empty() {
                     return Err("the researcher produced no text".to_string());
                 }
                 let brief = text.trim().to_string();
-                Ok(json!({"brief": brief.clone(), "sources": parse_sources(&brief, &[])}))
+                let fetched = fetched_urls.lock().unwrap().clone();
+                Ok(json!({"brief": brief.clone(), "sources": parse_sources(&brief, &fetched)}))
             }
             "demo" => {
                 let title = input
@@ -997,8 +1009,10 @@ impl KindRunner for InterimKindRunner {
                     .to_string();
                 app.job_update(&job_id, &patch(vec![("activity", json!("building demo"))]));
                 let prompt = format!("Title: {title}\n\nBrief: {brief}");
-                let text =
-                    run_subagent_loop(app, job, engine, &prompt, cancel, usage, run_id).await?;
+                let text = run_subagent_loop(
+                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None,
+                )
+                .await?;
                 Ok(json!({"title": title, "html": text.trim(), "tested": true}))
             }
             "visual" => {
@@ -1036,8 +1050,10 @@ impl KindRunner for InterimKindRunner {
                         pdf.get("page").and_then(Value::as_u64).unwrap_or(0)
                     ));
                 }
-                let text =
-                    run_subagent_loop(app, job, engine, &prompt, cancel, usage, run_id).await?;
+                let text = run_subagent_loop(
+                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None,
+                )
+                .await?;
                 Ok(json!({"svg": text.trim()}))
             }
             _ => {
@@ -1057,8 +1073,10 @@ impl KindRunner for InterimKindRunner {
                     .to_string();
                 app.job_update(&job_id, &patch(vec![("activity", json!("reading pdf"))]));
                 let prompt = format!("PDF path: {path_str}\n\nQuestion: {question}");
-                let text =
-                    run_subagent_loop(app, job, engine, &prompt, cancel, usage, run_id).await?;
+                let text = run_subagent_loop(
+                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None,
+                )
+                .await?;
                 if text.trim().is_empty() {
                     return Err("the pdf reader produced no text".to_string());
                 }
@@ -1123,6 +1141,33 @@ pub(crate) async fn run_job(app: &App, job_id: &str, input: Option<Value>) {
         );
         return;
     }
+    // TS kind runners resolve `passedInput ?? resolveInput(job, …)`
+    // (runner.ts:352): recovery passes no input and reads the saved
+    // record / transcript fallbacks. Resolved here so the research
+    // blank-question refusal (runner.ts:353-357) can fire BEFORE engine
+    // resolution pops a scripted faux engine — the refusal makes no
+    // model call. (TS resolves the engine first; its faux seam is a
+    // pointer, not a consumed queue, so the only observable difference
+    // is refusal precedence over models-not-configured.)
+    let resolved_input = resolve_input(app, &job, input);
+    if job.kind() == "research"
+        && resolved_input
+            .as_ref()
+            .and_then(|i| i.get("question"))
+            .and_then(Value::as_str)
+            .is_none_or(|q| q.trim().is_empty())
+    {
+        app.job_update(
+            job_id,
+            &patch(vec![("error", json!("research question unavailable"))]),
+        );
+        finish_job(
+            app,
+            job_id,
+            json!({"brief": "Research failed: the research question is unavailable.", "sources": []}),
+        );
+        return;
+    }
     let engine = match resolve_job_model(app, job.kind()) {
         Ok(engine) => engine,
         Err(JobRefusal::ModelsNotConfigured(tier)) => {
@@ -1131,13 +1176,13 @@ pub(crate) async fn run_job(app: &App, job_id: &str, input: Option<Value>) {
                 app,
                 job_id,
                 &format!("{MODELS_NOT_CONFIGURED_ERROR} (missing: {tier})"),
-                input,
+                resolved_input.clone(),
             );
             return;
         }
         Err(JobRefusal::KeyMissing(error)) => {
             // parity: runner.ts:258-264
-            refuse(app, job_id, &error, input);
+            refuse(app, job_id, &error, resolved_input.clone());
             return;
         }
     };
@@ -1157,10 +1202,6 @@ pub(crate) async fn run_job(app: &App, job_id: &str, input: Option<Value>) {
         app.inner.jobs.get_job(job_id).and_then(|j| j.usage()),
     ));
     let runner = InterimKindRunner;
-    // TS kind runners resolve `passedInput ?? resolveInput(job, …)`
-    // (runner.ts:352): recovery passes no input and reads the saved
-    // record / transcript fallbacks.
-    let resolved_input = resolve_input(app, &job, input);
     let outcome = runner
         .run(
             app,
@@ -2356,22 +2397,27 @@ mod tests {
         assert_eq!(worker_concurrency_of(&empty), 8);
     }
 
-    // parity: runner.ts parseSources (588-606)
+    // parity: runner.ts parseSources (588-606) — the port lives in
+    // lh-core (`lh_core::jobs::parse_sources`, unit-tested there); this
+    // pins the seam the runner consumes.
     #[test]
     fn parse_sources_extracts_markdown_links_deduped_and_capped() {
         let brief = "See [Alpha](https://a.test/x) and [Again](https://a.test/x) plus [Beta](http://b.test) and [Bad](ftp://no.test).";
-        let sources = parse_sources(brief, &["https://fetched.test/p"]);
+        let sources = parse_sources(brief, &["https://fetched.test/p".to_string()]);
         assert_eq!(
-            sources,
+            json!(sources),
             json!([
                 {"title": "Alpha", "url": "https://a.test/x"},
                 {"title": "Beta", "url": "http://b.test"},
             ])
         );
         // No markdown links: fetched http(s) URLs only.
-        let sources = parse_sources("plain", &["https://f.test/a", "ftp://x.test"]);
+        let sources = parse_sources(
+            "plain",
+            &["https://f.test/a".to_string(), "ftp://x.test".to_string()],
+        );
         assert_eq!(
-            sources,
+            json!(sources),
             json!([{"title": "f.test", "url": "https://f.test/a"}])
         );
     }

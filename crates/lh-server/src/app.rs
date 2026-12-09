@@ -173,6 +173,16 @@ pub(crate) struct Inner {
     /// Wake-turn seam: production is `turn::start_wake_turn`;
     /// `set_wake_runner` injects a scripted runner in tests.
     pub wake_runner: Mutex<Option<Arc<dyn crate::jobs::WakeRunner>>>,
+    /// Search-provider slot (D3). `None` + not injected = resolve live
+    /// from settings/keys per call (`crate::search::live_search_provider`);
+    /// an explicit injection (even `None`) wins — the keyless seam.
+    pub search_provider: Mutex<Option<Arc<dyn crate::search::SearchProvider>>>,
+    /// Whether the search slot holds an explicit injection via
+    /// `set_search_provider` (the compaction injected-flag pattern).
+    pub search_provider_injected: Mutex<bool>,
+    /// Web-fetch seam slot: `None` = the production reqwest fetcher;
+    /// `set_web_fetch` injects a stub in tests.
+    pub web_fetch: Mutex<Option<Arc<dyn crate::search::WebFetch>>>,
 }
 
 /// The LearnHarness service. Clone freely.
@@ -243,6 +253,9 @@ impl App {
                 job_runs: Mutex::new(HashMap::new()),
                 wake: Mutex::new(crate::jobs::WakeStateInner::default()),
                 wake_runner: Mutex::new(None),
+                search_provider: Mutex::new(None),
+                search_provider_injected: Mutex::new(false),
+                web_fetch: Mutex::new(None),
             }),
         })
     }
@@ -285,6 +298,48 @@ impl App {
     /// production default) — the deps builder's enable-switch seam.
     pub(crate) fn compaction_summarizer_injected(&self) -> bool {
         *self.inner.compaction_summarizer_injected.lock().unwrap()
+    }
+
+    /// Inject the search provider (or, with `None`, pin search to
+    /// honestly-unavailable). Tests inject stub providers; production
+    /// never calls this — the live resolver composes per call. Marked
+    /// injected so an explicit `None` means keyless, not "resolve".
+    pub fn set_search_provider(
+        &self,
+        provider: Option<Arc<dyn crate::search::SearchProvider>>,
+    ) {
+        *self.inner.search_provider.lock().unwrap() = provider;
+        *self.inner.search_provider_injected.lock().unwrap() = true;
+    }
+
+    /// The search provider for one tool call: the injected override
+    /// when set, else the live settings/keys resolution (fresh).
+    /// TS: the runner's `searchProvider` seam (runner.ts:379).
+    pub(crate) fn search_provider_seam(
+        &self,
+    ) -> Option<Arc<dyn crate::search::SearchProvider>> {
+        if *self.inner.search_provider_injected.lock().unwrap() {
+            self.inner.search_provider.lock().unwrap().clone()
+        } else {
+            crate::search::live_search_provider(self)
+        }
+    }
+
+    /// Inject the web-fetch seam (tests stub HTTP here; no network).
+    /// `None` restores the production reqwest fetcher.
+    pub fn set_web_fetch(&self, fetcher: Option<Arc<dyn crate::search::WebFetch>>) {
+        *self.inner.web_fetch.lock().unwrap() = fetcher;
+    }
+
+    /// The web-fetch seam for one tool call (production reqwest by
+    /// default). TS: `safeFetch` (web.ts:84) behind its test override.
+    pub(crate) fn web_fetch_seam(&self) -> Arc<dyn crate::search::WebFetch> {
+        self.inner
+            .web_fetch
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::search::ReqwestWebFetch::new()))
     }
 
     /// Newest first.

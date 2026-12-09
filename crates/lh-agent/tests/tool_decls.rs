@@ -8,11 +8,12 @@
 //! parity: learnharness/src/agent/tools.ts:421 (explain switch)
 
 use lh_agent::{tool_decls, AgentKind, ToolSettings};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// In the TS registry, not executable here yet: spec/parity-deviations.md D6.
+/// (`research` left this list in D3: the dispatch intercept in
+/// lh-server executes it.)
 const MISSING: &[&str] = &[
-    "research",
     "pdf",
     "demo",
     "visual",
@@ -54,4 +55,61 @@ fn tool_decls_match_the_ts_app() {
             .collect();
         assert_eq!(actual, expected, "{case}");
     }
+}
+
+fn names(kind: AgentKind, settings: &ToolSettings) -> Vec<String> {
+    tool_decls(kind, settings)
+        .iter()
+        .map(|d| d.name.clone())
+        .collect()
+}
+
+// parity: learnharness/src/agent/tools.ts:317-346 (filterEnabledTools) —
+// research enabled (D3): visible to teacher/prober when the toggle is on,
+// dropped when off; practice stays unfiltered (practice.ts:217-218).
+#[test]
+fn research_decl_visibility_follows_the_toggle_except_practice() {
+    let on = ToolSettings::default();
+    for kind in [AgentKind::Teacher, AgentKind::Prober, AgentKind::Practice] {
+        assert!(
+            names(kind, &on).iter().any(|n| n == "research"),
+            "{kind:?} sees research with the toggle on"
+        );
+    }
+    let off = ToolSettings {
+        research: false,
+        ..Default::default()
+    };
+    for kind in [AgentKind::Teacher, AgentKind::Prober] {
+        assert!(
+            !names(kind, &off).iter().any(|n| n == "research"),
+            "{kind:?} drops research with the toggle off"
+        );
+    }
+    assert!(
+        names(AgentKind::Practice, &off)
+            .iter()
+            .any(|n| n == "research"),
+        "practice is unfiltered — research stays"
+    );
+}
+
+// parity: learnharness/src/agent/tools/web.ts:127-168 — the researcher
+// tool set is exactly web_search + web_fetch, with the TS schemas.
+#[test]
+fn web_tool_decls_are_the_researcher_toolset() {
+    let decls = lh_agent::web_tool_decls();
+    let got: Vec<&str> = decls.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(got, ["web_search", "web_fetch"]);
+    let search = &decls[0];
+    assert_eq!(search.parameters["required"], json!(["query"]));
+    assert_eq!(search.parameters["properties"]["count"]["maximum"], 10);
+    assert_eq!(search.parameters["properties"]["count"]["minimum"], 1);
+    let fetch = &decls[1];
+    assert_eq!(fetch.parameters["required"], json!(["url"]));
+    assert_eq!(
+        lh_agent::RESEARCHER_PROMPT.starts_with("You are a research specialist."),
+        true
+    );
+    assert!(lh_agent::RESEARCHER_PROMPT.ends_with("Suggested next steps."));
 }

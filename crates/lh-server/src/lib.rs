@@ -17,7 +17,10 @@
 
 pub mod compaction;
 pub mod pricing;
+pub mod search;
 pub mod view;
+
+pub use search::{FetchedPage, SearchHit, SearchProvider, WebFetch};
 
 mod app;
 mod appearance;

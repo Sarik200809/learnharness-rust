@@ -637,6 +637,114 @@ pub fn set_steer_ui_inverted(messages: &[Value], message_id: &str, inverted: boo
         .collect()
 }
 
+/// True for http(s) URLs: the only research sources that become links.
+/// TS: `isWebSourceUrl` (`src/core/contracts/jobs.ts:216-223`).
+pub fn is_web_source_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    // WHATWG URL parsing rejects an empty host and whitespace-bearing
+    // authorities; the scheme prefix above is case-sensitive here only
+    // because every caller (the markdown-link regex, the fetch tool's
+    // own URL validation) already saw a lowercase http(s) scheme.
+    !rest.is_empty()
+        && !url.chars().any(char::is_whitespace)
+        && !rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default()
+            .is_empty()
+}
+
+/// The hostname of a URL for display, or the URL's first 40 chars when
+/// it does not parse (TS `hostOf`, `src/agent/subagents/runner.ts:576-583`:
+/// falsy input → `"(no url)"`, `new URL(url).hostname`, catch → slice).
+pub fn host_of(url: &str) -> String {
+    if url.is_empty() {
+        return "(no url)".to_string();
+    }
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default());
+    match authority {
+        Some(authority) if is_web_source_url(url) => {
+            let host_port = authority.rsplit('@').next().unwrap_or_default();
+            if let Some(rest) = host_port.strip_prefix('[') {
+                // IPv6 literal: hostname keeps the brackets (WHATWG).
+                match rest.find(']') {
+                    Some(end) => format!("[{}]", &rest[..end]),
+                    None => url.chars().take(40).collect(),
+                }
+            } else {
+                let host = host_port.split(':').next().unwrap_or_default();
+                if host.is_empty() {
+                    url.chars().take(40).collect()
+                } else {
+                    host.to_string()
+                }
+            }
+        }
+        _ => url.chars().take(40).collect(),
+    }
+}
+
+/// Sources for a research result: markdown links cited in the brief,
+/// else fetched URLs (deduped, http(s) only, capped at 10). Fetched
+/// URLs are recorded before the fetch tool validates their scheme, so
+/// the http(s) gate lives here. TS: `parseSources`
+/// (`src/agent/subagents/runner.ts:588-606`).
+pub fn parse_sources(brief: &str, fetched_urls: &[String]) -> Vec<Value> {
+    let mut sources: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The TS regex: /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g
+    let bytes = brief.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(close_rel) = brief[i..].find("](") {
+                let title_start = i + 1;
+                let url_start = i + close_rel + 2;
+                let mut end = url_start;
+                while end < bytes.len()
+                    && bytes[end] != b')'
+                    && !matches!(bytes[end], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+                {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b')' && end > url_start {
+                    // The regex matched — it is consumed even when the
+                    // title is blank or the URL was already seen.
+                    let raw_url = &brief[url_start..end];
+                    let title = brief[title_start..i + close_rel].trim();
+                    if (raw_url.starts_with("http://") || raw_url.starts_with("https://"))
+                        && !title.is_empty()
+                        && seen.insert(raw_url.to_string())
+                    {
+                        sources.push(json!({"title": title, "url": raw_url}));
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if sources.is_empty() {
+        for url in fetched_urls {
+            if seen.contains(url) || !is_web_source_url(url) {
+                continue;
+            }
+            seen.insert(url.clone());
+            sources.push(json!({"title": host_of(url), "url": url}));
+        }
+    }
+    sources.truncate(10);
+    sources
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::Map;
@@ -1161,5 +1269,61 @@ mod tests {
             back["delivery"],
             json!({"kind": "result", "status": "pending"})
         );
+    }
+
+    // parity: learnharness/src/agent/subagents/runner.ts:588-606 — brief
+    // links win over fetched URLs; dedupe; cap 10; http(s) only.
+    #[test]
+    fn parse_sources_brief_links_win_dedupe_and_cap() {
+        let fetched = vec!["https://fetched.test/a".to_string()];
+        let brief = "See [Docs](https://x.test/docs) and [Again](https://x.test/docs) \
+                     and [](https://x.test/blank) and [ spaced ](https://x.test/s) \
+                     and [Ftp](ftp://x.test/f)";
+        let sources = parse_sources(brief, &fetched);
+        assert_eq!(
+            sources,
+            vec![
+                json!({"title": "Docs", "url": "https://x.test/docs"}),
+                json!({"title": "spaced", "url": "https://x.test/s"}),
+            ],
+            "fetched URLs never consulted when the brief cites links"
+        );
+
+        let mut many = String::new();
+        for n in 0..12 {
+            many.push_str(&format!("[t{n}](https://x.test/{n}) "));
+        }
+        let sources = parse_sources(&many, &[]);
+        assert_eq!(sources.len(), 10, "cap 10 (runner.ts:605)");
+        assert_eq!(sources[0]["url"], "https://x.test/0");
+        assert_eq!(sources[9]["url"], "https://x.test/9");
+    }
+
+    // parity: runner.ts:598-603 — fetched fallback with host titles.
+    #[test]
+    fn parse_sources_fetched_fallback_filters_and_dedupes() {
+        let fetched = vec![
+            "https://www.sigmajs.org/docs".to_string(),
+            "https://www.sigmajs.org/docs".to_string(),
+            "ftp://files.test/x".to_string(),
+            "notaurl".to_string(),
+            "https://example.com/a?b=1".to_string(),
+        ];
+        let sources = parse_sources("no links here", &fetched);
+        assert_eq!(
+            sources,
+            vec![
+                json!({"title": "www.sigmajs.org", "url": "https://www.sigmajs.org/docs"}),
+                json!({"title": "example.com", "url": "https://example.com/a?b=1"}),
+            ]
+        );
+        assert!(parse_sources("", &[]).is_empty());
+        assert!(is_web_source_url("http://x.test"));
+        assert!(!is_web_source_url("https://"));
+        assert!(!is_web_source_url("https://exa mple.com"));
+        assert!(!is_web_source_url("//x.test/path"));
+        assert_eq!(host_of(""), "(no url)");
+        assert_eq!(host_of("https://user@x.test:8080/p"), "x.test");
+        assert_eq!(host_of("garbage"), "garbage");
     }
 }

@@ -7,6 +7,7 @@ pub mod chat;
 pub mod citations;
 pub mod compaction;
 pub mod content_reader;
+pub mod coverage;
 pub mod ids;
 pub mod jobs;
 pub mod math_delims;
