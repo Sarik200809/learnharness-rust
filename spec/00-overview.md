@@ -23,9 +23,14 @@ Size of the reference app: about 90k lines of app code (≈43k `src/`, ≈42k `c
 
 ## Goals (in priority order)
 
-1. **No regressions.** Every user-visible behavior, limit, default, error and on-disk
-   format survives. Existing data directories (`LH_DATA_DIR`) and auth files load with no
-   migration step. "Regression" is defined in [Parity](#what-parity-means).
+1. **No regressions — parity is the floor.** Every user-visible behavior, limit, default,
+   error and on-disk format survives. Existing data directories (`LH_DATA_DIR`) and auth
+   files load with no migration step. "Regression" is defined in
+   [Parity](#what-parity-means). On top of that floor, the port is expected to be a *better*
+   app where Rust measurably allows it (owner vision, 09 Dec 2026): faster startup and local
+   work (persistence, rendering, search), lower memory, and correctness by construction
+   (ownership and types replacing runtime checks). Improvements are benchmarked and
+   deviation-logged; see `AGENTS.md` rule 8.
 2. **DevX: easy to work with and AI-native.** Most code will be written by AI agents, so the
    codebase is shaped for them: small crates with one job each, contracts written down next
    to the code, fast tests, deterministic fixtures, and a scripted fake provider so no test
@@ -46,14 +51,20 @@ Size of the reference app: about 90k lines of app code (≈43k `src/`, ≈42k `c
 | Backend stack | Proposed in [07](07-architecture.md) | Owner to confirm. |
 | Data formats unchanged | Fixed (follows from goal 1) | [01](01-data-and-storage.md). |
 | Licence AGPL-3.0 | Fixed | Same as upstream. |
+| Optimize as you port | Fixed by owner (09 Dec 2026) | Idiomatic Rust and measured improvements ship per unit, parity-gated; not deferred to a post-parity pass. Replaces the earlier "no redesign during port" stance. `AGENTS.md` rules 1, 4, 8. |
 
 ## Non-goals
 
-- Changing teaching behavior, prompts or pedagogy. Prompt files are copied, not rewritten.
-- Improving or redesigning the UI during the port. The port matches the current UI; redesign
-  is a separate project after parity.
-- New features. Bug fixes found during porting are logged in `spec/parity-deviations.md`
-  (one line each, with the TS behavior) and fixed only after the owner approves them.
+- Changing teaching behavior, prompts or pedagogy without an owner decision. Prompt files
+  are copied, not rewritten. (Idiomatic restructuring of the Rust code around them is
+  in scope; changing what the prompts *say* still needs the owner.)
+- Unmeasured redesign. Improvements during the port are welcome — startup, memory,
+  rendering, persistence, search, correctness by construction — but each carries
+  before/after numbers and a parity-deviation line where behavior differs. Work that
+  cannot be measured does not ship.
+- New features that change product semantics. Bug fixes found during porting are logged in
+  `spec/parity-deviations.md` (one line each, with the TS behavior) and fixed only after
+  the owner approves them.
 - Multi-user or web hosting. Like today, one local owner per data/auth profile.
 
 ## What parity means

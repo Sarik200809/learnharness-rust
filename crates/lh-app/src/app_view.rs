@@ -321,6 +321,26 @@ impl LearnHarnessApp {
                         self.refresh_active_view(window, cx);
                     }
                 }
+                AppEvent::CompactionChanged { chat_id, .. } => {
+                    if self.active_chat_id() == Some(chat_id.as_str()) {
+                        self.refresh_active_view(window, cx);
+                    }
+                }
+                AppEvent::JobsChanged { chat_id } => {
+                    if self.active_chat_id() == Some(chat_id.as_str()) {
+                        self.refresh_active_view(window, cx);
+                    }
+                }
+                AppEvent::ExtractionChanged { chat_id, .. } => {
+                    if self.active_chat_id() == Some(chat_id.as_str()) {
+                        self.refresh_active_view(window, cx);
+                    }
+                }
+                AppEvent::SideChatsChanged { chat_id } => {
+                    if self.active_chat_id() == Some(chat_id.as_str()) {
+                        self.refresh_active_view(window, cx);
+                    }
+                }
             },
             UiEvent::Resync => {
                 self.refresh_chat_list(window, cx);

@@ -103,3 +103,101 @@ test("tool calls go to the host and finishTurn can end the run", async () => {
 	assert.deepEqual(roles, ["user", "assistant", "toolResult"]);
 	host.close();
 });
+
+// Side-chat delivery hooks (S2): prepareNextTurnWithContext appends
+// host entries mid-run; a validateContext {error} throws through Pi's
+// failed-response lifecycle, synthesizing the exact local-refusal
+// assistant (empty text, zero usage, exact errorMessage).
+const sidePassthrough = {
+	"hook.convertToLlm": ({ messages }) =>
+		({
+			messages: messages.map((m) =>
+				m.role === "custom"
+					? { role: "user", content: m.content, timestamp: m.timestamp }
+					: (({ id, ...rest }) => rest)(m),
+			),
+		}),
+	"tool.execute": () => ({ content: [{ type: "text", text: "ok" }], details: null, isError: false }),
+};
+
+test("contextUpdates entries append mid-run via prepareNextTurnWithContext", async () => {
+	const entry = {
+		id: "exchange_side_x_update_1",
+		role: "custom",
+		customType: "side-question",
+		content: "ENTRY-TEXT",
+		display: false,
+		timestamp: 5,
+		details: { threadId: "side_x", updates: [] },
+	};
+	let updatesCalls = 0;
+	const host = startHost({
+		...sidePassthrough,
+		"hook.contextUpdates": ({ messages }) => {
+			updatesCalls++;
+			assert.ok(messages.some((m) => m.role === "toolResult"), "live messages incl. tool result");
+			return { messages: [entry] };
+		},
+		"hook.validateContext": ({ messages }) => {
+			assert.ok(messages.length >= 2);
+			return {};
+		},
+	});
+	const r = await host.call("agent.run", {
+		runId: "r-side-1",
+		model: {
+			provider: "faux",
+			id: "faux",
+			faux: {
+				steps: [
+					{ content: [{ type: "toolCall", id: "call_1", name: "noop", arguments: {} }] },
+					{ content: [{ type: "text", text: "after entry" }] },
+				],
+			},
+		},
+		systemPrompt: "s",
+		tools: [{ name: "noop", description: "n", parameters: { type: "object", properties: {} } }],
+		messages: [],
+		prompt: [{ role: "user", content: "go", timestamp: 1 }],
+		hooks: { contextUpdates: true, validateContext: true },
+	});
+	assert.equal(updatesCalls, 1);
+	const ids = r.messages.map((m) => m.id);
+	assert.ok(ids.includes("exchange_side_x_update_1"), "entry in transcript");
+	const entryAt = r.messages.findIndex((m) => m.id === "exchange_side_x_update_1");
+	const replyAt = r.messages.findIndex((m) => m.content?.[0]?.text === "after entry");
+	assert.ok(entryAt >= 0 && replyAt > entryAt, "entry precedes the reply that saw it");
+	host.close();
+});
+
+test("validateContext error synthesizes the zero-usage budget failure", async () => {
+	const BUDGET = "New side-chat exchanges exceed the selected model's context budget.";
+	const host = startHost({
+		...sidePassthrough,
+		"hook.validateContext": () => ({ error: BUDGET }),
+	});
+	const r = await host.call("agent.run", {
+		runId: "r-side-2",
+		model: {
+			provider: "faux",
+			id: "faux",
+			faux: { steps: [{ content: [{ type: "text", text: "never reached" }] }] },
+		},
+		systemPrompt: "s",
+		tools: [],
+		messages: [],
+		prompt: [{ role: "user", content: "go", timestamp: 1 }],
+		hooks: { validateContext: true },
+	});
+	const last = r.messages.at(-1);
+	assert.equal(last.role, "assistant");
+	assert.equal(last.stopReason, "error");
+	assert.equal(last.errorMessage, BUDGET);
+	assert.deepEqual(last.content, [{ type: "text", text: "" }]);
+	assert.equal(last.usage.input, 0);
+	assert.equal(last.usage.output, 0);
+	assert.equal(last.usage.totalTokens, 0);
+	assert.equal(last.usage.cost.total, 0);
+	assert.equal(r.errorMessage, BUDGET);
+	host.close();
+});

@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 lh-core.workspace = true
 lh-pi-protocol.workspace = true
+lh-browser = { path = "../lh-browser" }
 serde_json.workspace = true
 regex.workspace = true
 

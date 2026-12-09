@@ -1,0 +1,29 @@
+[package]
+name = "lh-media"
+description = "LearnHarness image handling: MIME sniffing, header dimension checks, EXIF orientation, resize ladder and snapshot normalization."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image.workspace = true
+sha2.workspace = true
+base64.workspace = true
+# Pinned: pdfium-bundled embeds chromium/8066 libpdfium; pdfium-render
+# >= 0.9.5's pdfium_latest bindings (8125) require symbols absent from that
+# lib (FPDF_StructElement_GetRawType). 0.9.4's latest = 7881 bindings.
+pdfium-render = "=0.9.4"
+pdfium-bundled = { version = "0.2", features = ["bundled"] }
+regex.workspace = true
+# SVG rasterization + annotation protocol (svg.rs). Versions pin the
+# resvg/usvg/fontdb/roxmltree already locked transitively (gpui-component
+# via lh-app, usvg 0.49) so the graph keeps a single resvg on weak machines;
+# tiny-skia comes via resvg's re-export. fontdb is usvg 0.49's 0.24 line.
+resvg = "=0.49.0"
+usvg = "=0.49.0"
+fontdb = "=0.24.0"
+roxmltree = "=0.21.2"
+
+[dev-dependencies]
+tempfile.workspace = true
+image.workspace = true

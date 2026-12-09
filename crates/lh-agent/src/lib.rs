@@ -2,19 +2,48 @@
 //! `src/agent/tools.ts` in the TypeScript reference.
 
 mod decls;
+pub mod demo;
+pub mod extraction;
+pub mod heal;
 pub mod options;
+pub mod plugin_contributions;
+pub mod visual;
+pub use plugin_contributions::{
+    PluginContributions, PluginToolContribution, PluginToolExecute,
+};
 pub use options::{answer_tool_result, display_options, question_kind, DisplayOption};
 
-pub use decls::tool_decls;
+pub use decls::{
+    pdf_reader_tool_decls, researcher_pdf_tool_decls, tool_decls, web_tool_decls,
+};
+/// The demo-builder sub-agent's prompt and result formatting.
+/// parity: learnharness/src/agent/subagents/demo-builder.ts:49-203 — spec 03 §4
+pub use demo::{
+    demo_builder_prompt, demo_tool_decls, failure_summary, format_run_result, js_len,
+    js_to_fixed_1, summarize_counts, DEMO_BUILDER_INSTRUCTIONS,
+};
+/// The visual-maker sub-agent's prompts, declarations and helpers.
+/// parity: learnharness/src/agent/subagents/visual-maker.ts:78-203 — spec 03 §4
+pub use visual::{
+    compose_visual_instructions, crop_look_message, snippet_around, tool_is_error, tool_text,
+    visual_initial_prompt, visual_tool_decls, VisualMode, LOOK_MESSAGE, UNLOOKED_FINISH_MESSAGE,
+    VISUAL_IMAGE_INSTRUCTIONS, VISUAL_INSTRUCTIONS, VISUAL_PDF_INSTRUCTIONS,
+};
 
 use lh_core::{
+    citations::expand_citations_for_model,
+    compaction::{active_compaction_index, kept_index_for},
     plan::{PlanEdge, PlanNode, PlanTree},
-    question::QuestionAnswer,
+    plugin_questions::{
+        native_answer_content, plugin_question_result_matches,
+        read_plugin_question_message_annotation, read_plugin_problem_submission,
+        PluginQuestionAnnotationRead, PluginQuestionOccurrence, PluginSubmissionImages,
+    },
 };
 use lh_pi_protocol::ToolResult;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -60,11 +89,55 @@ pub fn agent_kind_for(practice: bool, messages: &[Value]) -> AgentKind {
     AgentKind::Prober
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ToolSettings {
     pub explain: bool,
     pub claude_family: bool,
+    /// Job-tool toggles (`agent.tools.<name>`; absent = enabled). TS:
+    /// `TOGGLEABLE_TOOLS` + `filterEnabledTools`
+    /// (`src/core/pending.ts:87,106-114`); applied to the prober/teacher
+    /// registries only — practice stays unfiltered
+    /// (`src/agent/tools/practice.ts:201-218`).
+    pub research: bool,
+    pub demo: bool,
+    pub visual: bool,
+    pub pdf: bool,
 }
+
+impl Default for ToolSettings {
+    /// Absent settings keys resolve enabled for the job toggles
+    /// (`filterEnabledTools`: only an explicit `false` drops a tool).
+    fn default() -> Self {
+        Self {
+            explain: false,
+            claude_family: false,
+            research: true,
+            demo: true,
+            visual: true,
+            pdf: true,
+        }
+    }
+}
+
+/// The researcher sub-agent's system prompt, verbatim.
+/// parity: learnharness/src/agent/subagents/researcher.ts:19-68 — spec 03 §4
+/// (stored as a prompt file like the teacher segments; it is NOT a
+/// composable segment — the TS const is unconditional, pdf tools or not).
+pub const RESEARCHER_PROMPT: &str = include_str!("../prompts/researcher/10-researcher.md");
+
+/// The pdf-reader sub-agent's system prompt, verbatim.
+/// parity: learnharness/src/agent/subagents/pdf-reader.ts:30-59 — spec 03 §4
+/// (stored as a prompt file like the researcher prompt; not a composable
+/// segment — the TS const is unconditional).
+pub const PDF_READER_PROMPT: &str = include_str!("../prompts/pdf-reader/10-pdf-reader.md");
+
+/// The side-chat model's base fragment, verbatim (not editable).
+/// parity: learnharness/src/agent/prompts/side-chat/00-base.md — spec 03 §5.1
+pub const SIDE_CHAT_BASE: &str = include_str!("../prompts/side-chat/00-base.md");
+
+/// The side-chat model's final brevity fragment, verbatim (not editable).
+/// parity: learnharness/src/agent/prompts/side-chat/90-style.md — spec 03 §5.1
+pub const SIDE_CHAT_STYLE: &str = include_str!("../prompts/side-chat/90-style.md");
 
 const BASE_PROMPT: &str = include_str!("../prompts/system-prompt.md");
 const PROBER_PROMPTS: &[(&str, &str)] = &[(
@@ -141,18 +214,81 @@ const SHARED_PROMPTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Compose the source prompt as `teacher-agent.ts` + `prompt-segments.ts` do.
-/// TODO: honor the settings-driven prompt override directory when that settings
-/// reader is available to this crate.
-pub fn system_prompt(kind: AgentKind) -> String {
-    let mut segments: Vec<&str> = Vec::new();
+/// The Claude Code provider id.
+/// parity: learnharness/src/core/contracts/claude-code.ts:1 — spec 02 §2.3
+pub const CLAUDE_CODE_PROVIDER: &str = "claude-code";
+
+/// The teacher prose-delivery rule appended for Claude-family teacher runs.
+/// parity: learnharness/src/agent/narration-guard.ts:19-24 — spec 02 §2.3
+pub const SEND_TO_USER_DELIVERY_RULE: &str = "## Delivering your prose\n\nDeliver learner-facing prose through `send_to_user`; ordinary response text may be converted into summarized thinking instead of reaching the learner. Send the complete explanation, example, or commentary before calling the accompanying question tool. Question-only turns do not require an extra message. A question whose response contains narration but no delivered prose may be rejected so you can deliver the missing explanation and retry.";
+
+/// Whether a model is Claude-family for `send_to_user` purposes: the
+/// Claude Code provider, or a model id containing "claude" (any case).
+/// parity: learnharness/src/agent/tools/send-to-user.ts:10-12 — spec 02 §2.3
+pub fn needs_send_to_user(provider: &str, model_id: &str) -> bool {
+    provider == CLAUDE_CODE_PROVIDER || model_id.to_lowercase().contains("claude")
+}
+
+/// Whether `send_to_user` (and its teacher delivery rule) apply: prober or
+/// teacher only, never with a caller-overridden tool registry, and only for
+/// Claude-family models.
+/// parity: learnharness/src/agent/tools/send-to-user.ts:16-22 — spec 02 §2.3
+pub fn send_to_user_applies(
+    kind: AgentKind,
+    provider: &str,
+    model_id: &str,
+    tools_overridden: bool,
+) -> bool {
+    matches!(kind, AgentKind::Prober | AgentKind::Teacher)
+        && !tools_overridden
+        && needs_send_to_user(provider, model_id)
+}
+
+/// The delivery-rule text rides only the teacher: the prober gets the tool
+/// but not the rule.
+/// parity: learnharness/src/agent/narration-guard.ts:26-32,
+/// learnharness/src/agent/teacher-agent.ts:327-332 — spec 02 §2.3
+pub fn narration_guard_applies(
+    kind: AgentKind,
+    provider: &str,
+    model_id: &str,
+    tools_overridden: bool,
+) -> bool {
+    kind == AgentKind::Teacher && send_to_user_applies(kind, provider, model_id, tools_overridden)
+}
+
+/// One source prompt segment: its mirror-layout path (the settings-switch
+/// and override-file key) and its compiled-in source text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptSegment {
+    pub path: String,
+    pub source: &'static str,
+}
+
+/// The source segments for one agent, in composition order: the shared base,
+/// the agent's own fragments sorted by filename, then the shared fragments
+/// (practice: no base, its own directory, and the curated shared allowlist).
+/// The segment list is always derived from source — an override keyed to a
+/// segment the source no longer ships never composes.
+/// parity: learnharness/src/agent/prompt-segments.ts:67-97 — spec 02 §2.12
+pub fn source_segments(kind: AgentKind) -> Vec<PromptSegment> {
+    let (own, dir): (&[(&str, &str)], &str) = match kind {
+        AgentKind::Prober => (PROBER_PROMPTS, "prober"),
+        AgentKind::Teacher => (TEACHER_PROMPTS, "teacher"),
+        AgentKind::Practice => (PRACTICE_PROMPTS, "practice"),
+    };
+    let mut out = Vec::new();
     if kind != AgentKind::Practice {
-        segments.push(BASE_PROMPT);
+        out.push(PromptSegment {
+            path: "system-prompt.md".to_string(),
+            source: BASE_PROMPT,
+        });
     }
-    match kind {
-        AgentKind::Prober => segments.extend(PROBER_PROMPTS.iter().map(|x| x.1)),
-        AgentKind::Teacher => segments.extend(TEACHER_PROMPTS.iter().map(|x| x.1)),
-        AgentKind::Practice => segments.extend(PRACTICE_PROMPTS.iter().map(|x| x.1)),
+    for (name, source) in own {
+        out.push(PromptSegment {
+            path: format!("{dir}/{name}"),
+            source,
+        });
     }
     let allow = [
         "10-voice.md",
@@ -161,15 +297,179 @@ pub fn system_prompt(kind: AgentKind) -> String {
         "35-side-conversations.md",
         "40-formatting.md",
     ];
-    segments.extend(
-        SHARED_PROMPTS
-            .iter()
-            .filter(|(n, _)| kind != AgentKind::Practice || allow.contains(n))
-            .map(|x| x.1),
-    );
+    for (name, source) in SHARED_PROMPTS
+        .iter()
+        .filter(|(n, _)| kind != AgentKind::Practice || allow.contains(n))
+    {
+        out.push(PromptSegment {
+            path: format!("shared/{name}"),
+            source,
+        });
+    }
+    out
+}
+
+/// The pure fragment grammar: numeric order key + `-` + word/dot/hyphen
+/// characters + `.md`.
+/// parity: learnharness/src/core/prompt-segments.ts:17 (FRAGMENT_RE) — spec 02 §2.12
+fn is_fragment(file: &str) -> bool {
+    let Some(stem) = file.strip_suffix(".md") else {
+        return false;
+    };
+    let Some((digits, rest)) = stem.split_once('-') else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Validate a segment path against the mirror layout under the override
+/// directory: the shared base at the root, or `<dir>/<fragment>` with no
+/// traversal, absolute, or empty components.
+/// parity: learnharness/src/core/prompt-segments.ts:45-50 — spec 02 §2.12
+pub fn is_valid_segment_path(segment_path: &str) -> bool {
+    if segment_path == "system-prompt.md" {
+        return true;
+    }
+    let Some((dir, file)) = segment_path.split_once('/') else {
+        return false;
+    };
+    matches!(dir, "prober" | "teacher" | "practice" | "shared")
+        && !file.contains('/')
+        && is_fragment(file)
+}
+
+/// Compose effective segment texts: a segment composes its override text
+/// only when its settings switch is on AND an override file is present
+/// (`overrides` holds exactly the readable files); an enabled empty
+/// override contributes nothing and never falls back to source. Each
+/// effective text is trimmed, empty ones drop, and the rest join with
+/// `\n\n---\n\n`. Override entries keyed to non-source paths are ignored.
+/// parity: learnharness/src/agent/teacher-agent.ts:95-102,
+/// learnharness/src/agent/prompt-segments.ts:105-125 — spec 02 §2.12
+pub fn compose_prompt_segments(
+    segments: &[PromptSegment],
+    switches: &HashMap<String, bool>,
+    overrides: &HashMap<String, String>,
+) -> String {
     segments
-        .into_iter()
+        .iter()
+        .map(|s| {
+            let enabled = switches.get(&s.path) == Some(&true) && overrides.contains_key(&s.path);
+            if enabled {
+                overrides.get(&s.path).unwrap().as_str()
+            } else {
+                s.source
+            }
+        })
         .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
+}
+
+/// Read one override file from the override directory (`<data>/prompts`),
+/// or `None` when the path is invalid or the file is unreadable.
+/// parity: learnharness/src/agent/prompt-segments.ts:46-60,
+/// learnharness/config.ts:133 — spec 02 §2.12
+pub fn read_prompt_override(dir: &Path, segment_path: &str) -> Option<String> {
+    if !is_valid_segment_path(segment_path) {
+        return None;
+    }
+    let mut file = dir.to_path_buf();
+    for part in segment_path.split('/') {
+        file.push(part);
+    }
+    fs::read_to_string(file).ok()
+}
+
+/// Compose the full system prompt honoring prompt overrides and the
+/// Claude-family teacher delivery rule.
+///
+/// `claude_family` is the already-resolved
+/// [`needs_send_to_user`] predicate for the turn's model (the caller owns
+/// provider/model resolution); `tools_overridden` mirrors a caller-supplied
+/// tool registry, which suppresses both the tool and the rule. `switches`
+/// is the settings record's `agent.prompts` map (absent key = off);
+/// `override_dir` is `<data>/prompts` — the caller (lh-server) owns
+/// settings and the data directory, so this crate only receives them.
+/// parity: learnharness/src/agent/teacher-agent.ts:95-102,327-332 — spec 02 §2.3, §2.12
+pub fn system_prompt_with(
+    kind: AgentKind,
+    claude_family: bool,
+    tools_overridden: bool,
+    switches: &HashMap<String, bool>,
+    override_dir: Option<&Path>,
+) -> String {
+    let segments = source_segments(kind);
+    let mut overrides: HashMap<String, String> = HashMap::new();
+    if let Some(dir) = override_dir {
+        for segment in &segments {
+            if switches.get(&segment.path) == Some(&true) {
+                if let Some(text) = read_prompt_override(dir, &segment.path) {
+                    overrides.insert(segment.path.clone(), text);
+                }
+            }
+        }
+    }
+    let composed = compose_prompt_segments(&segments, switches, &overrides);
+    if kind == AgentKind::Teacher && claude_family && !tools_overridden {
+        format!("{composed}\n\n---\n\n{SEND_TO_USER_DELIVERY_RULE}")
+    } else {
+        composed
+    }
+}
+
+/// Compose the pure source prompt as `teacher-agent.ts` +
+/// `prompt-segments.ts` do — no overrides, no Claude-family delivery rule.
+/// Byte-identical to the TS switches-less composition.
+pub fn system_prompt(kind: AgentKind) -> String {
+    system_prompt_with(kind, false, false, &HashMap::new(), None)
+}
+
+/// The shared appendix the side model composes, in order (keys are the
+/// override paths). parity: `SIDE_SHARED_FRAGMENTS` in
+/// learnharness/src/agent/side-chat.ts:37 — spec 03 §5.1
+const SIDE_SHARED_FRAGMENTS: [&str; 3] = [
+    "shared/10-voice.md",
+    "shared/15-accuracy.md",
+    "shared/40-formatting.md",
+];
+
+/// Compose the side model's system prompt, fresh per call: the fixed
+/// side base, then the curated shared appendix (voice, accuracy,
+/// formatting — honoring the learner's enabled overrides by the same
+/// key the other agents use), then the fixed side-only brevity
+/// fragment last. Neither side-specific fragment is editable; an
+/// enabled empty override contributes nothing and never falls back.
+/// parity: learnharness/src/agent/side-chat.ts:49-60
+/// (`composeSideChatInstructions`) — spec 03 §5.1
+pub fn compose_side_chat_instructions(
+    switches: &HashMap<String, bool>,
+    override_dir: Option<&Path>,
+) -> String {
+    let mut segments: Vec<String> = vec![SIDE_CHAT_BASE.to_string()];
+    for key in SIDE_SHARED_FRAGMENTS {
+        let overridden = if switches.get(key) == Some(&true) {
+            override_dir.and_then(|dir| read_prompt_override(dir, key))
+        } else {
+            None
+        };
+        let source = SHARED_PROMPTS
+            .iter()
+            .find(|(name, _)| format!("shared/{name}") == key)
+            .map(|(_, source)| *source)
+            .unwrap_or("");
+        segments.push(overridden.unwrap_or_else(|| source.to_string()));
+    }
+    segments.push(SIDE_CHAT_STYLE.to_string());
+    segments
+        .iter()
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n---\n\n")
@@ -477,24 +777,220 @@ pub fn finish_turn_action(
 }
 
 
-/// Project persisted messages to model-facing messages (`native-messages.ts`).
-pub fn to_llm_messages(messages: &[Value]) -> Vec<Value> {
-    messages.iter().filter_map(|m| {
-        let ct = m["customType"].as_str().unwrap_or("");
-        if ct == "plan-block" || ct == "problem-dismissed" || (ct == "side-question" && m["content"].as_str().unwrap_or("").is_empty()) { return None; }
-        let mut out = m.clone();
-        if let Some(o) = out.as_object_mut() {
-            o.remove("id");
-            o.remove("cliContextWindow");
-            o.remove("lhQuestions");
-            o.remove("lhQuestionOccurrence");
-            if m["role"] == "custom" {
-                let content = m["content"].as_str().unwrap_or("");
-                *o = json!({"role":"user","content":[{"type":"text","text":content}],"timestamp":m["timestamp"]}).as_object().cloned().unwrap_or_default();
+/// The hard-invariant wording for an aborted turn's unanswered calls.
+/// TS: `INTERRUPTED_TEXT` in `src/core/native-messages.ts:59-60`.
+pub const INTERRUPTED_TEXT: &str =
+    "The question was interrupted — the learner never answered; continue without holding a result for it.";
+
+/// Learner citations are links in the record; the wire carries them
+/// expanded — string content and text blocks alike.
+/// TS: `expandUserCitations` in `src/core/native-messages.ts:631-634`.
+fn expand_user_citations(mut message: Value) -> Value {
+    match message.get("content").cloned() {
+        Some(Value::String(s)) => {
+            message["content"] = json!(expand_citations_for_model(&s));
+        }
+        Some(Value::Array(blocks)) => {
+            let expanded: Vec<Value> = blocks
+                .into_iter()
+                .map(|b| {
+                    if b.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(text) = b.get("text").and_then(Value::as_str) {
+                            let mut b = b.clone();
+                            b["text"] = json!(expand_citations_for_model(text));
+                            return b;
+                        }
+                    }
+                    b
+                })
+                .collect();
+            message["content"] = Value::Array(expanded);
+        }
+        _ => {}
+    }
+    message
+}
+
+/// The ids of every toolResult in `tail` (for the dangling-call scan).
+/// TS: `resultIdsFrom` in `src/core/native-messages.ts:621-629`.
+fn result_ids_from(tail: &[Value]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for m in tail {
+        if m.get("role").and_then(Value::as_str) == Some("toolResult") {
+            if let Some(id) = m.get("toolCallId").and_then(Value::as_str) {
+                ids.insert(id.to_string());
             }
         }
-        Some(out)
-    }).collect()
+    }
+    ids
+}
+
+/// Project persisted messages to model-facing messages — the ONE
+/// model-facing seam (the agent's `convertToLlm`). TS:
+/// `toLlmMessages` in `src/core/native-messages.ts:654-748`.
+///
+/// - user/assistant/toolResult pass through verbatim (signatures,
+///   usage, provider stamps native) minus the record `id` and the
+///   app-only `cliContextWindow`/`lhQuestions`/`lhQuestionOccurrence`;
+///   learner citations expand at the wire.
+/// - markers flatten to a user message carrying their content;
+///   plan-block, problem-dismissed, and empty side-question markers
+///   are filtered; practice-thinking carries its images;
+///   plugin-problem-submission renders its native answer content.
+/// - THE COMPACTION CUT: the active marker's summary renders ONCE as
+///   the head and the span before the cut is gone; every compaction
+///   marker in the retained tail is then skipped. `kept == 0` and an
+///   unresolved cut (`kept == -1`, even when an older marker is
+///   valid) degrade to the full history with marker texts inline.
+/// - a leading system message (Pi request chrome, never persisted in
+///   the record) carries ahead of the compaction head verbatim.
+/// - dangling calls from non-error/non-aborted assistants get a
+///   synthesized `INTERRUPTED_TEXT` result (plugin questions match
+///   by exact occurrence instead); error/aborted generations get
+///   none. Never throws.
+pub fn to_llm_messages(messages: &[Value]) -> Vec<Value> {
+    let mut start = 0usize;
+    let mut head: Option<Value> = None;
+    if let Some(active_idx) = active_compaction_index(messages) {
+        let active = &messages[active_idx];
+        let kept = kept_index_for(messages, active);
+        if kept > 0 {
+            start = kept as usize;
+            head = Some(json!({
+                "role": "user",
+                "content": [{"type": "text", "text": active.get("content").and_then(Value::as_str).unwrap_or("")}],
+                "timestamp": active.get("timestamp").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
+    let leading = messages
+        .first()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+        .cloned();
+    let mut out: Vec<Value> = Vec::new();
+    if let Some(leading) = &leading {
+        out.push(leading.clone());
+    }
+    if let Some(head) = &head {
+        out.push(head.clone());
+    }
+    let from = if leading.is_some() { start.max(1) } else { start };
+    for i in from..messages.len() {
+        let m = &messages[i];
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "custom" {
+            let custom_type = m.get("customType").and_then(Value::as_str).unwrap_or("");
+            if custom_type == "plan-block" || custom_type == "problem-dismissed" {
+                continue;
+            }
+            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            if custom_type == "side-question" && content.is_empty() {
+                continue;
+            }
+            // The head supersedes every compaction marker; without a
+            // resolved head the full-history fallback keeps them.
+            if custom_type == "compaction" && head.is_some() {
+                continue;
+            }
+            let timestamp = m.get("timestamp").cloned().unwrap_or(Value::Null);
+            let blocks: Vec<Value> = if custom_type == "plugin-problem-submission" {
+                match read_plugin_problem_submission(m.get("details").unwrap_or(&Value::Null)) {
+                    Some(submission) => {
+                        let images = submission.images.map(|images| PluginSubmissionImages {
+                            answer: images.submission,
+                            thinking: images.thinking,
+                            reading_thinking: Vec::new(),
+                        });
+                        native_answer_content(content, images.as_ref())
+                    }
+                    None => vec![json!({"type": "text", "text": content})],
+                }
+            } else {
+                let text = if custom_type == "practice-thinking" || custom_type == "side-question" {
+                    expand_citations_for_model(content)
+                } else {
+                    content.to_string()
+                };
+                let mut blocks = vec![json!({"type": "text", "text": text})];
+                if custom_type == "practice-thinking" {
+                    if let Some(images) = m
+                        .get("details")
+                        .and_then(|d| d.get("images"))
+                        .and_then(Value::as_array)
+                    {
+                        blocks.extend(images.iter().cloned());
+                    }
+                }
+                blocks
+            };
+            out.push(json!({"role": "user", "content": blocks, "timestamp": timestamp}));
+            continue;
+        }
+        // Strip app-only record/CLI metadata; the wire is native shape.
+        let mut native = m.clone();
+        if let Some(obj) = native.as_object_mut() {
+            obj.remove("id");
+            obj.remove("cliContextWindow");
+            obj.remove("lhQuestions");
+            obj.remove("lhQuestionOccurrence");
+        }
+        out.push(if role == "user" {
+            expand_user_citations(native)
+        } else {
+            native
+        });
+        // Repair unanswered calls from completed generations only.
+        if role == "assistant" {
+            let stop_reason = m.get("stopReason").and_then(Value::as_str);
+            if stop_reason == Some("error") || stop_reason == Some("aborted") {
+                continue;
+            }
+            let Some(content) = m.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            let calls: Vec<(usize, &Value)> = content
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("toolCall"))
+                .collect();
+            if calls.is_empty() {
+                continue;
+            }
+            let answered = result_ids_from(&messages[i + 1..]);
+            for (content_index, call) in calls {
+                let tool_call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
+                let tool_name = call.get("name").and_then(Value::as_str).unwrap_or("");
+                let occurrence = PluginQuestionOccurrence {
+                    message_id: m.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                    content_index,
+                    tool_call_id: tool_call_id.to_string(),
+                    tool_name: tool_name.to_string(),
+                };
+                let annotation = read_plugin_question_message_annotation(m, content_index);
+                let matched = match &annotation {
+                    PluginQuestionAnnotationRead::Absent
+                    | PluginQuestionAnnotationRead::Attempt { .. } => {
+                        answered.contains(tool_call_id)
+                    }
+                    _ => messages[i + 1..]
+                        .iter()
+                        .any(|result| plugin_question_result_matches(result, &occurrence, &annotation)),
+                };
+                if matched {
+                    continue;
+                }
+                out.push(json!({
+                    "role": "toolResult",
+                    "toolCallId": tool_call_id,
+                    "toolName": tool_name,
+                    "content": [{"type": "text", "text": INTERRUPTED_TEXT}],
+                    "isError": false,
+                    "timestamp": m.get("timestamp").cloned().unwrap_or(Value::Null),
+                }));
+            }
+        }
+    }
+    out
 }
 
 /// Probe→teacher custom-message handoff marker (`native-messages.ts`).
@@ -1072,6 +1568,7 @@ fn read_text_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lh_core::question::QuestionAnswer;
     #[test]
     fn prompt_agent_tool_sets_and_phase() {
         assert!(
@@ -1097,6 +1594,8 @@ mod tests {
                 "ls",
                 "find",
                 "grep",
+                "research",
+                "pdf",
                 "probe_done"
             ]
         );
@@ -1109,19 +1608,35 @@ mod tests {
                 "ls",
                 "find",
                 "grep",
-                "plan_init"
+                "show_image",
+                "plan_init",
+                "research",
+                "demo",
+                "visual",
+                "pdf"
             ]
         );
         assert_eq!(
             names(AgentKind::Practice),
-            vec!["problem", "conclude", "read", "ls", "find", "grep"]
+            vec![
+                "problem",
+                "conclude",
+                "read",
+                "ls",
+                "find",
+                "grep",
+                "research",
+                "pdf",
+                "show_image"
+            ]
         );
         assert!(
             tool_decls(
                 AgentKind::Teacher,
                 &ToolSettings {
                     explain: true,
-                    claude_family: false
+                    claude_family: false,
+                    ..Default::default()
                 }
             )
             .iter()
@@ -1193,6 +1708,237 @@ mod tests {
                 "prompt composition for {dir}"
             );
         }
+    }
+    #[test]
+    fn claude_family_predicate_matches_ts() {
+        // parity: learnharness/src/agent/tools/send-to-user.ts:10-22 — spec 02 §2.3
+        assert!(needs_send_to_user("claude-code", "anything"));
+        assert!(needs_send_to_user("anthropic", "claude-sonnet-4-5"));
+        assert!(needs_send_to_user("openrouter", "anthropic/claude-haiku"));
+        assert!(needs_send_to_user("openai", "CLAUDE-x")); // id is lowercased
+        assert!(!needs_send_to_user("openai", "gpt-5"));
+        assert!(!needs_send_to_user("anthropic", "gpt-5"));
+        // Tool: prober + teacher, never practice, never with an overridden registry.
+        assert!(send_to_user_applies(AgentKind::Prober, "anthropic", "claude-x", false));
+        assert!(send_to_user_applies(AgentKind::Teacher, "claude-code", "sonnet", false));
+        assert!(!send_to_user_applies(AgentKind::Practice, "claude-code", "sonnet", false));
+        assert!(!send_to_user_applies(AgentKind::Teacher, "claude-code", "sonnet", true));
+        assert!(!send_to_user_applies(AgentKind::Teacher, "openai", "gpt-5", false));
+        // parity: learnharness/src/agent/narration-guard.ts:26-32 — spec 02 §2.3
+        assert!(narration_guard_applies(AgentKind::Teacher, "claude-code", "sonnet", false));
+        assert!(!narration_guard_applies(AgentKind::Prober, "claude-code", "sonnet", false));
+        assert!(!narration_guard_applies(AgentKind::Practice, "claude-code", "sonnet", false));
+        assert!(!narration_guard_applies(AgentKind::Teacher, "openai", "gpt-5", false));
+    }
+    #[test]
+    fn claude_family_teacher_prompt_appends_delivery_rule() {
+        // parity: learnharness/src/agent/narration-guard.ts:19-24,
+        // learnharness/src/agent/teacher-agent.ts:332 — spec 02 §2.3
+        let expected_rule = "## Delivering your prose\n\nDeliver learner-facing prose through `send_to_user`; ordinary response text may be converted into summarized thinking instead of reaching the learner. Send the complete explanation, example, or commentary before calling the accompanying question tool. Question-only turns do not require an extra message. A question whose response contains narration but no delivered prose may be rejected so you can deliver the missing explanation and retry.";
+        assert_eq!(SEND_TO_USER_DELIVERY_RULE, expected_rule);
+        let teacher = system_prompt_with(AgentKind::Teacher, true, false, &HashMap::new(), None);
+        assert_eq!(
+            teacher,
+            format!("{}\n\n---\n\n{}", system_prompt(AgentKind::Teacher), expected_rule)
+        );
+        // Prober gets the tool but not the rule; practice gets neither.
+        assert_eq!(
+            system_prompt_with(AgentKind::Prober, true, false, &HashMap::new(), None),
+            system_prompt(AgentKind::Prober)
+        );
+        assert_eq!(
+            system_prompt_with(AgentKind::Practice, true, false, &HashMap::new(), None),
+            system_prompt(AgentKind::Practice)
+        );
+        // A caller-overridden registry suppresses the rule even for Claude.
+        assert_eq!(
+            system_prompt_with(AgentKind::Teacher, true, true, &HashMap::new(), None),
+            system_prompt(AgentKind::Teacher)
+        );
+        // Non-Claude teacher: byte-identical to the source composition.
+        assert_eq!(
+            system_prompt_with(AgentKind::Teacher, false, false, &HashMap::new(), None),
+            system_prompt(AgentKind::Teacher)
+        );
+    }
+    #[test]
+    fn segment_path_grammar_matches_ts() {
+        // parity: learnharness/src/core/prompt-segments.ts:17,45-50 — spec 02 §2.12
+        for valid in [
+            "system-prompt.md",
+            "shared/10-voice.md",
+            "practice/00-base.md",
+            "teacher/20-teaching.md",
+            "prober/10-probe-doctrine.md",
+            "teacher/05-a_b-c.d.md",
+        ] {
+            assert!(is_valid_segment_path(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "teacher/README.md",
+            "teacher/10-x.txt",
+            "teacher/x-10.md",
+            "teacher/10-.md",
+            "shared/../10-x.md",
+            "../system-prompt.md",
+            "system-prompt.md/extra",
+            "/teacher/10-x.md",
+            "unknown/10-x.md",
+            "teacher/10-x.md/",
+        ] {
+            assert!(!is_valid_segment_path(invalid), "{invalid}");
+        }
+    }
+    #[test]
+    fn compose_honors_switch_and_file_presence() {
+        // parity: learnharness/src/agent/prompt-segments.ts:105-125,
+        // learnharness/src/agent/teacher-agent.ts:95-102 — spec 02 §2.12
+        let seg = |path: &str, source: &'static str| PromptSegment {
+            path: path.to_string(),
+            source,
+        };
+        let segments = vec![
+            seg("system-prompt.md", " base source "),
+            seg("teacher/20-teaching.md", "teaching source"),
+            seg("teacher/10-planning.md", "planning source"),
+            seg("shared/40-formatting.md", "formatting source"),
+        ];
+        let overrides: HashMap<String, String> = [
+            ("teacher/20-teaching.md".to_string(), "teaching override".to_string()),
+            ("shared/40-formatting.md".to_string(), "formatting source-off".to_string()),
+            ("teacher/99-vanished.md".to_string(), "ghost".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        // Switch on + file present swaps in; switch on + file absent keeps
+        // source; file present + switch absent keeps source; a vanished
+        // segment's override never composes.
+        let switches: HashMap<String, bool> = [
+            ("teacher/20-teaching.md".to_string(), true),
+            ("teacher/10-planning.md".to_string(), true),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            compose_prompt_segments(&segments, &switches, &overrides),
+            "base source\n\n---\n\nteaching override\n\n---\n\nplanning source\n\n---\n\nformatting source"
+        );
+        // Switches alone (no files anywhere) compose pure source.
+        assert_eq!(
+            compose_prompt_segments(&segments, &switches, &HashMap::new()),
+            "base source\n\n---\n\nteaching source\n\n---\n\nplanning source\n\n---\n\nformatting source"
+        );
+        // An enabled empty override contributes nothing and does not fall
+        // back to source.
+        let mut empty = HashMap::new();
+        empty.insert("teacher/20-teaching.md".to_string(), "  ".to_string());
+        assert_eq!(
+            compose_prompt_segments(&segments, &switches, &empty),
+            "base source\n\n---\n\nplanning source\n\n---\n\nformatting source"
+        );
+        // Explicit false is off, exactly like an absent key.
+        let off: HashMap<String, bool> =
+            [("teacher/20-teaching.md".to_string(), false)].into_iter().collect();
+        assert!(compose_prompt_segments(&segments, &off, &overrides).contains("teaching source"));
+    }
+    #[test]
+    fn overrides_read_from_dir_like_ts() {
+        // parity: learnharness/src/agent/prompt-segments.ts:46-60,
+        // learnharness/config.ts:133 — spec 02 §2.12
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::create_dir_all(root.join("prompts/teacher")).unwrap();
+        fs::write(root.join("prompts/teacher/20-teaching.md"), "MY TEACHING OVERRIDE").unwrap();
+        fs::write(root.join("prompts/teacher/10-planning.md"), "").unwrap();
+        fs::write(root.join("prompts/teacher/README.md"), "not a segment").unwrap();
+        let dir = root.join("prompts");
+        let teaching_source = source_segments(AgentKind::Teacher)
+            .into_iter()
+            .find(|s| s.path == "teacher/20-teaching.md")
+            .unwrap()
+            .source
+            .trim()
+            .to_string();
+        let planning_source = source_segments(AgentKind::Teacher)
+            .into_iter()
+            .find(|s| s.path == "teacher/10-planning.md")
+            .unwrap()
+            .source
+            .trim()
+            .to_string();
+        let switches: HashMap<String, bool> = [
+            ("teacher/20-teaching.md".to_string(), true),
+            ("teacher/10-planning.md".to_string(), true),
+        ]
+        .into_iter()
+        .collect();
+        let composed = system_prompt_with(AgentKind::Teacher, false, false, &switches, Some(&dir));
+        assert!(composed.contains("MY TEACHING OVERRIDE"));
+        assert!(!composed.contains(&teaching_source));
+        // The enabled empty planning override drops its segment entirely.
+        assert!(!composed.contains(&planning_source));
+        // Same files, switches off: pure source, byte-identical.
+        assert_eq!(
+            system_prompt_with(AgentKind::Teacher, false, false, &HashMap::new(), Some(&dir)),
+            system_prompt(AgentKind::Teacher)
+        );
+        // No override dir behaves as no files.
+        assert_eq!(
+            system_prompt_with(AgentKind::Teacher, false, false, &switches, None),
+            system_prompt(AgentKind::Teacher)
+        );
+        // Invalid paths never read, even when a file sits there.
+        assert_eq!(read_prompt_override(&dir, "teacher/README.md"), None);
+        assert_eq!(read_prompt_override(&dir, "../teacher/20-teaching.md"), None);
+        assert_eq!(read_prompt_override(&dir, "teacher/05-method.md"), None); // absent file
+        assert_eq!(
+            read_prompt_override(&dir, "teacher/20-teaching.md").as_deref(),
+            Some("MY TEACHING OVERRIDE")
+        );
+    }
+    // parity: learnharness/tests/side-chat.test.ts:316-343 — spec 03 §5.1
+    #[test]
+    fn side_chat_instructions_compose_base_shared_appendix_and_style_last() {
+        let prompt = compose_side_chat_instructions(&HashMap::new(), None);
+        assert!(prompt.contains("## Side questions"));
+        assert!(prompt.contains("OPEN question"));
+        assert!(prompt.contains("## Voice"));
+        assert!(prompt.contains("## Accuracy"));
+        assert!(prompt.contains("## Formatting"));
+        assert!(prompt.contains("normally one or two short sentences in plain prose"));
+        assert!(
+            prompt.rfind("## Side-answer brevity").unwrap()
+                > prompt.rfind("## Formatting").unwrap(),
+            "side-specific brevity wins over the shared appendix"
+        );
+        assert!(prompt.contains(
+            "Use the supplied context; don't claim to have inspected files or images that weren't provided"
+        ));
+        assert!(!prompt.contains("one to three"));
+        assert!(!prompt.contains("You have no tools"));
+        assert!(!prompt.contains("probe_done") && !prompt.contains("plan_init"));
+
+        // An enabled shared override lands, side brevity stays last.
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("prompts");
+        fs::create_dir_all(dir.join("shared")).unwrap();
+        fs::write(
+            dir.join("shared/10-voice.md"),
+            "OVERRIDE VOICE: a deliberately lengthy style.",
+        )
+        .unwrap();
+        let switches: HashMap<String, bool> =
+            [("shared/10-voice.md".to_string(), true)].into_iter().collect();
+        let prompt = compose_side_chat_instructions(&switches, Some(&dir));
+        assert!(prompt.contains("OVERRIDE VOICE"));
+        assert!(
+            prompt.rfind("## Side-answer brevity").unwrap()
+                > prompt.rfind("OVERRIDE VOICE").unwrap()
+        );
+        // Switch off (or no dir): the override never reads.
+        assert!(!compose_side_chat_instructions(&HashMap::new(), Some(&dir)).contains("OVERRIDE VOICE"));
+        assert!(!compose_side_chat_instructions(&switches, None).contains("OVERRIDE VOICE"));
     }
     #[test]
     fn mermaid_and_dag() {
@@ -1534,5 +2280,472 @@ mod tests {
             finish_turn_action(AgentKind::Teacher, &assistant, &failed),
             None
         );
+    }
+
+    // ─── toLlmMessages (compaction projection) ─────────────────────────
+    // parity: learnharness/src/core/native-messages.ts:654-748,
+    // learnharness/tests/compaction.test.ts:232-476 — spec 03 §3.3/§6.1
+
+    fn lm_user(id: &str, text: &str) -> Value {
+        json!({"id": id, "role": "user", "content": text, "timestamp": 1})
+    }
+    fn lm_big(id: &str) -> Value {
+        lm_user(id, &format!("{id}: {}", "x".repeat(8 * 1024)))
+    }
+    fn lm_assistant_text(id: &str, text: &str) -> Value {
+        json!({"id": id, "role": "assistant", "content": [{"type": "text", "text": text}], "timestamp": 1})
+    }
+    fn lm_assistant_call(id: &str, call_id: &str, stop: Option<&str>) -> Value {
+        let mut m = json!({"id": id, "role": "assistant", "content": [
+            {"type": "text", "text": "Let me quiz you."},
+            {"type": "toolCall", "id": call_id, "name": "quiz", "arguments": {"question": "Q?"}}
+        ], "timestamp": 7});
+        if let Some(stop) = stop {
+            m["stopReason"] = json!(stop);
+        }
+        m
+    }
+    fn lm_marker(summary: &str, first_kept: &str) -> Value {
+        lh_core::compaction::new_compaction_marker(
+            summary,
+            &lh_core::compaction::CompactionDetails {
+                first_kept_message_id: first_kept.to_string(),
+                tokens_before: 200_000.0,
+                model: None,
+                at: "t".to_string(),
+                extra: Default::default(),
+            },
+        )
+    }
+    fn wire_text(m: &Value) -> String {
+        match m.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(blocks)) => blocks
+                .first()
+                .and_then(|b| b.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn to_llm_head_once_span_gone_tail_verbatim() {
+        // parity: compaction.test.ts:233-250
+        let kept = vec![lm_user("m2", "m2"), lm_assistant_text("a1", "recent")];
+        let marker = lm_marker("SUMMARY TEXT", "m2");
+        let messages = vec![lm_big("m1"), lm_assistant_text("a0", "early lecture"), kept[0].clone(), kept[1].clone(), marker];
+        let out = to_llm_messages(&messages);
+        assert_eq!(out.len(), 3, "head + two kept messages");
+        assert_eq!(out[0]["role"], "user");
+        assert!(wire_text(&out[0]).contains("SUMMARY TEXT"));
+        assert!(wire_text(&out[0]).contains(lh_core::compaction::COMPACTED_HISTORY_HEADER));
+        assert_eq!(out[1]["content"], "m2");
+        assert!(!serde_json::to_string(&out).unwrap().contains("early lecture"));
+    }
+
+    #[test]
+    fn to_llm_marker_never_renders_twice() {
+        // parity: compaction.test.ts:252-259
+        let marker = lm_marker("S", "k1");
+        let messages = vec![lm_user("k1", "m2"), marker, lm_user("u2", "later")];
+        let out = to_llm_messages(&messages);
+        assert_eq!(out.len(), 3);
+        let flat = serde_json::to_string(&out).unwrap();
+        assert_eq!(flat.matches("COMPACTED]").count(), 1);
+        assert_eq!(flat.matches("[SESSION HISTORY COMPACTED]").count(), 1);
+    }
+
+    #[test]
+    fn to_llm_omits_superseded_summaries_input_unmutated() {
+        // parity: compaction.test.ts:261-275
+        let kept = lm_user("kept1", "retained exchange");
+        let old: Vec<Value> = (0..9).map(|i| lm_marker(&format!("SUPERSEDED-{i}"), "kept1")).collect();
+        let fresh = lm_marker("LATEST SUMMARY", "kept1");
+        let mut messages = vec![lm_user("d0", "discarded"), kept, lm_user("u9", "latest reply")];
+        messages.splice(2..2, old);
+        messages.push(fresh);
+        let before = serde_json::to_string(&messages).unwrap();
+        let out = to_llm_messages(&messages);
+        let flat = serde_json::to_string(&out).unwrap();
+        assert_eq!(out.len(), 3, "latest summary + retained exchange + latest reply");
+        assert!(flat.contains("LATEST SUMMARY"));
+        assert!(!flat.contains("SUPERSEDED-"));
+        assert_eq!(flat.matches(lh_core::compaction::COMPACTED_HISTORY_HEADER).count(), 1);
+        assert_eq!(serde_json::to_string(&messages).unwrap(), before, "projection never rewrites the record");
+    }
+
+    #[test]
+    fn to_llm_dangling_in_kept_tail_synthesized() {
+        // parity: compaction.test.ts:277-283
+        let marker = lm_marker("S", "a1");
+        let messages = vec![lm_big("m0"), lm_assistant_call("a1", "call_1", Some("toolUse")), marker];
+        let out = to_llm_messages(&messages);
+        let synthesis = out.iter().find(|m| m.get("toolCallId").and_then(Value::as_str) == Some("call_1"));
+        let synthesis = synthesis.expect("dangling kept call is synthesized, not stranded");
+        assert_eq!(synthesis["role"], "toolResult");
+        assert_eq!(synthesis["toolName"], "quiz");
+        assert_eq!(synthesis["isError"], false);
+        assert_eq!(synthesis["content"][0]["text"], INTERRUPTED_TEXT);
+        assert_eq!(synthesis["timestamp"], 7, "paired with the assistant timestamp");
+    }
+
+    #[test]
+    fn to_llm_corrupt_and_unresolved_cuts_fall_back_to_full_history() {
+        // parity: compaction.test.ts:285-305
+        let marker = lm_marker("S", "zzz");
+        let out = to_llm_messages(&[lm_user("u1", "a"), marker, lm_user("u2", "b")]);
+        assert_eq!(out.len(), 3, "no head swap — all three render");
+
+        let old = lm_marker("OLD SUMMARY", "k1");
+        let fresh = lm_marker("LATEST SUMMARY", "missing");
+        let messages = vec![lm_user("u0", "earliest exchange"), lm_user("k1", "retained exchange"), old, lm_user("u9", "latest reply"), fresh];
+        let before = serde_json::to_string(&messages).unwrap();
+        let out = to_llm_messages(&messages);
+        assert_eq!(out.len(), messages.len());
+        assert_eq!(out[0]["content"], "earliest exchange", "do not silently apply the older cutoff");
+        let flat = serde_json::to_string(&out).unwrap();
+        assert!(flat.contains("OLD SUMMARY") && flat.contains("LATEST SUMMARY"));
+        assert_eq!(flat.matches(lh_core::compaction::COMPACTED_HISTORY_HEADER).count(), 2);
+        assert_eq!(serde_json::to_string(&messages).unwrap(), before);
+    }
+
+    #[test]
+    fn to_llm_chained_newest_cut_wins() {
+        // parity: compaction.test.ts:307-317
+        let old_marker = lm_marker("OLD", "m1");
+        let fresh_marker = lm_marker("FRESH", "fresh1");
+        let messages = vec![old_marker, lm_user("m1", "x"), lm_user("fresh1", "y"), fresh_marker];
+        let out = to_llm_messages(&messages);
+        let flat = serde_json::to_string(&out).unwrap();
+        assert!(flat.contains("FRESH"));
+        assert!(!flat.contains("\"OLD\""), "the superseded marker dropped with its span");
+    }
+
+    #[test]
+    fn to_llm_kept_zero_renders_marker_inline() {
+        // parity: native-messages.ts:666-676 (head only when kept > 0)
+        let marker = lm_marker("ZERO CUT", "u0");
+        let messages = vec![lm_user("u0", "first"), marker.clone(), lm_user("u2", "later")];
+        let out = to_llm_messages(&messages);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["content"], "first", "no head at kept == 0");
+        assert_eq!(wire_text(&out[1]), wire_text(&json!({"content": marker["content"]})));
+        assert!(wire_text(&out[1]).contains("ZERO CUT"));
+    }
+
+    #[test]
+    fn to_llm_leading_system_is_chrome_ahead_of_head() {
+        // parity: compaction.test.ts:419-476
+        let chrome = json!({"id": "sys", "role": "system", "content": "SYSTEM PROMPT + tool declarations",
+                            "toolsAdded": [{"name": "quiz"}, {"name": "plan_init"}], "timestamp": 0});
+        let record = vec![
+            lm_user("old", "dropped history"),
+            lm_user("kept", "kept tail"),
+            lm_marker("SUPERSEDED SUMMARY", "kept"),
+            lm_marker("SUMMARY", "kept"),
+        ];
+        let mut with_chrome = vec![chrome.clone()];
+        with_chrome.extend(record.iter().cloned());
+        let out = to_llm_messages(&with_chrome);
+        assert_eq!(out[0], chrome, "chrome rides verbatim, ahead of the head");
+        assert_eq!(out[0]["toolsAdded"].as_array().unwrap().len(), 2);
+        assert_eq!(out[1]["role"], "user");
+        assert!(wire_text(&out[1]).contains("SUMMARY"));
+        assert!(out[2..].iter().any(|m| m["role"] == "user" && wire_text(m) == "kept tail"));
+        assert!(!out.iter().any(|m| m["role"] == "user" && wire_text(m) == "dropped history"));
+        let flat = serde_json::to_string(&out).unwrap();
+        assert!(!flat.contains("SUPERSEDED SUMMARY"));
+        assert_eq!(flat.matches(lh_core::compaction::COMPACTED_HISTORY_HEADER).count(), 1);
+
+        // No cut: chrome exactly once. Record-path: head first.
+        let plain = to_llm_messages(&[chrome.clone(), lm_user("u1", "hello")]);
+        assert_eq!(plain.iter().filter(|m| m["role"] == "system").count(), 1);
+        assert_eq!(plain[0]["role"], "system");
+        let record_only = to_llm_messages(&record);
+        assert_ne!(record_only[0]["role"], "system");
+        assert!(wire_text(&record_only[0]).contains("SUMMARY"));
+    }
+
+    #[test]
+    fn to_llm_expands_learner_citations() {
+        // parity: compaction.test.ts:478-493
+        let link = lh_core::citations::serialize_citation(&lh_core::citations::TutorCitation {
+            text: "x y".to_string(), start: 0, end: 3, prefix: String::new(), suffix: String::new(),
+            chat_id: "c".to_string(), message_id: "m".to_string(), comment: None,
+        });
+        let record = vec![lm_user("u1", &format!("see {link}"))];
+        let out = to_llm_messages(&record);
+        let content = out[0]["content"].as_str().unwrap();
+        assert!(content.starts_with("see [tutor-quote-1]\n\n<tutor_citations>"), "{content}");
+        assert!(record[0]["content"].as_str().unwrap().contains("lh-citation:"));
+
+        let array_msg = json!({"id": "u2", "role": "user",
+                                "content": [{"type": "text", "text": link}], "timestamp": 1});
+        let out = to_llm_messages(&[array_msg]);
+        assert!(serde_json::to_string(&out[0]["content"]).unwrap().contains("[tutor-quote-1]"));
+    }
+
+    #[test]
+    fn to_llm_dangling_repair_respects_stop_reason_and_answers() {
+        // parity: native-messages.ts:725-745
+        let synth_count = |out: &[Value]| {
+            out.iter()
+                .filter(|m| m.get("toolCallId").and_then(Value::as_str) == Some("call_1"))
+                .count()
+        };
+        // error / aborted generations: the assistant rides, no synthesis.
+        for stop in ["error", "aborted"] {
+            let out = to_llm_messages(&[lm_assistant_call("a1", "call_1", Some(stop))]);
+            assert_eq!(out.len(), 1, "{stop}: Pi drops the assistant later; no orphan result here");
+            assert_eq!(synth_count(&out), 0);
+        }
+        // Missing stopReason (undefined) still repairs.
+        let out = to_llm_messages(&[lm_assistant_call("a1", "call_1", None)]);
+        assert_eq!(synth_count(&out), 1);
+        // Answered: no synthesis.
+        let answered = json!({"id": "r1", "role": "toolResult", "toolCallId": "call_1", "toolName": "quiz",
+                              "content": [{"type": "text", "text": "graded"}], "isError": false, "timestamp": 8});
+        let out = to_llm_messages(&[lm_assistant_call("a1", "call_1", Some("toolUse")), answered]);
+        assert_eq!(synth_count(&out), 1, "only the real result");
+        assert_eq!(out[1]["content"][0]["text"], "graded");
+    }
+
+    fn lm_posed_assistant() -> Value {
+        json!({
+            "id": "pm1", "role": "assistant", "stopReason": "toolUse", "timestamp": 3,
+            "content": [{"type": "toolCall", "id": "pc1", "name": "plugin_quiz", "arguments": {}}],
+            "lhQuestions": {"0": {
+                "protocolVersion": 1, "pluginId": "p1", "typeId": "t1",
+                "label": "L", "variant": "teach",
+                "questionId": "q1",
+                "occurrence": {"messageId": "pm1", "contentIndex": 0, "toolCallId": "pc1", "toolName": "plugin_quiz"},
+                "contractVersion": 1,
+                "input": {"question": "Q?", "payload": {}, "type": "check", "nodeId": "a"},
+                "questionSchema": {"type": "object"}, "answerSchema": {"type": "object"},
+                "showThinking": true, "requiresAnswerRefinement": false
+            }}
+        })
+    }
+    fn lm_occurrence() -> Value {
+        json!({"messageId": "pm1", "contentIndex": 0, "toolCallId": "pc1", "toolName": "plugin_quiz"})
+    }
+    fn synth_for(out: &[Value]) -> usize {
+        out.iter()
+            .filter(|m| m["toolCallId"] == "pc1" && m["content"][0]["text"] == INTERRUPTED_TEXT)
+            .count()
+    }
+
+    #[test]
+    fn to_llm_plugin_dangling_matches_by_occurrence() {
+        // parity: native-messages.ts:731-745,754-766
+        // No result → synthesis.
+        let out = to_llm_messages(&[lm_posed_assistant()]);
+        assert_eq!(synth_for(&out), 1);
+        assert!(out[0].get("lhQuestions").is_none(), "annotation stripped from the wire");
+
+        // Cancellation with the exact occurrence + questionId → matched.
+        let cancelled = json!({"id": "r1", "role": "toolResult", "toolCallId": "pc1", "toolName": "plugin_quiz",
+                               "content": [{"type": "text", "text": "cancelled"}], "isError": false, "timestamp": 4,
+                               "details": {"kind": "plugin-question-cancelled", "reason": "dismissed",
+                                           "questionId": "q1", "occurrence": lm_occurrence()}});
+        let out = to_llm_messages(&[lm_posed_assistant(), cancelled]);
+        assert_eq!(synth_for(&out), 0);
+
+        // Bound answer with the exact occurrence → matched.
+        let answered = json!({"id": "r2", "role": "toolResult", "toolCallId": "pc1", "toolName": "plugin_quiz",
+                              "content": [{"type": "text", "text": "answer"}], "isError": false, "timestamp": 4,
+                              "lhQuestionOccurrence": lm_occurrence(),
+                              "details": {"kind": "plugin-question", "questionId": "q1", "pluginId": "p1",
+                                          "typeId": "t1", "contractVersion": 1, "answer": {},
+                                          "answeredAt": "2026-01-01T00:00:00.000Z"}});
+        let out = to_llm_messages(&[lm_posed_assistant(), answered]);
+        assert_eq!(synth_for(&out), 0);
+
+        // Same ids, wrong occurrence → still dangling (synthesis added).
+        let wrong = json!({"id": "r3", "role": "toolResult", "toolCallId": "pc1", "toolName": "plugin_quiz",
+                              "content": [{"type": "text", "text": "answer"}], "isError": false, "timestamp": 4,
+                              "lhQuestionOccurrence": {"messageId": "other", "contentIndex": 0, "toolCallId": "pc1", "toolName": "plugin_quiz"},
+                              "details": {"kind": "plugin-question", "questionId": "q1", "pluginId": "p1",
+                                          "typeId": "t1", "contractVersion": 1, "answer": {},
+                                          "answeredAt": "2026-01-01T00:00:00.000Z"}});
+        let out = to_llm_messages(&[lm_posed_assistant(), wrong]);
+        assert_eq!(synth_for(&out), 1);
+    }
+
+    #[test]
+    fn to_llm_marker_image_channels_and_strips() {
+        // parity: native-messages.ts:707-714,718
+        let img = json!({"type": "image", "data": "QUJD", "mimeType": "image/png"});
+        let thinking = json!({"id": "t1", "role": "custom", "customType": "practice-thinking",
+                              "content": "working…", "display": true,
+                              "details": {"images": [img.clone()]}, "timestamp": 5});
+        let out = to_llm_messages(&[thinking]);
+        assert_eq!(out[0]["content"], json!([{"type": "text", "text": "working…"}, img]));
+
+        let sub_images = json!({"submission": [img.clone()], "thinking": [img.clone()]});
+        let submission = json!({"id": "s1", "role": "custom", "customType": "plugin-problem-submission",
+                                "content": "my submission", "display": true,
+                                "details": {"kind": "plugin-problem-submission", "problemId": "bp1",
+                                            "pluginId": "pl1", "typeId": "t1", "contractVersion": 1,
+                                            "submission": {"x": 1}, "thinking": "", "submittedAt": "2026-01-01T00:00:00.000Z",
+                                            "images": sub_images},
+                                "timestamp": 6});
+        let out = to_llm_messages(&[submission]);
+        assert_eq!(
+            out[0]["content"],
+            json!([{"type": "text", "text": "my submission"},
+                   {"type": "text", "text": "Answer images:"}, img.clone(),
+                   {"type": "text", "text": "Question thinking images:"}, img])
+        );
+
+        // Unreadable submission details fall back to the raw marker text.
+        let bogus = json!({"id": "s2", "role": "custom", "customType": "plugin-problem-submission",
+                           "content": "raw words", "display": true, "details": {"kind": "nope"}, "timestamp": 6});
+        let out = to_llm_messages(&[bogus]);
+        assert_eq!(out[0]["content"], json!([{"type": "text", "text": "raw words"}]));
+
+        // App-only fields never reach the wire.
+        let noisy = json!({"id": "u1", "role": "user", "content": "hi", "timestamp": 1,
+                           "cliContextWindow": 200_000, "lhQuestions": {}, "lhQuestionOccurrence": {}});
+        let out = to_llm_messages(&[noisy]);
+        for key in ["id", "cliContextWindow", "lhQuestions", "lhQuestionOccurrence"] {
+            assert!(out[0].get(key).is_none(), "{key} must be stripped");
+        }
+    }
+
+    #[test]
+    fn to_llm_reasoning_projection_cases() {
+        // parity: compaction-reasoning.test.ts:69-103 (projection halves)
+        use lh_core::compaction::{estimate_tokens, ModelIdentity};
+        let model = ModelIdentity {
+            api: "openai-responses".to_string(),
+            provider: "chatgpt".to_string(),
+            id: "reasoning-fixture".to_string(),
+        };
+        let signed = |id: &str, output: u64, content: Value| {
+            json!({"id": id, "role": "assistant", "provider": "chatgpt", "api": "openai-responses",
+                   "model": "reasoning-fixture", "content": content, "stopReason": "toolUse",
+                   "usage": {"input": 900_000, "output": output, "cacheRead": 0, "cacheWrite": 0,
+                             "totalTokens": 900_000 + output},
+                   "timestamp": 1})
+        };
+        let plain = |id: &str, output: u64| {
+            signed(id, output, json!([
+                {"type": "thinking", "thinking": "", "thinkingSignature": "opaque-a"},
+                {"type": "text", "text": "answer"}
+            ]))
+        };
+        let pending = signed("pending", 10_000, json!([
+            {"type": "thinking", "thinking": "", "thinkingSignature": "opaque-pending"},
+            {"type": "toolCall", "id": "question", "name": "quiz", "arguments": {"question": "Q?"}}
+        ]));
+        let messages = vec![plain("old-1", 10_000), plain("old-2", 10_000), pending];
+        let marker = lm_marker("Earlier work", "old-2");
+        let mut projected_input = messages.clone();
+        projected_input.push(marker);
+        let projected = to_llm_messages(&projected_input);
+        assert!(projected.iter().any(|m| {
+            m["role"] == "assistant"
+                && m["content"].as_array().is_some_and(|cs| {
+                    cs.iter().any(|b| b["type"] == "toolCall" && b["id"] == "question")
+                })
+        }), "pending question survives the cut");
+        assert!(!projected.iter().any(|m| m.get("id").and_then(Value::as_str) == Some("old-1")));
+        assert!(wire_text(&projected[0]).contains("Earlier work"));
+
+        // Retained reasoning counts once the anchor is invalidated.
+        let kept = plain("kept", 8_000);
+        let marker = lm_marker("Earlier work", "kept");
+        let projection = to_llm_messages(&[plain("old", 100_000), kept, marker]);
+        assert_eq!(
+            estimate_tokens(&projection, Some(&model)),
+            estimate_tokens(&projection, None) - 2 + 8_000
+        );
+    }
+
+    /// Independent simple transform for the golden fixtures, whose
+    /// tails carry no citations, plugin markers, or image channels:
+    /// strip the four app fields, flatten customs to user text, drop
+    /// plan-blocks (and, with a head, compaction markers).
+    fn golden_expected(messages: &[Value], with_head: bool) -> Vec<Value> {
+        let mut out = Vec::new();
+        for m in messages {
+            if m.get("role").and_then(Value::as_str) == Some("custom") {
+                let ct = m.get("customType").and_then(Value::as_str).unwrap_or("");
+                if ct == "plan-block" || ct == "problem-dismissed" {
+                    continue;
+                }
+                if ct == "compaction" && with_head {
+                    continue;
+                }
+                out.push(json!({"role": "user",
+                                 "content": [{"type": "text", "text": m.get("content").and_then(Value::as_str).unwrap_or("")}],
+                                 "timestamp": m.get("timestamp").cloned().unwrap_or(Value::Null)}));
+                continue;
+            }
+            let mut c = m.clone();
+            for key in ["id", "cliContextWindow", "lhQuestions", "lhQuestionOccurrence"] {
+                c.as_object_mut().unwrap().remove(key);
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    // parity: learnharness/tests/fixtures/golden-data/chats/
+    // chat_mv27rrra_feff23b6.json (compaction marker at idx 92) — spec 03 §6.1
+    #[test]
+    fn golden_compaction_projection_is_zero_diff() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../learnharness/tests/fixtures/golden-data/chats/chat_mv27rrra_feff23b6.json"
+        );
+        let fixture: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let messages = fixture["messages"].as_array().unwrap().clone();
+        assert_eq!(messages.len(), 95);
+        let marker = &messages[92];
+        assert_eq!(marker["details"]["firstKeptMessageId"], "msg_mv28341k_2bc66c42");
+        assert_eq!(lh_core::compaction::kept_index_for(&messages, marker), 34);
+
+        let before = serde_json::to_string(&messages).unwrap();
+        let out = to_llm_messages(&messages);
+        assert_eq!(serde_json::to_string(&messages).unwrap(), before, "input unmutated");
+
+        // Head once, verbatim marker content/timestamp.
+        assert_eq!(
+            out[0],
+            json!({"role": "user",
+                   "content": [{"type": "text", "text": marker["content"]}],
+                   "timestamp": marker["timestamp"]})
+        );
+        let flat = serde_json::to_string(&out).unwrap();
+        assert_eq!(flat.matches(lh_core::compaction::COMPACTED_HISTORY_HEADER).count(), 1, "header once");
+        // No pre-cut text reaches the wire.
+        assert!(!flat.contains("test session, no probing or teaching required"), "pre-cut span dropped");
+        assert_eq!(out.len(), 59, "head + 58 retained (2 plan-blocks + marker dropped, all calls answered)");
+
+        // Tail verbatim against the independent simple transform.
+        let expected_tail = golden_expected(&messages[34..], true);
+        assert_eq!(out[1..], expected_tail[..], "retained tail rides verbatim");
+    }
+
+    // parity: .../chat_mv293wv5_10656952.json (practice, no marker)
+    #[test]
+    fn golden_practice_fixture_without_marker_is_unchanged() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../learnharness/tests/fixtures/golden-data/chats/chat_mv293wv5_10656952.json"
+        );
+        let fixture: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let messages = fixture["messages"].as_array().unwrap().clone();
+        assert!(lh_core::compaction::active_compaction_index(&messages).is_none());
+        let before = serde_json::to_string(&messages).unwrap();
+        let out = to_llm_messages(&messages);
+        assert_eq!(serde_json::to_string(&messages).unwrap(), before, "input unmutated");
+        assert_eq!(out.len(), 17, "18 - problem-dismissed");
+        assert!(!serde_json::to_string(&out).unwrap().contains(lh_core::compaction::COMPACTED_HISTORY_HEADER));
+        assert_eq!(out[..], golden_expected(&messages, false)[..], "no cut applied: transforms only");
     }
 }

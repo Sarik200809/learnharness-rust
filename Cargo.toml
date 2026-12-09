@@ -9,6 +9,10 @@ default-members = [
     "crates/lh-agent",
     "crates/lh-server",
     "crates/lh-cli",
+    "crates/lh-media",
+    "crates/lh-browser",
+    "crates/lh-http",
+    "crates/lh-server-bin",
 ]
 
 [workspace.package]
@@ -24,10 +28,13 @@ lh-pi-protocol = { path = "crates/lh-pi-protocol" }
 lh-pi-client = { path = "crates/lh-pi-client" }
 lh-agent = { path = "crates/lh-agent" }
 lh-server = { path = "crates/lh-server" }
+lh-media = { path = "crates/lh-media" }
+lh-http = { path = "crates/lh-http" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "fs", "net"] }
+tokio-util = "0.7"
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
@@ -39,6 +46,14 @@ tempfile = "3"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+sha2 = "0.10"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }
+axum = { version = "0.8", features = ["macros"] }
+tower = { version = "0.5", features = ["util"] }
+subtle = "2"
 
 [profile.dev]
 debug = "line-tables-only"

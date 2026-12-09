@@ -1,0 +1,289 @@
+# Port plan — next features (09 Dec 2026)
+
+**Delegation (owner, 09 Dec 2026):** the owner removes themselves from the review
+loop — "just use rust-anything to port everything to Rust… don't queue anything
+for me, just continue executing." Design decisions below are taken by the agent
+with rationale recorded here or in `spec/parity-deviations.md` (status stays
+`pending` as an audit trail, not a blocking gate). Discipline is unchanged:
+parity tests + rust-anything record/diff/gate per unit, no guessing on TS
+semantics (read the TS when unsure), data compatibility sacred.
+
+Owner direction (09 Dec 2026): build a **better, optimized** Rust LearnHarness.
+Strategy: **optimize as you port** — idiomatic Rust per unit, benchmarked, parity-gated
+(`AGENTS.md` rules 1/4/8). Oracle: `learnharness/` @ `f3622a82` (read-only).
+Baseline: non-app test suite green (74/74 after the practice-prompt sync for oracle
+`590dfb24`); `lh-app` builds run via Codespace (`scripts/remote`).
+
+rust-anything (installed 09 Dec 2026, used per unit below): `analyze` on a scratch
+copy of the oracle (`.scratch/ra-oracle/`, oracle untouched) maps 143 units —
+57 ready / 73 caution / 3 blocked / 10 keep — but at package granularity
+(`src/core` is one 10k-line caution unit), so the batching above comes from the
+spec inventories; rust-anything earns its keep per pure unit via
+bridge → record → diff → bench → gate (A2 precedent: bench across the napi
+bridge is meaningless for a 291 ns function; gate in-process instead). Reports:
+`.scratch/analyze.md`.
+
+## Analysis summary
+
+Sizes are TS source lines in the oracle; effort is Rust implementation + parity tests.
+
+| # | Feature (plain name) | Gap | TS source | Spec | Rust home | Effort |
+|---|---|---|---|---|---|---|
+| A1 | Record what each turn cost (usage log) | G1, fixes D11 | `store/chats.ts:156` append, `core/contracts/chat.ts` `TurnUsage`/`CallUsage`, `server/chat-handler.ts:886`, `core/cost-summary.ts` (192), `core/prices.ts` (103) | 01 §chats, 03 §6.2 | `lh-core` types, `lh-store` append, `lh-server` settlement, `lh-app` stats row | S |
+| A2 | Repair malformed tool arguments from the model | D10 | `core/argument-heal.ts`, `agent/tools/heal.ts` (48), used in practice/teacher tool execute | 02 | `lh-agent` heal module, applied before validation in tool execution | S |
+| A3 | Clean invalid settings on save | D5 | `store/settings.ts` (149) + sanitizer parts of `core/settings.ts` (995) | 01 settings | `lh-store` settings save path | M |
+| A4 | Extra delivery rule for Claude-family teachers | D9 | teacher prompt composition, `agent/teacher-agent.ts` | 02 | `lh-agent` `system_prompt` (needs model family) | S |
+| A5 | User prompt overrides actually applied | D7 | `store/prompt-overrides.ts` (89), settings-driven dirs | 01/02 | `lh-agent` prompt composition (TODO there today) | S–M |
+| A6 | Title model refines session title | G9 — **verified NOT a gap** (09 Dec 2026): no title model, setting, or job kind exists in oracle @ `f3622a82`; `titleFromPrompt` at creation (`app/api/chats/route.ts:28`) is the whole mechanism and Rust matches it (`lh-core/src/title.rs`) | — | — | — | Closed by verification |
+| B | Long conversations: summarize old context instead of overflowing | G2 | `core/compaction.ts` (445), `server/compaction.ts` (361); tests: `compaction*.test.ts` ×4 | 03 §6.1 | `lh-agent` token estimation + summary serialization, `lh-server` settle-kick/turn-start gate, `lh-pi-client` one-shot summarizer run | M–L |
+| C | Math/plan rendering in the app | G10, G11 | KaTeX/mermaid/dagre in TS UI; spikes in spec 06 §3.3 | 06 | `lh-app` transcript/plan views | M (spike-gated) |
+| D | Background jobs (research, PDF reading) + their tools actually run | G3, D6/D8 remainder | `store/jobs.ts` (140), `core/contracts/jobs.ts` (496), `agent/tools/jobs.ts` (229), `agent/subagents/runner.ts`, `researcher.ts`, `pdf-reader.ts` | 03 §4, 02 | new `lh-store` jobs, `lh-server` job runner (FIFO 8, steer delivery), `lh-agent` job tools | L |
+| E | Images/PDF attachments, `show_image` execution | G7 | `agent/tools/show-image.ts`, media handling in server | 03, M3 | `lh-server` + `lh-app` composer/transcript | M–L (after D) |
+| F | Knowledge map: extraction, coverage, graph UI | G5 | `core/coverage.ts`, `agent/subagents/extraction.ts` (1677), `store/graph.ts`, layout settle | 04 | `lh-core` coverage (byte-exact), `lh-server` extractor/auditor, `lh-app` graph canvas | XL |
+| G | Side chats; HTTP API; plugins/themes | G4, G6, G8 | `core/side-chat.ts` (620), `agent/side-chat.ts` (153); ~50 API routes | 03 §5 + App. A, 05 | `lh-server` side chats; new `lh-http`; M6 plugins | L each |
+
+## Batches (dependency order)
+
+**Batch A — small foundations (start now).** A1 → A2 → A3/A4/A5. A6 closed by
+verification (see table). A2 went first in practice: it is a pure function, so
+rust-anything bridged/recorded/gated it in a scratch copy of the oracle
+(222/222 cases, 100% line coverage; scratch at `.scratch/ra-oracle/`, oracle
+itself untouched) before Rust integration.
+
+Status 09 Dec 2026 (wave 1 done, suite 116 Rust + 8 sidecar tests green):
+A2 integrated — JS mirror in sidecar at Pi's synchronous `prepareArguments`
+seam (deviation D10, owner-approved; Rust `lh-agent::heal` canonical, option-4
+Rust-only-validation spike deferred to its own project). A3 sanitizer ported
+(URL-parser edges = wave 2). A1 phase 1 (types + store) done; settlement +
+pricing fold + A4/A5 `lh-server` wiring = wave 2. Batch B compaction design
+(read-only) also running in wave 2.
+Rationale: unblocks correct cost display everywhere, removes a class of model tool-call
+failures, and finishes the settings/prompt surface the UI already exposes. Each is
+parity-tested against TS tests (`cost-summary`, `practice-heal`, `render-settings`,
+`prompt-segment-settings`).
+
+**Batch B — compaction (G2).** Depends on A1 (compaction summary usage rides the same
+money channel, keyed by marker id) and on token estimation. The summarizer is the
+session's own model, one tool-less turn via the existing sidecar — no new machinery.
+Bench: `estimateContextTokens`/`serializeForSummary` over golden chats.
+
+Design (09 Dec 2026, read-only agent report): B1 pure core+projection → B2 service
+shell (gate/kick/registry, injected summarizer) → B3 production summarizer.
+Owner decisions: **B1 exact** (UTF-16 lengths, citations readable+wire, dangling-call
+repair, plugin-status branch; view divider follows when `lh-server` frees up);
+subscription-provider handling (Q3) and summarizer timeout (Q2) **deferred to B3**
+(decided under delegation: Q2 parity — no timeout, as TS; Q3 plain tool-less run
+for subscription providers + deviation line, since refusing compaction diverges
+further from TS than bypassing dispatch admission).
+Key finding: Rust `to_llm_messages` currently sends pre-cut history + inline markers
+for TS-compacted records — B1 fixes that; golden fixture
+`chat_mv27rrra_feff23b6.json` idx 92 has a real marker for zero-diff tests.
+
+Status: B1 done (09 Dec 2026) — lh-core estimators/cut/serialize/citations/plan
+statuses + exact `to_llm_messages`; golden zero-diff projection verified; deviation
+D13 (plugin schema re-validation approximated). B2 done — service shell
+(gate/kick/registry/money, injected summarizer) + view dividers; lh-app/lh-cli
+match arms added centrally. B3 done — production Pi summarizer (parity: no
+timeout; subscription plain-run deviation D14). **Batch B complete.**
+D1 done — jobs core/store, golden bytes identical (deviation D15).
+C0 phase 1 done — `math_delims`/`content_reader`/`tex_commands` in lh-core,
+3447 differential cases byte-identical vs TS oracle (deviation D16).
+C0p2 (plan projection/emission) running; D2 next (after C0p2 frees `turn.rs`). Wave 2 also landed: A1 settlement + pricing fold (D11 narrowed), A4/A5
+server wiring (D7/D9 narrowed), D5 URL remainder via `url` crate. Full non-app
+suite green at B1 integration (one wave-interaction fixed: turn-id UUID assertion).
+
+**Batch C — rendering (G10/G11).** Math rendering is spike-gated (spec 06 §3.3): render
+the TS math fixture set natively, compare with KaTeX screenshots, then build.
+Plan-DAG and dock motion after. `lh-app` work: Codespace builds only.
+
+Design (09 Dec 2026): C0 view-model plumbing first (headless): fix dead
+`/details/tree` plan branch (TS writes `/details/block`), carry plan status/current
+in `ViewItem::Plan`, port `transformMathDelimiters`/`repairMathForDisplay` to
+lh-core (phase 1 running), wire `derive_plan_statuses_lh`, decide lh-server
+plan-block marker emission (Rust-written records currently emit none).
+Then C1 math spike (RaTeX recommended, Codespace-only),
+C2 math integration, C3 plan DAG (`dagre` crate, byte-identical attempt first),
+C4 merman fences, C5 G11 split (teach-check reveal in-batch; fold morphs +
+adaptive two-column deferred post-math). Spike decisions (delegated, taken at
+spike time with numbers in `spec/spikes/`): RaTeX accepted on semantic+visual
+parity (not pixel identity); dagre topological-equivalence fallback acceptable
+if byte-identical placement diverges; invalid TeX falls back to literal source;
+math font assets bundled if license-clean; merman only if compile weight passes
+the spike gate on the Codespace (else leaner renderer).
+
+**Batch D — jobs (G3).** The big unlock: makes `research`/`pdf` (and later `demo`/
+`visual`) executable, removing most of D6. Job store first (record format + recovery),
+then runner + steer delivery, then one subagent at a time (researcher, then pdf).
+
+Design (09 Dec 2026): D1 lh-core jobs types/steer builders + lh-store JobStore
+(passthrough map records — key order is byte-load-bearing) → D2 runner/wake/abort/
+recovery + dispatch wiring + worker admission (sidecar streamFn FIFO pool, default
+8 — parity option; Claude continuation handoff verified at implementation) →
+D3 researcher (HTTP/search providers ported; `web_fetch_pdf`/pdf-read tools deferred
+to D4 with deviation if prompt is conditional otherwise included) → D4 pdf
+(driver-loop over `run_agent` for unread-gate parity; lh-media pdf ops) → D5
+demo/visual explicitly OUT (separate lh-browser/lh-media batch). Delegated
+defaults: subscription `background_allowed=false` until that cycle ports; lazy
+TS recovery triggers only (no startup sweep); JobsChanged emitted by lh-server
+wrappers; per-kind faux script queues; practice research/pdf unfiltered exactly
+as TS; App APIs only (lh-http routes later batch).
+
+**Session-end (09 Dec 2026):** owner stopped the loop. D4 (pdf) and F2a (graph
+core/store) were halted mid-flight; their partial edits remain uncommitted in
+the local tree and are NOT part of the PR. Resume from D4/F2a partial state or
+discard it (`git status` shows the files).
+
+**Resumed (09 Dec 2026):** loop restarted by owner. D4-finish + F2a-finish
+agents relaunched on the halted partial state. Custom-provider commit
+(`e2d8f2a`) shipped meanwhile: `muse-ember-1.1-free` usable via custom
+endpoint (Zen quota 429s outside OpenCode app; OpenRouter free variant
+configured + verified live on the installed app).
+
+Status: D1 done. D2 done — runner/wake/abort/recovery/dispatch in lh-server,
+FIFO-8 sidecar pool (12 node tests), probe scans, settlement split; interim
+kind runners + admission subset logged as D18/D19 (decls still hidden).
+D4 done (resumed wave) — pdfium engine, pdf tools, driver-loop reader with
+unread gate, researcher pdf tools, pdf decl enabled; D18/D19/D20 discharged
+for pdf (D28 engine divergence). F2b (extraction service) running.
+D3 done — researcher real (5 search providers, web_fetch, research decl
+enabled); deviations D20 (pdf tools deferred), D21 (readability approx),
+D22 (SSRF guard missing, hardening next).
+
+**Batch E — media (G7).** After D: image snapshots make `show_image` executable
+(currently pinned-but-not-sent, D6); vision slot for attachments.
+
+Design (09 Dec 2026): new `lh-media` crate (mime sniff, header dimensions, EXIF
+hand-port, Lanczos3 resize core via `image` crate — `fast_image_resize` deferred
+until profiled). E1 show_image execution + snapshot store (sha256-verified,
+deduped, in-record; re-encode byte divergence accepted per spec 08 tolerance,
+deviation at E1) + practice `canAnnotate:false` decl variant → E2 byte-image
+ingress on existing surfaces only (text/thinking/answer; `inputLimits` plumbed
+from sidecar catalog as with `cost`, fallback TS defaults + deviation) + GPUI
+path-chip attach (CLI: none, paths-as-text) → E3 model envelope + `read` images
+→ E4 pdf render primitive behind `PdfEngine` trait (pdfium per spec 07, gated
+on pdf batch D4 engine decision). No snapshot GC (TS parity).
+
+**Batch F — knowledge graph (G5).** Coverage fingerprint first (byte-exact, golden
+chats must show zero uncovered where TS shows zero), then extractor/auditor subagents
+(reuse D's runner), then graph UI (M6).
+
+Layout design (09 Dec 2026): settle is off-mode only (no depth/center/collide);
+warm-start path uses no transcendentals so bit-exactness plausible. Delegated:
+Tier-1 ≤1e-9 / Tier-2 ≤1e-6 wu tolerances; `GraphLayoutSettler` owns store
+handle; full `create_graph_simulation` API shape from start (depth modes S3);
+dangling-edge = typed `Result` error; golden warm replay = diagnostic +
+contraction check until Codespace differential vectors (S6).
+
+Status: F1 coverage core done (09 Dec 2026) — byte-exact fingerprints pinned vs
+TS-computed golden values (teach 32 slots/6257 tok, practice 5/758 uncovered on
+empty ledger); SHA-256 via `sha2` crate (central swap from agent's hand-rolled).
+F2a done (resumed wave) — graph core (merge/simplify/BM25/digest/chunk) + ledger
+store byte-identical on all golden files; deviations D24–D27.
+F2b done — extraction service (registry/audit gate/trigger/manual API/coverage/
+abort) + extractor submit loop end-to-end; auditor stub + settler no-op are
+deviations D29/D30 until F2c/layout batches.
+
+Deletion design (09 Dec 2026): spec R21 is STALE — TS uses id-set dead-chain
+computation (test-pinned: surviving stripped chains keep positions); DEL1
+fixes spec 04 §2.15/R21 wording in-change. DEL1 pure plans+store executor →
+DEL2 session orchestration (wind-down 50ms/10s, audit-gate purge,
+`SideChatStopper` seam until S2) → DEL3 node/source/folder services
+(reviewed-scope object, no hash). Delegated: wind-down predicate rows∪inFlight
+with re-abort per tick; single-session deleteChat swallow mirrors TS.
+
+F2 design (09 Dec 2026): extraction is NOT a job kind (own registry/audit-lock/
+single-flight in `lh-server::extraction`); prompts/validators in `lh-agent`.
+Delegated defaults: layout settler = trait + no-op for F2 (real d3 port own
+batch, deviation); audit lock = tokio Mutex + cancellation select; no turn cap
+(TS parity); admission = config+key only (engine-missing surfaces at first
+stage call); corrupt `sources.json` wipe kept (TS parity); torn JSONL tail gets
+inserted `\n`; `localeCompare` = byte cmp; sources typed+flatten; F2d text-only
+until D4 lands pdf ops.
+
+**Batch G — side chats / HTTP / plugins (G4/G6/G8).** Side chats need D's delivery
+watermark machinery; HTTP adapter (`lh-http`) only if a consumer appears — desktop
+calls `lh-server` in-process today; plugins/themes are M6 per spec 09.
+
+lh-http design (09 Dec 2026): build as parity/headless surface (consumer =
+black-box parity tests). 54 route files (spec 03 Appendix A says 50 — fix in
+implementation change). Blocker is lh-server surface (≈1/3 of routes ready):
+P0 adds `ProviderKeyMissing` AppError, `handle_chat_input` pub API,
+`create_session` (no-turn), dismiss/steer pub, `turn_failure`,
+`session_pricing`, settings/keys APIs, TurnLog for stream replay. Then
+H1 skeleton+guard+chats+events (settled stream case), H2 settings/models/keys,
+H3 jobs/activity/graph, H4 live stream replay, H5 deferred domains. Bin
+`learnharness-server`, default `127.0.0.1:0` ephemeral + bound-addr first line,
+no CORS ever, manual JSON body parsing (per-route fallbacks), guard =
+desktop-secret/browser-host law ported verbatim.
+
+Side-chat design (09 Dec 2026): threads live in `ChatRecord.sideChats`;
+delivery watermark = append-only ledger reconstructed from `side-question`
+entries (NOT the jobs pump). Delegated decisions: Q1 faithful protocol hooks
+(`prepareNextTurnWithContext` + validate seam in sidecar/Pi, not `pi.steer`
+interim); Q3 new AppError variants `SideBusy`/`ProviderKeyMissing`;
+Q4 side-ask key gate = BYOK table via `provider_key_present`, subscription/
+claude-code pass through (no cycle yet); Q5 catalog windows from retained
+`ModelInfo`; Q6 `side_entry_points` in lh-server project; Q7 port needed
+`messageMarkdown` pure fns in lh-core.
+
+Dictation design (09 Dec 2026): oracle now has 5 engines (deepgram streaming;
+parakeet/custom/openai/groq batch) — spec 06/03 Deepgram-only text is stale,
+fix specs in-batch. STT1 token service+settings+custom-key store → STT2
+streaming client+batch transcribe+pure assembly → STT3 GPUI capture (cpal,
+linear resample first, no AEC — recorded risk) → STT4 local Parakeet
+sherpa-onnx worker spike-gated (fallback: honest-unavailable deviation, never
+silent Deepgram substitution). Delegated: token route keeps TS no-guard
+asymmetry; model download pinned HF revision, existing TS-downloaded models
+recognized by size.
+
+G8 plugins design (09 Dec 2026): no `lh-plugin` crate v1 — manifest/types in
+lh-core, record stores in lh-store (task records tab-indent byte-exact,
+agent records trailing-NL), host in lh-server (`plugin_host.rs`, compile-time
+native registry; JS community packages discovered/reported never executed),
+per-turn contributions snapshot in lh-agent. P1 stores+host skeleton (faux
+fixture) → P2 workers/agents + schema re-validation (closes D13/D41) → P3 core
+plugins (Drawing → Coding → Flashcards → Rich) → P4 community DEFERRED.
+Delegated defaults: core toggles default-disabled (parity), unsandboxed coding
+runner kept with TS warning copy, hidden webview only for TeX/SMILES/ABC
+engines, worker admission lives at engine seam (pool 8).
+
+Status: V1+V2+V3 done. D18 demo discharged (visual interim remains, V4 next).
+P1a (plugin stores/core) running; P1b host after F2d-pipeline frees `app.rs`.
+
+Demo/visual design (09 Dec 2026): V1 lh-media svg+annotation (resvg, headless) →
+V2 lh-browser thin CDP client (system Chrome only per spec 07 Option A; new
+unavailable wording + deviation since no Electron helper exists in Rust;
+persistent serialized session; `setContent` spike delegated) → V3 demo runner →
+V4 visual driver-loop. Delegated defaults: preserve TS visual unavailable-gate
+quirk (fails without Chrome despite native resvg), unbounded iterations (TS
+parity), puppeteer-style console formatting pinned by tests.
+
+## Per-unit recipe (every unit, no exceptions)
+
+1. Read the spec section + TS source + TS tests for the unit. Resolve *(verify)* marks
+   by reading code; if semantics are ambiguous, stop and ask (AGENTS rule 2).
+2. Rust test first, citing TS source + spec line (`// parity: …`).
+3. Implement idiomatically (rule 8): typed `lh-core` values, `Value` only at the Pi
+   seam, one owner per state, bounded channels, no `unsafe` without profile + fuzz test.
+4. Bench before/after where a speed claim is made (criterion; harness added with A1).
+   Where no speed claim: note "no measurable change expected" in the PR.
+5. Log any behavior difference in `spec/parity-deviations.md` (same change, measured
+   effect if speed). Run `cargo test --workspace --exclude lh-app`; `lh-app` via
+   `scripts/remote` when touched. Draft PR, owner approves.
+
+## First steps (Batch A1)
+
+1. Read TS: `store/chats.ts` `appendTurnUsage`, contracts `TurnUsage`/`CallUsage`,
+   chat-handler usage collector + append site, `cost-summary.ts` read path,
+   `prices.ts`/`pricing.ts` pricer (where does Rust get Pi's pricing catalog?
+   `lh-pi-client` `list_models` — verify cost fields ride along).
+2. Rust: typed `TurnUsage`/`CallUsage` in `lh-core/src/chat.rs`
+   (today `ChatRecord` is a `Map<String,Value>` passthrough; `turns` is preserved
+   opaquely). Add typed append in `lh-store/src/chats.rs`: idempotent by `id`,
+   single-writer per chat (per-chat lock already exists in `lh-server`; store-level
+   append must be safe under concurrent calls — spec 01 test §400).
+3. Wire collector in `lh-server` turn settlement (`turn.rs` `persistTurn` equivalent):
+   one `CallUsage` step per model call, keyed by turn/message id exactly as TS.
+4. Stats row in `lh-app` re-prices from `chat.turns` (fixes D11's wrong sum) — or
+   defer UI to Batch C if pricing catalog access is missing; report which.
+5. Update `spec/parity-deviations.md`: G1 → ported, D11 → resolved or narrowed.
