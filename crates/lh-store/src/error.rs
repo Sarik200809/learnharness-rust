@@ -53,6 +53,26 @@ pub enum StoreError {
     /// exact TS wording, carried verbatim.
     #[error("{0}")]
     InvalidSourceOrganizationAction(String),
+    /// A corrupt or unsupported plugin record/state file. The message is
+    /// the exact TS wording, carried verbatim: e.g. `Corrupt or
+    /// unsupported plugin task record: <id>` and `Corrupt plugin task
+    /// JSON: <id>` (`src/store/plugin-task-records.ts:15,71`),
+    /// `Invalid plugin agent record: <id>` /
+    /// `Unable to read plugin agent record <id>`
+    /// (`src/store/plugin-agent-records.ts:19,45`), and the
+    /// `plugins-state.json` refusals (`src/server/plugin-host.ts:121-132`).
+    /// Corrupt plugin data is never silently skipped or reset.
+    #[error("{0}")]
+    Corrupt(String),
+    /// Any other verbatim plugin-store refusal: invalid plugin/task/agent
+    /// identifiers, unsafe data directories and files, duplicate task
+    /// request identities, identity mismatches
+    /// (`src/store/plugin-data-paths.ts:10,24,27`,
+    /// `src/store/plugin-task-records.ts:54,58,67,146,150`,
+    /// `src/store/plugin-agent-records.ts:8`). The message is the exact
+    /// TS wording, carried verbatim.
+    #[error("{0}")]
+    InvalidPlugin(String),
 }
 
 impl StoreError {
