@@ -20,7 +20,9 @@ tokio-util.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
 
 [dev-dependencies]
 tempfile.workspace = true

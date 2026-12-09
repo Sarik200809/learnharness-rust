@@ -1087,3 +1087,610 @@ impl App {
         crate::graph_read::graph_revision(self)
     }
 }
+
+// ─── dictation transcription (STT2) ─────────────────────────────────────────
+
+impl App {
+    /// Batch-transcribe one recording's PCM (TS `batchTranscriptionPost`,
+    /// `src/server/batch-stt.ts:132-194`): `engine_id` is the route engine,
+    /// `config_snapshot` the recording-time settings header value (strictly
+    /// validated, then stale-checked against live settings), `pcm` the
+    /// s16le mono bytes the capture buffered. Errors carry the TS status +
+    /// exact message in [`crate::stt::SttError`]. Production deps: reqwest
+    /// upload; on-device Parakeet stays honestly unavailable until STT4
+    /// (tests inject via `crate::stt::transcribe_batch` + `BatchDeps`).
+    pub async fn transcribe_batch(
+        &self,
+        engine_id: &str,
+        config_snapshot: &Value,
+        pcm: Vec<u8>,
+    ) -> Result<String, crate::stt::SttError> {
+        crate::stt::transcribe_batch_app(
+            self,
+            engine_id,
+            config_snapshot,
+            pcm,
+            &crate::stt::BatchDeps::production(),
+        )
+        .await
+    }
+
+    /// Open a Deepgram streaming session for the saved dictation language
+    /// (TS `startDictationSession` deepgram arm,
+    /// `components/dictation-engines.ts:200-205`, server-hosted): the warm
+    /// token mint kicks off now; the socket connects when the recorder
+    /// captures audio and calls `start()` on the handle.
+    pub fn start_deepgram_session(
+        &self,
+    ) -> Result<crate::stt::DeepgramSessionHandle, crate::stt::SttError> {
+        crate::stt::start_deepgram_session(self)
+    }
+}
+
+// ─── HTTP P0 surface (H1: lh-http prerequisites) ────────────────────────────
+
+/// A freshly created session's identity. TS: `POST /api/chats` returns
+/// `{id, title}` (`app/api/chats/route.ts:70`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedChat {
+    pub id: String,
+    pub title: String,
+}
+
+/// A `{provider, id}` model pin. TS: `ChatSettings.model`
+/// (`src/core/contracts/chat.ts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRef {
+    pub provider: String,
+    pub id: String,
+}
+
+/// The outcome of [`App::replace_chat_settings`]: the stored settings on
+/// success, or the catalog gate's refusal (TS `validateChatSettings`,
+/// `src/server/model-catalog.ts:263-281` — `supported` rides along for the
+/// route envelope and stays empty today, exactly as TS's verdict never
+/// sets it).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatSettingsOutcome {
+    /// The settings object now stored on the record (level-clamped).
+    Ok(Value),
+    /// The provider is not in the catalog's provider set.
+    UnknownProvider {
+        error: String,
+        supported: Vec<String>,
+    },
+    /// The provider is known but the model id is not in its catalog.
+    UnknownModel {
+        error: String,
+        supported: Vec<String>,
+    },
+}
+
+/// TS `FILE_ACCESS_ERROR` (`src/store/settings.ts:32`).
+const FILE_ACCESS_ERROR: &str = "File-access configuration cannot be read reliably. Learner-file access is blocked. Repair File access in Settings → Agent → Tools.";
+
+/// TS `isFileAccessFolder` (`src/core/file-access.ts:10-12`).
+fn is_file_access_folder(folder: &str) -> bool {
+    let b = folder.as_bytes();
+    let drive = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/');
+    !folder.contains('\0')
+        && (folder == "~"
+            || folder.starts_with("~/")
+            || folder.starts_with('/')
+            || folder.starts_with("\\\\")
+            || drive)
+}
+
+/// TS `parseFileAccessSettings` strictness plus the server-filesystem
+/// absolute-path law (`src/store/settings.ts:45`).
+fn file_access_policy_readable(value: &Value) -> bool {
+    let Some(map) = value.as_object() else {
+        return false;
+    };
+    if map.keys().any(|k| k != "restricted" && k != "folders") {
+        return false;
+    }
+    if let Some(restricted) = map.get("restricted") {
+        if !restricted.is_boolean() {
+            return false;
+        }
+    }
+    if let Some(folders) = map.get("folders") {
+        let Some(list) = folders.as_array() else {
+            return false;
+        };
+        for entry in list {
+            let Some(folder) = entry.as_str().map(str::trim) else {
+                return false;
+            };
+            if !is_file_access_folder(folder) {
+                return false;
+            }
+            if !(folder == "~"
+                || folder.starts_with("~/")
+                || std::path::Path::new(folder).is_absolute())
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// TS `chainsForSelection` + `formatChainLine`
+/// (`src/core/chains.ts:34-93`): stored chains whose conclusion and every
+/// premise are picked, singletons for the rest, sorted by chain id;
+/// each formatted as premise NAMES → conclusion name.
+fn graph_context_chain_lines(
+    picked_ids: &[String],
+    nodes: &[lh_core::graph::GraphNode],
+    chains: &[lh_core::graph::GraphChain],
+) -> Vec<String> {
+    let names: HashMap<String, String> = nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.name.clone()))
+        .collect();
+    let selected: std::collections::HashSet<&str> =
+        picked_ids.iter().map(String::as_str).collect();
+    let mut chained: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut included: Vec<(String, Vec<String>, String)> = Vec::new();
+    for chain in chains {
+        if !selected.contains(chain.conclusion.as_str()) {
+            continue;
+        }
+        if !chain.premises.iter().all(|p| selected.contains(p.as_str())) {
+            continue;
+        }
+        let mut premises = chain.premises.clone();
+        premises.sort();
+        chained.insert(chain.conclusion.as_str());
+        for premise in &chain.premises {
+            chained.insert(premise.as_str());
+        }
+        included.push((chain.id.clone(), premises, chain.conclusion.clone()));
+    }
+    for id in picked_ids {
+        if !chained.contains(id.as_str()) {
+            included.push((id.clone(), Vec::new(), id.clone()));
+        }
+    }
+    included.sort_by(|a, b| a.0.cmp(&b.0));
+    included
+        .iter()
+        .map(|(_, premises, conclusion)| {
+            lh_core::graph::format_chain_line(premises, conclusion, &names)
+        })
+        .collect()
+}
+
+/// Pi `clampThinkingLevel` (`pi-ai` models): the requested level when
+/// supported, else the next supported level at or above it, else the
+/// nearest below; an unknown level takes the first supported. An empty
+/// supported list (model not in the catalog) rides unchecked.
+fn clamp_thinking_level(level: &str, supported: &[String]) -> String {
+    if supported.iter().any(|s| s == level) {
+        return level.to_string();
+    }
+    if supported.is_empty() {
+        return level.to_string();
+    }
+    const ORDER: [&str; 7] = [
+        "off", "minimal", "low", "medium", "high", "xhigh", "max",
+    ];
+    let Some(idx) = ORDER.iter().position(|l| *l == level) else {
+        return supported[0].clone();
+    };
+    for candidate in ORDER.iter().skip(idx) {
+        if supported.iter().any(|s| s == candidate) {
+            return (*candidate).to_string();
+        }
+    }
+    for candidate in ORDER.iter().take(idx).rev() {
+        if supported.iter().any(|s| s == candidate) {
+            return (*candidate).to_string();
+        }
+    }
+    supported[0].clone()
+}
+
+impl App {
+    /// Create a session record only — no turn (TS `POST /api/chats`,
+    /// `app/api/chats/route.ts:22-71`): the title is
+    /// `titleFromPrompt(title ?? "Untitled session")`, a practice kind is
+    /// stamped when asked, the strong slot's model+level are stamped
+    /// verbatim when configured (the birth default; none configured → no
+    /// stamp and the turn gate refuses later), and picked graph
+    /// propositions (≤64 ids) ride a `graph-context` marker message
+    /// before any learner message. Emits `ChatsChanged` like the store's
+    /// `createChat`.
+    ///
+    /// DEV-H1: `graph_context` carries proposition IDS only (the route
+    /// has already applied TS's pick filter). Existing nodes contribute
+    /// their graph name/statement; a pick whose node has since died
+    /// records its id as its own name with an empty statement — the
+    /// client-seen text TS would carry cannot be recovered from ids.
+    pub fn create_session(
+        &self,
+        title: Option<String>,
+        kind: Option<lh_core::chat::ChatKind>,
+        graph_context: Option<Vec<String>>,
+    ) -> Result<CreatedChat, AppError> {
+        let title_in = title.unwrap_or_default();
+        let prompt = if title_in.is_empty() {
+            "Untitled session"
+        } else {
+            title_in.as_str()
+        };
+        let titled = lh_core::title::title_from_prompt(prompt);
+        let title = if titled.trim().is_empty() {
+            "Untitled session".to_string()
+        } else {
+            titled
+        };
+        let id = lh_core::ids::new_id("chat");
+        let mut record = ChatRecord::new(id.clone(), title.clone(), lh_core::ids::now_iso());
+        if kind == Some(lh_core::chat::ChatKind::Practice) {
+            record.0.insert("kind".into(), Value::String("practice".into()));
+        }
+        // Strong-slot stamp (route :36-42): verbatim provider/id + level.
+        // The version key is placed before `settings` to mirror the TS
+        // disk order (createChat's write stamps `version`, the settings
+        // save appends after it).
+        let settings = self.inner.settings.load().unwrap_or_default();
+        if let Some(slot) = settings.model_slot("strong") {
+            record
+                .0
+                .entry("version".to_string())
+                .or_insert_with(|| Value::from(lh_core::chat::CURRENT_CHAT_VERSION));
+            let mut model = serde_json::Map::new();
+            model.insert("provider".into(), Value::String(slot.provider));
+            model.insert("id".into(), Value::String(slot.id));
+            let mut obj = serde_json::Map::new();
+            obj.insert("model".into(), Value::Object(model));
+            if let Some(level) = slot.thinking_level {
+                obj.insert("thinkingLevel".into(), Value::String(level));
+            }
+            record.0.insert("settings".into(), Value::Object(obj));
+        }
+        let pick_ids: Vec<String> = graph_context
+            .unwrap_or_default()
+            .into_iter()
+            .take(64)
+            .collect();
+        if !pick_ids.is_empty() {
+            let nodes = self
+                .inner
+                .graph
+                .read_nodes()
+                .map_err(|e| AppError::Store(e.to_string()))?;
+            let chains = self
+                .inner
+                .graph
+                .read_chains()
+                .map_err(|e| AppError::Store(e.to_string()))?;
+            let by_id: HashMap<&str, &lh_core::graph::GraphNode> =
+                nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            let picked_nodes: Vec<lh_core::graph::GraphNode> = pick_ids
+                .iter()
+                .filter_map(|id| by_id.get(id.as_str()).map(|n| (*n).clone()))
+                .collect();
+            let chain_lines = graph_context_chain_lines(
+                &picked_nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>(),
+                &nodes,
+                &chains,
+            );
+            let mut lines: Vec<String> = vec![
+                "[Session context] — picked from the learner's knowledge map when starting this session:".to_string(),
+                String::new(),
+                "Propositions (id — name: statement; the problem tool's target field uses these ids):".to_string(),
+            ];
+            let mut picks = Vec::with_capacity(pick_ids.len());
+            for pick_id in &pick_ids {
+                let (name, statement) = match by_id.get(pick_id.as_str()) {
+                    Some(node) => (node.name.clone(), node.statement.clone()),
+                    None => (pick_id.clone(), String::new()),
+                };
+                lines.push(format!("- [{pick_id}] {name}: {statement}"));
+                let mut pick = serde_json::Map::new();
+                pick.insert("id".into(), Value::String(pick_id.clone()));
+                pick.insert("name".into(), Value::String(name));
+                pick.insert("statement".into(), Value::String(statement));
+                picks.push(Value::Object(pick));
+            }
+            if !chain_lines.is_empty() {
+                lines.push(String::new());
+                lines.push("Reasoning chains among them (premises → conclusion):".to_string());
+                for line in &chain_lines {
+                    lines.push(format!("- {line}"));
+                }
+            }
+            let mut details = serde_json::Map::new();
+            details.insert(
+                "propositions".into(),
+                Value::Array(picks),
+            );
+            details.insert(
+                "chains".into(),
+                Value::Array(
+                    chain_lines.into_iter().map(Value::String).collect(),
+                ),
+            );
+            let mut marker = serde_json::Map::new();
+            marker.insert("id".into(), Value::String(lh_core::ids::new_id("msg")));
+            marker.insert("role".into(), Value::String("custom".into()));
+            marker.insert(
+                "customType".into(),
+                Value::String("graph-context".into()),
+            );
+            marker.insert("content".into(), Value::String(lines.join("\n")));
+            marker.insert("display".into(), Value::Bool(true));
+            marker.insert("details".into(), Value::Object(details));
+            marker.insert(
+                "timestamp".into(),
+                Value::from(lh_core::ids::now_ms()),
+            );
+            record.messages_mut().push(Value::Object(marker));
+            // TS `saveMessages` bumps updatedAt (store/chats.ts:138).
+            record.touch(lh_core::ids::now_iso());
+        }
+        self.inner
+            .chats
+            .save(&record)
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        self.emit(AppEvent::ChatsChanged);
+        Ok(CreatedChat { id, title })
+    }
+
+    /// The raw (sanitized) settings record, `None` on first boot or an
+    /// unreadable/corrupt/non-object file. TS: `readSettings`
+    /// (`src/store/settings.ts:126-128`) — `null` first boot, never a
+    /// fabricated default object.
+    pub fn settings_record(&self) -> Option<Value> {
+        let path = self.inner.config.data_dir.join("settings.json");
+        let bytes = std::fs::read(&path).ok()?;
+        let parsed = lh_store::parse_ts_json(&String::from_utf8_lossy(&bytes)).ok()?;
+        if !parsed.is_object() {
+            return None;
+        }
+        let settings = self.inner.settings.load().ok()?;
+        Some(Value::Object(settings.0))
+    }
+
+    /// The file-access configuration error for the settings surface
+    /// (`Some` only when the stored policy cannot be read reliably).
+    /// TS: `fileAccessConfigurationError`
+    /// (`src/server/file-access.ts:24-27`) over `readFileAccessSettings`
+    /// (`src/store/settings.ts:73-83`). DEV-H1: a dangling-symlink
+    /// settings path reads as absent here; TS's ancestor-walk
+    /// (`settingsAreAbsent`) distinguishes that edge.
+    pub fn file_access_error(&self) -> Option<String> {
+        let path = self.inner.config.data_dir.join("settings.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => return Some(FILE_ACCESS_ERROR.to_string()),
+        };
+        let parsed = match lh_store::parse_ts_json(&String::from_utf8_lossy(&bytes)) {
+            Ok(value) => value,
+            Err(_) => return Some(FILE_ACCESS_ERROR.to_string()),
+        };
+        let Some(record) = parsed.as_object() else {
+            return Some(FILE_ACCESS_ERROR.to_string());
+        };
+        let Some(agent) = record.get("agent") else {
+            return None;
+        };
+        let Some(agent) = agent.as_object() else {
+            return Some(FILE_ACCESS_ERROR.to_string());
+        };
+        let Some(policy) = agent.get("fileAccess") else {
+            return None;
+        };
+        if file_access_policy_readable(policy) {
+            None
+        } else {
+            Some(FILE_ACCESS_ERROR.to_string())
+        }
+    }
+
+    /// Read-time session pricing over the record's `turns` log. TS:
+    /// `sessionCost` (`src/server/pricing.ts:45-47`), `None` when the
+    /// chat is gone.
+    pub fn session_pricing(
+        &self,
+        chat_id: &str,
+    ) -> Option<crate::pricing::SessionPricing> {
+        let record = self.inner.chats.load(chat_id).ok()??;
+        let turns: Vec<lh_core::chat::TurnUsage> = record
+            .0
+            .get("turns")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(self.price_catalog().session_cost(&turns))
+    }
+
+    /// The retained settlement-failure notice for a chat. TS:
+    /// `turnFailure` (`src/server/turn-runs.ts:55-57`): set on a failed
+    /// settlement, cleared when the next turn claims — the runtime
+    /// error slot (`turn.rs claim` clears it) carries the same lifecycle.
+    pub fn turn_failure(&self, chat_id: &str) -> Option<String> {
+        self.inner
+            .runtime
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .and_then(|s| s.error.clone())
+    }
+
+    /// Replace-whole per-chat settings (TS `PUT /api/chats/[id]/settings`,
+    /// `app/api/chats/[id]/settings/route.ts:27-48`): the stored object
+    /// becomes exactly what was sent — `{}` clears both fields. The
+    /// HTTP route translates absent keys to `Some(None)`; an outer
+    /// `None` leaves that field's stored value untouched (in-process
+    /// callers), `Some(None)` clears it, `Some(Some(..))` sets it.
+    ///
+    /// A set model must exist in the catalog (TS `validateChatSettings`:
+    /// unknown provider / unknown model refuse with the TS strings).
+    /// A set thinking level never rejects: it clamps on write against
+    /// the body's model, else the strong slot (`clampChatLevel`).
+    /// `updatedAt` is not bumped and nothing is emitted (the store's
+    /// `saveSettings` is silent).
+    pub async fn replace_chat_settings(
+        &self,
+        chat_id: &str,
+        model: Option<Option<ModelRef>>,
+        thinking: Option<Option<String>>,
+    ) -> Result<ChatSettingsOutcome, AppError> {
+        let peek = self.load_chat(chat_id)?;
+        let current_model = peek.model_override().map(|(provider, id)| ModelRef {
+            provider,
+            id,
+        });
+        let current_thinking = peek.thinking_override();
+        let desired_model: Option<ModelRef> = match &model {
+            None => current_model.clone(),
+            Some(None) => None,
+            Some(Some(m)) => Some(m.clone()),
+        };
+        let setting_model = matches!(&model, Some(Some(_)));
+        // Catalog fetch only when the gate or the clamp needs it.
+        let catalog: Vec<ModelInfo> = if setting_model || matches!(&thinking, Some(Some(_))) {
+            self.models().await?
+        } else {
+            Vec::new()
+        };
+        if setting_model {
+            if let Some(m) = &desired_model {
+                let mut providers: Vec<String> = Vec::new();
+                for entry in &catalog {
+                    if !providers.contains(&entry.provider) {
+                        providers.push(entry.provider.clone());
+                    }
+                }
+                if !providers.contains(&m.provider) {
+                    return Ok(ChatSettingsOutcome::UnknownProvider {
+                        error: format!(
+                            "Unknown provider \"{}\" — configured: {}",
+                            m.provider,
+                            providers.join(", ")
+                        ),
+                        supported: Vec::new(),
+                    });
+                }
+                if !catalog
+                    .iter()
+                    .any(|e| e.provider == m.provider && e.id == m.id)
+                {
+                    return Ok(ChatSettingsOutcome::UnknownModel {
+                        error: format!(
+                            "No model \"{}\" in the {} catalog",
+                            m.id, m.provider
+                        ),
+                        supported: Vec::new(),
+                    });
+                }
+            }
+        }
+        let desired_thinking: Option<String> = match &thinking {
+            None => current_thinking.clone(),
+            Some(None) => None,
+            Some(Some(level)) => {
+                // Clamp against the body's model, else the strong slot.
+                let target: Option<(String, String)> = match &desired_model {
+                    Some(m) if setting_model => Some((m.provider.clone(), m.id.clone())),
+                    _ => self
+                        .inner
+                        .settings
+                        .load()
+                        .unwrap_or_default()
+                        .model_slot("strong")
+                        .map(|s| (s.provider, s.id)),
+                };
+                let supported: Vec<String> = target
+                    .as_ref()
+                    .and_then(|(provider, id)| {
+                        catalog
+                            .iter()
+                            .find(|e| &e.provider == provider && &e.id == id)
+                    })
+                    .map(|e| e.thinking_levels.clone())
+                    .unwrap_or_default();
+                Some(clamp_thinking_level(level, &supported))
+            }
+        };
+        let mut obj = serde_json::Map::new();
+        if let Some(m) = &desired_model {
+            let mut model_obj = serde_json::Map::new();
+            model_obj.insert("provider".into(), Value::String(m.provider.clone()));
+            model_obj.insert("id".into(), Value::String(m.id.clone()));
+            obj.insert("model".into(), Value::Object(model_obj));
+        }
+        if let Some(level) = &desired_thinking {
+            obj.insert("thinkingLevel".into(), Value::String(level.clone()));
+        }
+        let settings_value = Value::Object(obj);
+        let lock = self.chat_lock(chat_id);
+        let _g = lock.lock().await;
+        let mut record = self.load_chat(chat_id)?;
+        record
+            .0
+            .insert("settings".to_string(), settings_value.clone());
+        self.inner
+            .chats
+            .save(&record)
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        Ok(ChatSettingsOutcome::Ok(settings_value))
+    }
+
+    /// Persist a demo/visual steer message's `ui.inverted` switch (TS
+    /// artifact-ui route via `setSteerUiInverted` + `saveMessages`):
+    /// bumps `updatedAt`, emits nothing. Refuses when no demo/visual
+    /// steer carries the id.
+    pub async fn set_artifact_ui(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        inverted: bool,
+    ) -> Result<(), AppError> {
+        let lock = self.chat_lock(chat_id);
+        let _g = lock.lock().await;
+        let mut record = self.load_chat(chat_id)?;
+        let target_ok = record.messages().iter().any(|m| {
+            m.get("id").and_then(Value::as_str) == Some(message_id)
+                && matches!(
+                    m.get("details")
+                        .and_then(Value::as_object)
+                        .and_then(|d| d.get("kind"))
+                        .and_then(Value::as_str),
+                    Some("demo" | "visual")
+                )
+        });
+        if !target_ok {
+            return Err(AppError::Invalid(
+                "No demo/figure steer with that message id".into(),
+            ));
+        }
+        let messages = lh_core::jobs::set_steer_ui_inverted(
+            record.messages(),
+            message_id,
+            inverted,
+        );
+        record
+            .0
+            .insert("messages".into(), Value::Array(messages));
+        record.touch(lh_core::ids::now_iso());
+        self.inner
+            .chats
+            .save(&record)
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        Ok(())
+    }
+}
