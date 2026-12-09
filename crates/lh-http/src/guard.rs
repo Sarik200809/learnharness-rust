@@ -86,6 +86,16 @@ impl GuardConfig {
     pub fn browser_only(&self) -> bool {
         !self.desktop_server && self.desktop_secret.is_none()
     }
+
+    /// Whether a (non-empty) desktop secret is configured. Empty
+    /// counts as unset (JS falsiness, desktop-access.ts:7), matching
+    /// [`GuardConfig::from_env`]'s filter even for direct field
+    /// construction.
+    pub fn has_secret(&self) -> bool {
+        self.desktop_secret
+            .as_ref()
+            .is_some_and(|secret| !secret.is_empty())
+    }
 }
 
 /// TS `desktopAPIAuthorized` (desktop-access.ts:13-25): browser-only

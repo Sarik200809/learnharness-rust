@@ -1572,7 +1572,8 @@ fn validate_at(
         {
             return Err(format!("{path}: matches no anyOf schema"));
         }
-        return Ok(());
+        // No early return: sibling keywords (not, if/then/else,
+        // required, bounds, ...) apply conjunctively.
     }
     if let Some(Value::Array(subs)) = s.get("oneOf") {
         let hits = subs
@@ -1582,7 +1583,7 @@ fn validate_at(
         if hits != 1 {
             return Err(format!("{path}: must match exactly one oneOf schema"));
         }
-        return Ok(());
+        // No early return: sibling keywords apply conjunctively.
     }
     if let Some(not) = s.get("not") {
         if validate_at(root, not, value, path, depth + 1).is_ok() {
@@ -1642,9 +1643,9 @@ fn validate_at(
         }
     }
     if let Some(text) = value.as_str() {
-        // Code-point count (AJV counts UTF-16 units; equal off the
-        // astral plane — the core schemas' text is BMP).
-        let len = text.chars().count() as i64;
+        // UTF-16 code-unit count, matching JS/AJV string length
+        // (astral characters count as 2).
+        let len = crate::compaction::utf16_len(text) as i64;
         if let Some(min) = s.get("minLength").and_then(Value::as_i64) {
             if len < min {
                 return Err(format!("{path}: shorter than minLength"));
@@ -1908,4 +1909,34 @@ pub fn native_answer_content(
         }
     }
     content
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_of_does_not_skip_sibling_required() {
+        let schema = json!({"anyOf": [{"type": "object"}], "required": ["x"]});
+        assert!(validate_against_schema(&schema, &json!({})).is_err());
+        assert!(validate_against_schema(&schema, &json!({"x": 1})).is_ok());
+    }
+
+    #[test]
+    fn one_of_does_not_skip_sibling_keywords() {
+        let schema = json!({"oneOf": [{"type": "object"}], "required": ["x"]});
+        assert!(validate_against_schema(&schema, &json!({})).is_err());
+        assert!(validate_against_schema(&schema, &json!({"x": 1})).is_ok());
+    }
+
+    #[test]
+    fn string_length_counts_utf16_units() {
+        // "😀" is one code point but two UTF-16 code units (JS length 2).
+        let min2 = json!({"type": "string", "minLength": 2});
+        assert!(validate_against_schema(&min2, &json!("😀")).is_ok());
+        let max1 = json!({"type": "string", "maxLength": 1});
+        assert!(validate_against_schema(&max1, &json!("😀")).is_err());
+        let max2 = json!({"type": "string", "maxLength": 2});
+        assert!(validate_against_schema(&max2, &json!("😀")).is_ok());
+    }
 }

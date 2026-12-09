@@ -828,6 +828,13 @@ async fn compact(app: &App, deps: CompactionDeps, chat_id: &str) {
         running: true,
     });
     let outcome: Result<(), String> = async {
+        // Keep the sidecar's custom-key env in step before the
+        // summarizer's Pi run (the turn/jobs law: `turn.rs`,
+        // `jobs.rs` sync before every `run_agent`). `PiSummarizer`
+        // holds only the client, so the App-level sync lives at this
+        // call site; it is best-effort and a no-op for injected
+        // scripted summarizers.
+        app.sync_custom_key_env().await;
         let (summary, usage) = summarize.summarize(&prompt, &deps.engine).await?;
         let trimmed = summary.trim();
         if trimmed.is_empty() {

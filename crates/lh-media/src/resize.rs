@@ -95,10 +95,27 @@ fn encode_jpeg(image: &DynamicImage, quality: u8) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Decode image bytes with decompression-bomb limits (16384px per side,
+/// 256 MiB max allocation) instead of the unbounded
+/// `image::load_from_memory`. `image` 0.25's `Limits` is
+/// `#[non_exhaustive]`, so it is built from `Default` + field mutation;
+/// `ImageReader::limits` is a setter, applied before `decode`.
+pub(crate) fn decode_image_limited(bytes: &[u8]) -> Option<DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 /// Encode any decoded image as PNG (metadata strip + orientation bake).
 /// TS: `convertImageBytesToPng` (`convert.mjs:21-25`).
 pub fn convert_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
-    let decoded = image::load_from_memory(bytes).ok()?;
+    let decoded = decode_image_limited(bytes)?;
     let oriented = apply_orientation(decoded, exif_orientation(bytes));
     encode_png(&oriented)
 }
@@ -109,9 +126,24 @@ pub fn convert_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
 /// sequential-rounding target size, shrinking by floor(0.75) per round.
 /// `None` when the image cannot be decoded or cannot fit even at 1×1.
 pub fn resize_in_process(bytes: &[u8], mime: &str, opts: &ResizeOpts) -> Option<ResizeOutcome> {
-    let input_base64_size = base64_len(bytes.len());
-    let decoded = image::load_from_memory(bytes).ok()?;
+    let decoded = decode_image_limited(bytes)?;
     let image = apply_orientation(decoded, exif_orientation(bytes));
+    resize_decoded(&image, bytes, mime, opts)
+}
+
+/// The resize ladder over an already-decoded, orientation-baked image.
+/// `input_bytes` is the encoded form the already-fit fast path measures
+/// (base64 size) and returns verbatim — for [`resize_in_process`] the
+/// caller's bytes, for [`normalize_snapshot`] the freshly encoded PNG.
+/// Taking the decoded image lets callers that already decoded once skip
+/// a redundant encode→decode round trip.
+fn resize_decoded(
+    image: &DynamicImage,
+    input_bytes: &[u8],
+    mime: &str,
+    opts: &ResizeOpts,
+) -> Option<ResizeOutcome> {
+    let input_base64_size = base64_len(input_bytes.len());
     let original_width = image.width();
     let original_height = image.height();
 
@@ -122,7 +154,7 @@ pub fn resize_in_process(bytes: &[u8], mime: &str, opts: &ResizeOpts) -> Option<
     {
         let format = mime.split('/').nth(1).unwrap_or("png");
         return Some(ResizeOutcome {
-            bytes: bytes.to_vec(),
+            bytes: input_bytes.to_vec(),
             mime: if mime.is_empty() {
                 format!("image/{format}")
             } else {
@@ -226,14 +258,22 @@ pub fn resize_in_process(bytes: &[u8], mime: &str, opts: &ResizeOpts) -> Option<
 /// TS: `learner-image-worker.mjs:7-16` + `learnerImageFromBytes`
 /// (`learner-image.ts:80-89`).
 pub fn normalize_snapshot(bytes: &[u8], _mime: &str) -> Result<SnapshotImage, String> {
-    let png = convert_to_png(bytes).ok_or_else(|| "Could not decode image".to_string())?;
+    // Decode + EXIF-bake once (the `convert_to_png` step), encode the
+    // metadata-free PNG, then run the ladder over the already-decoded
+    // image against those PNG bytes — no second decode of the PNG.
+    // A PNG encode failure maps to the same error `convert_to_png`
+    // produced before.
+    let decoded =
+        decode_image_limited(bytes).ok_or_else(|| "Could not decode image".to_string())?;
+    let oriented = apply_orientation(decoded, exif_orientation(bytes));
+    let png = encode_png(&oriented).ok_or_else(|| "Could not decode image".to_string())?;
     let opts = ResizeOpts {
         max_width: 1600,
         max_height: 1600,
         max_bytes_base64: 1024 * 1024,
         jpeg_quality: 80,
     };
-    let stored = resize_in_process(&png, "image/png", &opts)
+    let stored = resize_decoded(&oriented, &png, "image/png", &opts)
         .ok_or_else(|| "Could not shrink image to an embeddable size".to_string())?;
     if stored.mime != "image/png" && stored.mime != "image/jpeg" {
         return Err("Unexpected stored image format".to_string());

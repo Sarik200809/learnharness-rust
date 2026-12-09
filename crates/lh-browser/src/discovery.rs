@@ -57,12 +57,12 @@ pub fn find_browser_exe_with(chrome_path: Option<&str>, candidates: &[PathBuf]) 
     if let Some(p) = chrome_path {
         if !p.is_empty() {
             let pb = PathBuf::from(p);
-            if pb.exists() {
+            if pb.is_file() {
                 return Some(pb);
             }
         }
     }
-    candidates.iter().find(|c| c.exists()).cloned()
+    candidates.iter().find(|c| c.is_file()).cloned()
 }
 
 /// Find a system Chrome/Chromium executable: `$CHROME_PATH`, then the
@@ -115,5 +115,16 @@ mod tests {
         );
         assert_eq!(find_browser_exe_with(None, &[missing]), None);
         assert_eq!(find_browser_exe_with(Some(""), &[]), None);
+    }
+
+    #[test]
+    fn directories_are_rejected() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let found = existing();
+        assert_eq!(
+            find_browser_exe_with(Some(dir.to_str().unwrap()), std::slice::from_ref(&found)),
+            Some(found.clone())
+        );
+        assert_eq!(find_browser_exe_with(Some(dir.to_str().unwrap()), std::slice::from_ref(&dir)), None);
     }
 }

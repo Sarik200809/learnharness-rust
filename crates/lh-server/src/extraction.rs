@@ -2318,6 +2318,15 @@ impl App {
         if sanitized.is_empty() {
             return Ok(out);
         }
+        // Serialize the positions write + absorbing settle against
+        // extraction's audit+merge+settle (held under the same
+        // audit gate): without it, a concurrent extraction settle
+        // can land between this write and this settle and the two
+        // wholesale ledger replaces overwrite each other. The
+        // settler itself (`settle_blocking`) never takes the gate,
+        // so holding it here cannot deadlock; no caller of
+        // `commit_positions` holds the gate either.
+        let _gate = self.inner.extraction.audit_gate.lock().await;
         store
             .write_positions_typed(&sanitized, &now_iso())
             .map_err(|e| AppError::Store(e.to_string()))?;

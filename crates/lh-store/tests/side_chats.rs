@@ -90,6 +90,43 @@ fn update_side_chats_survives_a_turn_save_and_removes_when_empty() {
 }
 
 #[test]
+fn update_side_chats_refuses_to_clobber_malformed_threads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ChatStore::new(tmp.path());
+    let file = tmp.path().join("chats").join("chat_a.json");
+
+    // One malformed entry (missing anchor/messages/...): the update
+    // must refuse with Corrupt and write nothing, instead of silently
+    // dropping that thread via the lossy `side_chats()` view.
+    let mut record = seeded_record();
+    record
+        .0
+        .insert("sideChats".into(), json!([{"id": 123}, {"bogus": true}]));
+    store.save(&record).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    assert!(matches!(
+        store.update_side_chats("chat_a", |threads| {
+            let mut threads = threads;
+            threads.push(thread("side_a"));
+            threads
+        }),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert_eq!(std::fs::read(&file).unwrap(), before, "nothing was written");
+
+    // A present but non-array `sideChats` refuses the same way.
+    let mut record = seeded_record();
+    record.0.insert("sideChats".into(), json!({"id": "side_a"}));
+    store.save(&record).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    assert!(matches!(
+        store.update_side_chats("chat_a", |t| t),
+        Err(StoreError::Corrupt(_))
+    ));
+    assert_eq!(std::fs::read(&file).unwrap(), before, "nothing was written");
+}
+
+#[test]
 fn update_side_chats_unknown_chat_is_none_and_bad_id_is_an_error() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ChatStore::new(tmp.path());

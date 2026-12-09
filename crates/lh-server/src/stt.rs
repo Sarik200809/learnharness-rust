@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use lh_core::custom_provider_auth::{js_trim, normalize_base_url};
 use lh_core::dictation::{
@@ -168,8 +168,19 @@ impl ReqwestDeepgramGrant {
         Self::default()
     }
 
-    fn client(&self) -> reqwest::Client {
-        self.client.clone().unwrap_or_default()
+    /// Explicit 30s timeout + no redirects; a build failure
+    /// propagates instead of silently falling back to a default
+    /// client with neither bound. (Clients are cheap here and the
+    /// grant is per dictation session, not per frame.)
+    fn client(&self) -> Result<reqwest::Client, String> {
+        if let Some(client) = &self.client {
+            return Ok(client.clone());
+        }
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -179,7 +190,7 @@ impl DeepgramGrant for ReqwestDeepgramGrant {
         let authorization = reqwest::header::HeaderValue::from_str(&format!("Token {key}"))
             .map_err(|e| e.to_string())?;
         let resp = self
-            .client()
+            .client()?
             .post(DEEPGRAM_GRANT_URL)
             .header(reqwest::header::AUTHORIZATION, authorization)
             .json(&serde_json::json!({ "ttl_seconds": ttl_seconds }))
@@ -659,14 +670,18 @@ impl ReqwestBatchFetch {
         Self::default()
     }
 
-    fn client(&self) -> reqwest::Client {
-        self.client.clone().unwrap_or_else(|| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(BATCH_TIMEOUT)
-                .build()
-                .unwrap_or_default()
-        })
+    /// 300s timeout + no redirects; a build failure propagates as a
+    /// transport error instead of silently falling back to a default
+    /// client with neither bound.
+    fn client(&self) -> Result<reqwest::Client, BatchFetchError> {
+        if let Some(client) = &self.client {
+            return Ok(client.clone());
+        }
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(BATCH_TIMEOUT)
+            .build()
+            .map_err(|e| BatchFetchError::Transport(e.to_string()))
     }
 }
 
@@ -687,7 +702,7 @@ impl BatchFetch for ReqwestBatchFetch {
         if let Some(language) = &upload.language {
             form = form.text("language", language.clone());
         }
-        let mut request = self.client().post(&upload.url).multipart(form);
+        let mut request = self.client()?.post(&upload.url).multipart(form);
         if let Some(authorization) = &upload.authorization {
             let value = reqwest::header::HeaderValue::from_str(authorization)
                 .map_err(|e| BatchFetchError::Transport(e.to_string()))?;
@@ -1024,9 +1039,16 @@ impl DeepgramSocket for TungsteniteDeepgramSocket {
         let request = ClientRequestBuilder::new(uri)
             .with_sub_protocol("bearer")
             .with_sub_protocol(token);
-        let (ws, _response) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (ws, _response) = match tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => return Err("Deepgram connection timed out".to_string()),
+        };
         Ok(Box::new(TungsteniteDeepgramConn { ws }))
     }
 }
@@ -1200,9 +1222,12 @@ impl DeepgramSessionConfig {
     }
 }
 
+/// Control commands only. PCM frames travel on the handle's shared
+/// bounded push queue (see `DeepgramSessionHandle::push_pcm`), never
+/// through this channel, so the frame backlog is capped at push
+/// time instead of growing unboundedly behind a slow socket.
 enum DeepgramCmd {
     Start,
-    Push(Vec<u8>),
     Finish,
     Cancel,
 }
@@ -1215,6 +1240,12 @@ pub struct DeepgramSessionHandle {
     cmd_tx: mpsc::UnboundedSender<DeepgramCmd>,
     result: Arc<Mutex<Option<Result<String, DictationTransportError>>>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Bounded (cap at `push_pcm`) shared frame queue drained by the
+    /// driver: pre-open frames wait here (256, drop-oldest) and live
+    /// frames pass through it one drain at a time.
+    push_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    push_notify: Arc<Notify>,
+    queue_cap: usize,
 }
 
 type ConnectFut = Pin<Box<dyn Future<Output = Result<Box<dyn DeepgramConn>, String>> + Send>>;
@@ -1222,7 +1253,10 @@ type MintFut = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 
 struct DeepgramDriver {
     assembler: FinalsAssembler,
+    /// Pre-open frames drained from the shared push queue.
     pending: VecDeque<Vec<u8>>,
+    push_queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    push_notify: Arc<Notify>,
     conn: Option<Box<dyn DeepgramConn>>,
     stopping: bool,
     ended: bool,
@@ -1298,37 +1332,69 @@ impl DeepgramDriver {
         true
     }
 
+    /// Move every queued frame from the shared push queue into the
+    /// local pre-open queue (same 256/drop-oldest cap). Synchronous:
+    /// used by Finish, which must account for frames pushed before
+    /// it even when the command channel is selected first.
+    fn drain_push_queue_into_pending(&mut self) {
+        let queued: VecDeque<Vec<u8>> = std::mem::take(&mut *self.push_queue.lock().unwrap());
+        for frame in queued {
+            self.pending.push_back(frame);
+            if self.pending.len() > self.queue_cap {
+                self.pending.pop_front();
+            }
+        }
+    }
+
+    /// Drain the shared push queue now: send each frame live when
+    /// connected, else hold it in the pre-open queue. Frames arriving
+    /// after finish/cancel are dropped. The whole queue is taken
+    /// under one brief lock; sends happen unlocked.
+    async fn drain_push_queue(&mut self) {
+        let queued: VecDeque<Vec<u8>> = std::mem::take(&mut *self.push_queue.lock().unwrap());
+        for frame in queued {
+            if self.ended || self.stopping {
+                return;
+            }
+            if self.conn.is_some() {
+                let sent = self.conn.as_mut().unwrap().send_binary(&frame).await;
+                if sent.is_err() {
+                    self.settle_err("Deepgram connection lost").await;
+                    return;
+                }
+            } else {
+                self.pending.push_back(frame);
+                if self.pending.len() > self.queue_cap {
+                    self.pending.pop_front();
+                }
+            }
+        }
+    }
+
     async fn handle_cmd(&mut self, cmd: DeepgramCmd) {
         match cmd {
             DeepgramCmd::Start => {
                 self.want_connect = true;
             }
-            DeepgramCmd::Push(frame) => {
-                if self.ended || self.stopping {
-                    return;
-                }
-                if self.conn.is_some() {
-                    let sent = self.conn.as_mut().unwrap().send_binary(&frame).await;
-                    if sent.is_err() {
-                        self.settle_err("Deepgram connection lost").await;
-                    }
-                } else {
-                    self.pending.push_back(frame);
-                    if self.pending.len() > self.queue_cap {
-                        self.pending.pop_front();
-                    }
-                }
-            }
             DeepgramCmd::Finish => {
                 if self.ended || self.stopping {
                     return;
                 }
-                self.stopping = true;
+                // Frames pushed before Finish (shared queue, ordered
+                // ahead of this command in real time) must go out —
+                // or count as pending — before the stream closes.
+                self.drain_push_queue_into_pending();
                 if self.conn.is_some() {
+                    if !self.flush_pending().await {
+                        return; // settled with an error while flushing
+                    }
+                    self.stopping = true;
                     self.close_stream().await;
                 } else if self.pending.is_empty() {
+                    self.stopping = true;
                     self.settle_ok().await;
                 } else {
+                    self.stopping = true;
                     self.open_deadline = Some(Instant::now() + self.open_timeout);
                 }
             }
@@ -1362,6 +1428,13 @@ async fn run_deepgram_driver(
             st.settle_err("Deepgram connection timed out").await;
             break;
         }
+        // Drain the shared push queue at the top of every iteration
+        // (plus the notify branch below): frames can never sit
+        // undrained behind a select that only wakes on commands.
+        st.drain_push_queue().await;
+        if st.ended {
+            break;
+        }
         if st.want_connect && st.conn.is_none() && connect_fut.is_none() && remint_fut.is_none() {
             if let Some(result) = token_result.take() {
                 match result {
@@ -1391,6 +1464,9 @@ async fn run_deepgram_driver(
                     Some(cmd) => st.handle_cmd(cmd).await,
                     None => st.settle_cancelled().await,
                 }
+            }
+            _ = st.push_notify.notified() => {
+                // Wakes the loop; the top-of-loop drain does the work.
             }
             tok = async {
                 match token_rx.as_mut() {
@@ -1495,9 +1571,14 @@ impl DeepgramSessionHandle {
             let minted = mint.mint(false).await;
             let _ = token_tx.send(minted);
         });
+        let push_queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let push_notify = Arc::new(Notify::new());
+        let queue_cap = config.queue_cap;
         let driver = DeepgramDriver {
             assembler: FinalsAssembler::new(),
             pending: VecDeque::new(),
+            push_queue: push_queue.clone(),
+            push_notify: push_notify.clone(),
             conn: None,
             stopping: false,
             ended: false,
@@ -1519,6 +1600,9 @@ impl DeepgramSessionHandle {
             cmd_tx,
             result,
             task: Mutex::new(Some(task)),
+            push_queue,
+            push_notify,
+            queue_cap,
         }
     }
 
@@ -1529,8 +1613,20 @@ impl DeepgramSessionHandle {
 
     /// Queue/send one PCM frame (TS `session.push`): pre-open frames queue
     /// (256, drop-oldest); frames after finish/cancel are ignored.
+    /// Non-blocking and bounded AT PUSH TIME: the frame enters the
+    /// shared queue under a brief lock (oldest dropped past the cap)
+    /// instead of an unbounded channel the driver might drain slowly.
     pub fn push_pcm(&self, frame: Vec<u8>) {
-        let _ = self.cmd_tx.send(DeepgramCmd::Push(frame));
+        {
+            let mut queue = self.push_queue.lock().unwrap();
+            queue.push_back(frame);
+            while queue.len() > self.queue_cap {
+                queue.pop_front();
+            }
+        }
+        // notify_one stores a permit when the driver is not currently
+        // waiting, so a push can never be lost between loop passes.
+        self.push_notify.notify_one();
     }
 
     /// Discard the run: the settlement is `Ok("")` and no text is delivered

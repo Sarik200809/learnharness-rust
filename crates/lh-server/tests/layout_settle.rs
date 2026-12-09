@@ -19,7 +19,7 @@ use lh_core::ids::now_iso;
 use lh_pi_client::SidecarConfig;
 use lh_pi_protocol::{FauxScript, FauxStep};
 use lh_server::extraction::{GraphLayoutSettler, LayoutSettler};
-use lh_server::{App, AppConfig, AppError};
+use lh_server::{App, AppConfig};
 use serde_json::{json, Map, Value};
 
 const GOLDEN: &str = concat!(

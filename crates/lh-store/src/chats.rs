@@ -273,6 +273,9 @@ impl ChatStore {
     /// write lock, mirroring [`Self::append_turn_usage`].
     ///
     /// Errors: [`StoreError::InvalidChatId`] for a malformed id,
+    /// [`StoreError::Corrupt`] when a present `sideChats` value is not
+    /// a JSON array of cleanly-deserializing threads (refused without
+    /// writing, so unparseable threads are never silently dropped),
     /// [`StoreError::Serialize`]/[`StoreError::Io`] when the write fails.
     pub fn update_side_chats(
         &self,
@@ -284,6 +287,18 @@ impl ChatStore {
         let Some(mut record) = self.read(id) else {
             return Ok(None);
         };
+        if let Some(raw) = record.0.get("sideChats") {
+            let valid = raw.as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .all(|entry| serde_json::from_value::<SideChatThread>(entry.clone()).is_ok())
+            });
+            if !valid {
+                return Err(StoreError::Corrupt(format!(
+                    "Corrupt sideChats in chat record: {id}"
+                )));
+            }
+        }
         let next = update(record.side_chats());
         record.set_side_chats(next.clone());
         self.save(&record)?;

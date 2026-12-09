@@ -9,6 +9,7 @@ use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{bail, Context};
+use lh_http::GuardConfig;
 use lh_server::{App, AppConfig};
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
@@ -52,6 +53,28 @@ async fn resolve_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
     }
 }
 
+/// Refuse a non-loopback bind when no desktop secret protects the
+/// API: in browser-only guard mode (no `LH_DESKTOP_API_SECRET`) the
+/// guard authorizes by host/origin alone, so binding e.g. `0.0.0.0`
+/// would expose an unauthenticated LAN-wide API. The operator can
+/// opt in explicitly with `LH_ALLOW_INSECURE_REMOTE=1`
+/// (`allow_insecure_remote`).
+fn validate_bind_security(
+    addr: SocketAddr,
+    guard: &GuardConfig,
+    allow_insecure_remote: bool,
+) -> Result<(), String> {
+    if addr.ip().is_loopback() || guard.has_secret() || allow_insecure_remote {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to bind non-loopback {} without a desktop secret: \
+         set LH_DESKTOP_API_SECRET, bind a loopback address, \
+         or set LH_ALLOW_INSECURE_REMOTE=1 to accept the risk",
+        addr.ip()
+    ))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -77,6 +100,12 @@ async fn main() -> anyhow::Result<()> {
         .parse()
         .with_context(|| format!("invalid port: {port_text}"))?;
     let addr = resolve_addr(&host, port).await?;
+    let guard = GuardConfig::from_env();
+    let allow_insecure_remote =
+        std::env::var("LH_ALLOW_INSECURE_REMOTE").ok().as_deref() == Some("1");
+    if let Err(message) = validate_bind_security(addr, &guard, allow_insecure_remote) {
+        bail!("{message}");
+    }
     if !addr.ip().is_loopback() {
         eprintln!(
             "warning: binding non-loopback {} — the desktop guard still applies",
@@ -91,4 +120,48 @@ async fn main() -> anyhow::Result<()> {
     // Serve on the pre-bound listener so the printed address is the
     // real one (guarded router + graceful ctrl-c inside `serve_*`).
     lh_http::serve_with_listener(app, listener).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(ip: &str) -> SocketAddr {
+        let text = if ip.contains(':') {
+            format!("[{ip}]:8080")
+        } else {
+            format!("{ip}:8080")
+        };
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn loopback_without_secret_is_allowed() {
+        let guard = GuardConfig::browser();
+        assert!(validate_bind_security(addr("127.0.0.1"), &guard, false).is_ok());
+        assert!(validate_bind_security(addr("::1"), &guard, false).is_ok());
+    }
+
+    #[test]
+    fn non_loopback_without_secret_is_refused() {
+        let guard = GuardConfig::browser();
+        let error = validate_bind_security(addr("0.0.0.0"), &guard, false).unwrap_err();
+        assert!(error.contains("0.0.0.0"), "{error}");
+        assert!(error.contains("LH_DESKTOP_API_SECRET"), "{error}");
+        assert!(error.contains("LH_ALLOW_INSECURE_REMOTE=1"), "{error}");
+        assert!(validate_bind_security(addr("192.168.1.10"), &guard, false).is_err());
+    }
+
+    #[test]
+    fn non_loopback_with_secret_is_allowed() {
+        let guard = GuardConfig::desktop("s".repeat(64));
+        assert!(guard.has_secret());
+        assert!(validate_bind_security(addr("0.0.0.0"), &guard, false).is_ok());
+    }
+
+    #[test]
+    fn non_loopback_with_allow_insecure_remote_is_allowed() {
+        let guard = GuardConfig::browser();
+        assert!(validate_bind_security(addr("0.0.0.0"), &guard, true).is_ok());
+    }
 }

@@ -1677,7 +1677,9 @@ fn region_to_markdown(region: &str) -> String {
             "hr" if !closing => out.push_str("\n\n---\n\n"),
             "p" => out.push_str("\n\n"),
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if !closing => {
-                let level = name.len();
+                // `name` is `h<digit>`: the digit is the markdown level
+                // (the previous `name.len()` was always 2).
+                let level = (name.as_bytes()[1] - b'0') as usize;
                 let close_needle = format!("</{name}");
                 let end = find_ci(&work, &close_needle, after)
                     .and_then(|c| tag_gt(&work, c).map(|g| g + 1))
@@ -1978,8 +1980,8 @@ mod tests {
             ),
             "{out}"
         );
-        assert!(out.contains("##"), "no raw h-tags survive");
-        assert!(out.contains("# Heading One"), "{out}");
+        assert!(!out.contains("<h1"), "no raw h-tags survive: {out}");
+        assert!(out.contains("\n# Heading One\n"), "{out}");
         assert!(
             out.contains("[docs page](https://example.com/docs)"),
             "{out}"
@@ -2122,6 +2124,27 @@ mod tests {
         let (_, md4) = html_to_markdown(&body4).unwrap();
         assert!(md4.contains("Hi"), "{md4}");
         assert!(md4.contains("![A diagram](https://x.test/d.png)"), "{md4}");
+    }
+
+    // Heading conversion: h1..h6 map to markdown levels 1..6 (the tag
+    // digit, not the tag-name length — which is always 2).
+    #[test]
+    fn html_headings_keep_their_levels() {
+        for (tag, level) in [
+            ("h1", 1),
+            ("h2", 2),
+            ("h3", 3),
+            ("h4", 4),
+            ("h5", 5),
+            ("h6", 6),
+        ] {
+            let html = format!("<{tag}>Heading</{tag}>");
+            assert_eq!(
+                region_to_markdown(&html),
+                format!("{} Heading", "#".repeat(level)),
+                "{tag}"
+            );
+        }
     }
 
     // ─── SSRF guard (safe-fetch.ts; D22 interim fix) ─────────────────────

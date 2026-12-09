@@ -475,7 +475,7 @@ impl QuadTree {
     /// (`this._root.length` falsy), the wrapper is discarded and only
     /// the extent grows.
     fn cover(&mut self, x: f64, y: f64) {
-        if x.is_nan() || y.is_nan() {
+        if !x.is_finite() || !y.is_finite() {
             return;
         }
         let (mut x0, mut y0, mut x1, mut y1) = (self.x0, self.y0, self.x1, self.y1);
@@ -493,12 +493,20 @@ impl QuadTree {
                 span
             };
             let mut node = self.root;
+            let mut iterations = 0usize;
             while x0 > x || x >= x1 || y0 > y || y >= y1 {
+                iterations += 1;
+                if iterations > 1024 || !z.is_finite() {
+                    break;
+                }
                 let i = (((y < y0) as usize) << 1) | (x < x0) as usize;
                 let parent = self.new_internal();
                 self.cells[parent].children[i] = node;
                 node = Some(parent);
                 z *= 2.0;
+                if !z.is_finite() {
+                    break;
+                }
                 match i {
                     0 => {
                         x1 = x0 + z;
@@ -538,7 +546,7 @@ impl QuadTree {
         let mut x1 = f64::NEG_INFINITY;
         let mut y1 = f64::NEG_INFINITY;
         for &(x, y) in points {
-            if x.is_nan() || y.is_nan() {
+            if !x.is_finite() || !y.is_finite() {
                 continue;
             }
             if x < x0 {
@@ -567,7 +575,7 @@ impl QuadTree {
     /// `add.js` `add(tree, x, y, d)` verbatim, with `parent`/`i` carried
     /// through the descent and the split loop exactly as in JS.
     fn add_point(&mut self, x: f64, y: f64, d: usize, points: &[(f64, f64)]) {
-        if x.is_nan() || y.is_nan() {
+        if !x.is_finite() || !y.is_finite() {
             return;
         }
         let leaf = self.new_leaf(d);
@@ -617,7 +625,27 @@ impl QuadTree {
             return;
         }
         // Split the leaf until old and new points separate (do/while).
+        // Points 1 ulp apart (or a degenerate/deep split) can never
+        // separate at f64 resolution: midpoints stop moving, so break
+        // into the coincident-chain append instead of looping forever.
+        let mut split_depth = 0usize;
         loop {
+            split_depth += 1;
+            let xm_probe = (x0 + x1) / 2.0;
+            let ym_probe = (y0 + y1) / 2.0;
+            if split_depth > 64
+                || xm_probe == x0
+                || xm_probe == x1
+                || ym_probe == y0
+                || ym_probe == y1
+            {
+                self.cells[leaf].next = Some(node);
+                match parent {
+                    Some(p) => self.cells[p].children[i] = Some(leaf),
+                    None => self.root = Some(leaf),
+                }
+                return;
+            }
             let new_parent = self.new_internal();
             match parent {
                 Some(p) => self.cells[p].children[i] = Some(new_parent),
@@ -1199,20 +1227,28 @@ pub fn create_graph_simulation(
     let initial_angle = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
     for (i, node) in nodes.iter_mut().enumerate() {
         node.index = i;
+        // Non-finite pins are treated as absent (a ±Inf/NaN fx/fy would
+        // otherwise seed an infinite quadtree extent).
+        if matches!(node.fx, Some(v) if !v.is_finite()) {
+            node.fx = None;
+        }
+        if matches!(node.fy, Some(v) if !v.is_finite()) {
+            node.fy = None;
+        }
         if let Some(fx) = node.fx {
             node.x = fx;
         }
         if let Some(fy) = node.fy {
             node.y = fy;
         }
-        if node.x.is_nan() || node.y.is_nan() {
+        if !node.x.is_finite() || !node.y.is_finite() {
             let radius = 10.0 * ((i as f64) + 0.5).sqrt();
             // JS: initialRadius * Math.sqrt(0.5 + i) — same value.
             let angle = (i as f64) * initial_angle;
             node.x = radius * angle.cos();
             node.y = radius * angle.sin();
         }
-        if node.vx.is_nan() || node.vy.is_nan() {
+        if !node.vx.is_finite() || !node.vy.is_finite() {
             node.vx = 0.0;
             node.vy = 0.0;
         }
@@ -2900,5 +2936,64 @@ mod tests {
             "golden cold bootstrap: {} nodes, bit-identical across two runs",
             run1.len()
         );
+    }
+
+    #[test]
+    fn quadtree_skips_non_finite_points() {
+        let mut tree = QuadTree::empty();
+        tree.add_all(&[
+            (f64::INFINITY, 0.0),
+            (0.0, f64::NEG_INFINITY),
+            (f64::NAN, 0.0),
+            (0.0, f64::INFINITY),
+            (1.0, 1.0),
+            (2.0, 2.0),
+        ]);
+        let leaves: Vec<usize> = tree
+            .cells
+            .iter()
+            .filter(|c| !c.internal)
+            .filter_map(|c| c.data)
+            .collect();
+        assert_eq!(leaves, vec![4, 5]);
+        assert!(tree.x0.is_finite() && tree.y0.is_finite());
+        assert!(tree.x1.is_finite() && tree.y1.is_finite());
+    }
+
+    #[test]
+    fn quadtree_one_ulp_apart_points_terminate() {
+        let next = f64::from_bits(1.0_f64.to_bits() + 1);
+        let mut tree = QuadTree::empty();
+        tree.add_all(&[(1.0, 1.0), (next, 1.0)]);
+        let mut datas: Vec<usize> = tree
+            .cells
+            .iter()
+            .filter(|c| !c.internal)
+            .filter_map(|c| c.data)
+            .collect();
+        datas.sort_unstable();
+        assert_eq!(datas, vec![0, 1]);
+    }
+
+    #[test]
+    fn sim_node_creation_sanitizes_non_finite() {
+        let mut inf_x = SimNode::new("inf_x", f64::INFINITY, f64::NEG_INFINITY);
+        inf_x.fx = Some(f64::INFINITY);
+        inf_x.fy = Some(f64::NAN);
+        let mut pinned = SimNode::new("pinned", 5.0, 6.0);
+        pinned.fx = Some(f64::NEG_INFINITY);
+        let sim = create_graph_simulation(
+            vec![inf_x, pinned],
+            &[],
+            SimOptions::default(),
+        )
+        .expect("sim builds with non-finite inputs");
+        let a = sim_node(&sim, "inf_x");
+        assert!(a.x.is_finite() && a.y.is_finite(), "x/y reseeded finite");
+        assert_eq!(a.fx, None);
+        assert_eq!(a.fy, None);
+        let b = sim_node(&sim, "pinned");
+        assert_eq!((b.x, b.y), (5.0, 6.0));
+        assert_eq!(b.fx, None);
     }
 }

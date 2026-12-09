@@ -541,10 +541,16 @@ impl AgentService {
 
     fn notify(&self, session: &AgentSessionState) {
         let snapshot = session.snapshot();
-        for (_, listener) in session.listeners.lock().unwrap().iter() {
+        // Clone the listener lists and DROP the guards before
+        // invoking: a listener that (un)subscribes locks the same
+        // mutex, so iterating under the lock self-deadlocks.
+        let session_listeners: Vec<(u64, Arc<dyn Fn(Value) + Send + Sync>)> =
+            session.listeners.lock().unwrap().clone();
+        for (_, listener) in &session_listeners {
             listener(snapshot.clone());
         }
-        for listener in self.on_change.lock().unwrap().iter() {
+        let on_change: Vec<Arc<dyn Fn() + Send + Sync>> = self.on_change.lock().unwrap().clone();
+        for listener in &on_change {
             listener();
         }
     }

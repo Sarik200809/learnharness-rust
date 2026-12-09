@@ -43,6 +43,12 @@ pub const LEARNER_IMAGE_HREF: &str = "learner-image";
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
 
+/// Rasterization resource caps: oversized inputs / raster bombs fail
+/// cleanly instead of allocating an unbounded pixmap.
+const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SVG_SIDE: u32 = 4096;
+const MAX_SVG_PIXELS: u64 = 16 * 1024 * 1024;
+
 // ─── Token-scanner regexes (the spec of the TS ports below) ─────────────────
 
 /// `lib/svg-image-source.ts:7` — comments/CDATA/PIs and tags are tokens;
@@ -352,7 +358,7 @@ fn system_fontdb() -> Arc<fontdb::Database> {
 /// which the repair deliberately leaves alone — still fail.
 fn reject_non_svg_namespace_root(source: &str) -> Result<(), String> {
     let xml_options = roxmltree::ParsingOptions {
-        allow_dtd: true,
+        allow_dtd: false,
         ..Default::default()
     };
     if let Ok(doc) = roxmltree::Document::parse_with_options(source, xml_options) {
@@ -369,6 +375,9 @@ fn reject_non_svg_namespace_root(source: &str) -> Result<(), String> {
 /// wording (usvg/roxmltree messages carry the same "root node",
 /// "unknown entity" and "never closed" substrings the TS tests match).
 pub fn render_svg(svg: &str, opts: RenderSvgOptions) -> Result<Vec<u8>, String> {
+    if svg.len() > MAX_SVG_BYTES {
+        return Err("SVG exceeds 4 MiB; provide a smaller SVG".to_string());
+    }
     let width = render_target_width(svg, opts);
     let source = if opts.native_only {
         svg.to_string()
@@ -377,8 +386,30 @@ pub fn render_svg(svg: &str, opts: RenderSvgOptions) -> Result<Vec<u8>, String> 
     };
     reject_non_svg_namespace_root(&source)?;
 
+    // Block usvg's default string resolver, which reads arbitrary local
+    // files named by `<image href="…"/>` (e.g. `/path/to/file.png` or
+    // `/dev/zero`). Only `data:` raster images are accepted; recursive
+    // sub-SVGs (`image/svg+xml`, `text/plain` sniffing) are rejected.
     let options = usvg::Options {
         fontdb: system_fontdb(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            resolve_data: Box::new(|mime, data, _opts| {
+                if mime.eq_ignore_ascii_case("image/png") {
+                    Some(usvg::ImageKind::PNG(data))
+                } else if mime.eq_ignore_ascii_case("image/jpeg")
+                    || mime.eq_ignore_ascii_case("image/jpg")
+                {
+                    Some(usvg::ImageKind::JPEG(data))
+                } else if mime.eq_ignore_ascii_case("image/gif") {
+                    Some(usvg::ImageKind::GIF(data))
+                } else if mime.eq_ignore_ascii_case("image/webp") {
+                    Some(usvg::ImageKind::WEBP(data))
+                } else {
+                    None
+                }
+            }),
+        },
         ..Default::default()
     };
     let tree = usvg::Tree::from_str(&source, &options).map_err(|e| e.to_string())?;
@@ -393,6 +424,19 @@ pub fn render_svg(svg: &str, opts: RenderSvgOptions) -> Result<Vec<u8>, String> 
     let pixel_height = target.height().ceil() as u32;
     if pixel_width == 0 || pixel_height == 0 {
         return Err("target size is zero".to_string());
+    }
+    if pixel_width > MAX_SVG_SIDE || pixel_height > MAX_SVG_SIDE {
+        return Err(format!(
+            "SVG raster size {pixel_width}x{pixel_height} exceeds the {MAX_SVG_SIDE} pixel side limit"
+        ));
+    }
+    if (pixel_width as u64)
+        .checked_mul(pixel_height as u64)
+        .is_none_or(|pixels| pixels > MAX_SVG_PIXELS)
+    {
+        return Err(format!(
+            "SVG raster size {pixel_width}x{pixel_height} exceeds the {MAX_SVG_PIXELS} pixel limit"
+        ));
     }
 
     let mut pixmap = resvg::tiny_skia::Pixmap::new(pixel_width, pixel_height)
@@ -793,4 +837,97 @@ pub fn annotation_placement_problem(svg: &str, natural_w: u32, natural_h: u32) -
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn center_rgba(png: &[u8]) -> [u8; 4] {
+        let image = image::load_from_memory(png)
+            .expect("rendered PNG decodes")
+            .to_rgba8();
+        let (w, h) = image.dimensions();
+        image.get_pixel(w / 2, h / 2).0
+    }
+
+    fn solid_red_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let image = image::RgbaImage::from_pixel(width, height, image::Rgba([255, 0, 0, 255]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("PNG encodes");
+        bytes
+    }
+
+    /// `<image href="/abs/path.png"/>` must NOT read the local file:
+    /// the canvas stays the renderer's white background, not the
+    /// red PNG that exists on disk at that path.
+    #[test]
+    fn render_svg_does_not_read_local_image_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "lh-media-svg-href-test-{}-{nanos}.png",
+            std::process::id()
+        ));
+        std::fs::write(&path, solid_red_png_bytes(80, 40)).expect("temp PNG writes");
+        let href = path.to_string_lossy().replace('\\', "/");
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><image href="{href}" x="0" y="0" width="80" height="40"/></svg>"##
+        );
+        let result = render_svg(&svg, RenderSvgOptions::default());
+        let _ = std::fs::remove_file(&path);
+        let png = result.expect("render succeeds without the external image");
+        assert_eq!(
+            center_rgba(&png),
+            [255, 255, 255, 255],
+            "local file image must not be read/rendered"
+        );
+    }
+
+    /// Recursive sub-SVG data URLs are rejected by the data resolver:
+    /// only raster `data:` images may render.
+    #[test]
+    fn render_svg_rejects_sub_svg_data_urls() {
+        let nested = r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="red"/></svg>"##;
+        let href = format!(
+            "data:image/svg+xml;base64,{}",
+            crate::resize::b64_encode(nested.as_bytes())
+        );
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><image href="{href}" x="0" y="0" width="80" height="40"/></svg>"##
+        );
+        let png = render_svg(&svg, RenderSvgOptions::default()).expect("render succeeds");
+        assert_eq!(
+            center_rgba(&png),
+            [255, 255, 255, 255],
+            "sub-SVG data URL must not be rendered"
+        );
+    }
+
+    #[test]
+    fn render_svg_rejects_raster_size_bomb_without_allocating() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100000" height="100000"/>"##;
+        let err = render_svg(svg, RenderSvgOptions::default())
+            .expect_err("100000x100000 raster must fail cleanly");
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(err.contains("100000"), "{err}");
+    }
+
+    #[test]
+    fn render_svg_rejects_oversized_input() {
+        let padding = "x".repeat(MAX_SVG_BYTES);
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><!-- {padding} --></svg>"##
+        );
+        let err = render_svg(&svg, RenderSvgOptions::default())
+            .expect_err("input over the byte cap must fail cleanly");
+        assert!(err.contains("4 MiB"), "{err}");
+    }
 }

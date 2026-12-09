@@ -894,6 +894,19 @@ pub async fn delete_sources(
             "extraction_running",
         ));
     }
+    // Per-target recheck under the gate: `extraction_pending` also
+    // covers the single-flight claim, which precedes any registry
+    // row — a target admitted between the outer check and the gate
+    // must still refuse BEFORE its traces are purged.
+    for entry in &targets {
+        if entry.kind == SourceEntryKind::Chat && extraction_pending(app, &entry.id) {
+            return Err(source_err(
+                "An extraction is running — try again when the activity dock drains.",
+                409,
+                "extraction_running",
+            ));
+        }
+    }
     let target_ids: HashSet<String> = targets.iter().map(|s| s.id.clone()).collect();
     purge_traces_for(app, &target_ids, ChatDeleteMode::DeleteNodes).map_err(app_source_err)?;
     let notes_ids: Vec<String> = targets
@@ -1276,6 +1289,13 @@ pub async fn delete_folder_with_sessions(
             ));
         }
         if running.contains(id) {
+            return Err(blocked_in(title.as_deref(), "extraction_winding_down", ""));
+        }
+        // Per-target recheck under the gate (rows ∪ single-flight
+        // claim, see `extraction_pending`): refuse as winding-down
+        // BEFORE any trace purge if this chat's extraction is
+        // pending in a form the registry rows do not yet show.
+        if extraction_pending(app, id) {
             return Err(blocked_in(title.as_deref(), "extraction_winding_down", ""));
         }
     }

@@ -111,7 +111,7 @@ pub const PROVIDER_KEYS: &[(&str, &str)] = &[
     ("Google Vertex", "GOOGLE_CLOUD_PROJECT"),
     ("Cloudflare AI", "CLOUDFLARE_API_TOKEN"),
     ("Ollama Cloud", "OLLAMA_API_KEY"),
-    ("Custom endpoint", "LH_CUSTOM_API_KEY"),
+    ("Custom endpoint", "CUSTOM_OPENAI_API_KEY"),
 ];
 
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high"];

@@ -28,6 +28,21 @@ fn json_response(status: StatusCode, value: Value, etag: Option<&str>) -> Respon
     (status, headers, Json(value)).into_response()
 }
 
+/// Whether a [`to_bytes`] failure is axum/http-body-util's
+/// length-limit error (`"length limit exceeded"`, wherever it sits
+/// in the error chain) — as opposed to a genuine body/stream error,
+/// which keeps the `400 Invalid JSON body.` envelope.
+fn is_length_limit_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = current {
+        if error.to_string().contains("length limit exceeded") {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
 /// TS `subscriptionRequestOrigin` (desktop-access.ts:30-38).
 fn subscription_origin(req: &Request<Body>) -> Option<String> {
     let scheme = req.uri().scheme_str().unwrap_or("http");
@@ -134,8 +149,20 @@ async fn mutate(state: &HttpState, req: Request<Body>, method: &str) -> Response
         .map(str::to_string);
     let (parts, body) = req.into_parts();
     let _ = parts;
-    let bytes = match to_bytes(body, usize::MAX).await {
+    // Bound the collection itself (not just the declared length
+    // above): a chunked/no-`Content-Length` body must not buffer
+    // unboundedly in memory. `BODY_LIMIT + 1` still distinguishes
+    // "exactly at the limit" (accepted here, parsed below) from
+    // "over the limit" (413, via the length-limit error or the
+    // length check after it).
+    let bytes = match to_bytes(body, BODY_LIMIT + 1).await {
         Ok(bytes) => bytes,
+        Err(error) if is_length_limit_error(&error) => {
+            return err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Configuration body exceeds 64 KiB.",
+            );
+        }
         Err(_) => return err(StatusCode::BAD_REQUEST, "Invalid JSON body."),
     };
     if bytes.len() > BODY_LIMIT {

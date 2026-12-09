@@ -59,6 +59,30 @@ pub fn is_safe_task_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// The `*.json` filename for a directory entry, or `None` when the
+/// entry is not a `.json` name. A non-UTF-8 `.json` name is an error,
+/// never a silent skip (on Unix the suffix test runs on the raw
+/// bytes, so `\xff.json` is caught rather than missed).
+fn json_filename(name: &std::ffi::OsStr) -> Result<Option<String>, StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if !name.as_bytes().ends_with(b".json") {
+            return Ok(None);
+        }
+    }
+    #[cfg(not(unix))]
+    if !name.to_string_lossy().ends_with(".json") {
+        return Ok(None);
+    }
+    name.to_str().map(str::to_string).map(Some).ok_or_else(|| {
+        StoreError::Corrupt(format!(
+            "Plugin task record filename is not valid UTF-8: {}",
+            name.to_string_lossy()
+        ))
+    })
+}
+
 fn is_safe_int(value: &Value) -> bool {
     // TS: Number.isSafeInteger — |v| <= 2^53 - 1.
     const MAX_SAFE: i64 = 9_007_199_254_740_991;
@@ -689,10 +713,8 @@ impl PluginTaskStore {
         let mut names: Vec<String> = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| StoreError::io(&self.root, e))?;
-            if let Some(name) = entry.file_name().to_str() {
-                if name.ends_with(".json") {
-                    names.push(name.to_string());
-                }
+            if let Some(name) = json_filename(&entry.file_name())? {
+                names.push(name);
             }
         }
         names.sort();

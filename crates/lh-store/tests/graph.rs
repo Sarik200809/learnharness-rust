@@ -209,13 +209,36 @@ fn format_stamp_matrix_matches_ts() {
             (Err(e), Some(message)) => assert_eq!(e.to_string(), message),
             (result, _) => panic!("content {content:?}: assert = {result:?}"),
         }
-        store.ensure_format().unwrap();
-        let after = fs::read_to_string(graph_dir.join("format.json")).unwrap();
-        if stamped.is_some() {
-            assert_eq!(after, content.unwrap(), "stamped files are never rewritten");
-        } else {
-            assert_eq!(after, STAMP, "unstamped files get the lazy v1 stamp");
-        }
+        let after = match (stamped, content) {
+            (Some(_), Some(content)) => {
+                // Stamped files are never rewritten.
+                store.ensure_format().unwrap();
+                assert_eq!(
+                    fs::read_to_string(graph_dir.join("format.json")).unwrap(),
+                    content
+                );
+                continue;
+            }
+            (None, None) => {
+                // Genuinely absent: the lazy v1 stamp lands.
+                store.ensure_format().unwrap();
+                STAMP.to_string()
+            }
+            (None, Some(content)) => {
+                // Deliberate deviation from the TS lazy stamp: a present
+                // but unparseable/unstamped stamp (corrupt JSON, a
+                // non-integer or non-numeric version, a non-object) is
+                // refused, never silently overwritten with v1.
+                let err = store.ensure_format().unwrap_err();
+                assert!(
+                    matches!(err, lh_store::StoreError::Corrupt(_)),
+                    "content {content:?}: ensure = {err:?}"
+                );
+                fs::read_to_string(graph_dir.join("format.json")).unwrap()
+            }
+            (Some(_), None) => unreachable!("a stamp implies file content"),
+        };
+        assert_eq!(after, content.unwrap_or(STAMP));
     }
 
     // A newer stamp refuses ledger reads and leaves every byte untouched.
@@ -392,25 +415,40 @@ fn append_line_stamps_compacts_and_repairs_torn_tails() {
         "{\"chatId\":\"c\",\"fp\":\"aa\",\"tokens\":1,\"foldedAt\":\"t\"}\n"
     );
 
-    // TS parity quirk: appendLine ensures but never asserts, so appending
-    // into a newer-stamped dir succeeds (reads are the refusing side).
+    // Deliberate deviation from the TS parity quirk (appendLine ensured
+    // but never asserted, so appending into a newer-stamped dir
+    // succeeded): appends now assert first, so a v2 dir refuses the
+    // write and stays byte-identical.
     let tmp2 = tempfile::tempdir().unwrap();
     let dir2 = tmp2.path().join("graph");
     fs::create_dir_all(&dir2).unwrap();
     fs::write(dir2.join("format.json"), "{\"version\":2}").unwrap();
     let store2 = GraphStore::new(tmp2.path());
-    store2
-        .append_coverage(&CoverageEntry {
-            chat_id: "c".into(),
-            fp: "aa".into(),
-            tokens: 1,
-            folded_at: "t".into(),
-        })
-        .unwrap();
+    assert_eq!(
+        store2
+            .append_coverage(&CoverageEntry {
+                chat_id: "c".into(),
+                fp: "aa".into(),
+                tokens: 1,
+                folded_at: "t".into(),
+            })
+            .unwrap_err()
+            .to_string(),
+        "Graph data is stamped with format version 2, but this build understands only 1. The app is older than its data — upgrade the app before touching the knowledge map."
+    );
     assert_eq!(
         fs::read_to_string(dir2.join("format.json")).unwrap(),
         "{\"version\":2}"
     );
+    assert!(
+        !dir2.join("coverage.jsonl").exists(),
+        "the refused append wrote nothing"
+    );
+    // rewriteLedgers asserts too (but still never ensures the stamp).
+    assert!(store2
+        .rewrite_ledgers(&[(LedgerKind::Nodes, &[json!({"id": "n_x"})])])
+        .is_err());
+    assert!(!dir2.join("nodes.jsonl").exists());
 }
 
 // parity: graph.ts:212-233 rewriteLedgers — caller order, atomic per
@@ -446,7 +484,7 @@ fn rewrite_ledgers_replaces_in_caller_order_and_cleans_temps() {
     assert!(!graph_dir.join("nodes.jsonl.tmp-dead").exists());
     assert!(
         !graph_dir.join("format.json").exists(),
-        "rewriteLedgers neither asserts nor ensures the stamp"
+        "rewriteLedgers asserts but never ensures the stamp"
     );
 
     // The typed chains rewrite lands the same bytes.

@@ -1499,10 +1499,15 @@ impl WorkerRegistry {
         *task.last_partial_notify.lock().unwrap() = Some(std::time::Instant::now());
         task.done.notify_waiters();
         let snapshot = task.snapshot();
-        for listener in self.on_change.lock().unwrap().iter() {
+        // Clone the listener lists and DROP the guards before
+        // invoking: a listener that (un)subscribes locks the same
+        // mutex, so iterating under the lock self-deadlocks.
+        let on_change: Vec<ChangeListener> = self.on_change.lock().unwrap().clone();
+        for listener in &on_change {
             listener(&snapshot);
         }
-        for (_, listener) in task.listeners.lock().unwrap().iter() {
+        let task_listeners: Vec<(u64, TaskListener)> = task.listeners.lock().unwrap().clone();
+        for (_, listener) in &task_listeners {
             listener(snapshot.clone());
         }
     }
@@ -1530,7 +1535,10 @@ impl WorkerRegistry {
         if due {
             task.done.notify_waiters();
             let snapshot = task.snapshot();
-            for (_, listener) in task.listeners.lock().unwrap().iter() {
+            // Clone-then-invoke (see `notify`): never call listeners
+            // while holding their mutex.
+            let task_listeners: Vec<(u64, TaskListener)> = task.listeners.lock().unwrap().clone();
+            for (_, listener) in &task_listeners {
                 listener(snapshot.clone());
             }
             return;
@@ -1752,30 +1760,33 @@ impl WorkerRegistry {
             return Err("Invalid worker id".to_string());
         }
         validate_worker_start(&options)?;
-        // Dedupe by requestId across this registry's tasks.
-        {
-            let tasks = self.tasks.lock().unwrap();
-            let existing = tasks
-                .values()
-                .find(|t| t.record.lock().unwrap().request_id() == options.request_id)
-                .cloned();
-            if let Some(existing) = existing {
-                let record = existing.record.lock().unwrap().clone();
-                let same_def = record.definition_id() == definition_id;
-                let existing_options = accepted_from_record(&record);
-                if !same_def
-                    || canonical_json(&existing_options)
-                        != canonical_json(&options.accepted_value())
-                {
-                    return Err(
-                        "requestId was already used for a different worker request".to_string()
-                    );
-                }
-                if existing.poisoned.lock().unwrap().is_some() && !existing.is_terminal() {
-                    return Err(existing.poisoned.lock().unwrap().clone().unwrap());
-                }
-                return Ok(existing.snapshot());
+        // Dedupe by requestId across this registry's tasks. The
+        // `tasks` lock is HELD from this check through the insert
+        // below (and released by every early return, including the
+        // persistence-failure path, where nothing was inserted yet):
+        // two concurrent starts with the same requestId cannot both
+        // pass dedupe and execute twice — the loser blocks here, then
+        // finds the winner's task. The guard spans only brief
+        // synchronous work (definition lookup + store save, no
+        // callbacks into this registry).
+        let mut tasks = self.tasks.lock().unwrap();
+        let existing = tasks
+            .values()
+            .find(|t| t.record.lock().unwrap().request_id() == options.request_id)
+            .cloned();
+        if let Some(existing) = existing {
+            let record = existing.record.lock().unwrap().clone();
+            let same_def = record.definition_id() == definition_id;
+            let existing_options = accepted_from_record(&record);
+            if !same_def
+                || canonical_json(&existing_options) != canonical_json(&options.accepted_value())
+            {
+                return Err("requestId was already used for a different worker request".to_string());
             }
+            if existing.poisoned.lock().unwrap().is_some() && !existing.is_terminal() {
+                return Err(existing.poisoned.lock().unwrap().clone().unwrap());
+            }
+            return Ok(existing.snapshot());
         }
         let def = self
             .definitions
@@ -1814,14 +1825,15 @@ impl WorkerRegistry {
             return Err(message);
         }
         let task = Arc::new(TaskState::new(record));
-        self.tasks
-            .lock()
-            .unwrap()
-            .insert(task.record.lock().unwrap().id().to_string(), task.clone());
+        // Insert under the still-held `tasks` guard (see dedupe
+        // above); the order push happens before the guard drops so
+        // no duplicate start can slip between check and insert.
+        tasks.insert(task.record.lock().unwrap().id().to_string(), task.clone());
         self.order
             .lock()
             .unwrap()
             .push(task.record.lock().unwrap().id().to_string());
+        drop(tasks);
         // Wall-clock timeout from acceptance (re-armed here; the
         // execution loop also checks expiry at every gate).
         if let Some(timeout) = options.timeout_ms {
@@ -4814,13 +4826,21 @@ fn snapshot_package(
         return Err("Missing plugin build: expected dist/manifest.json. Build the plugin into dist/ or install a built package there.".to_string());
     }
     plugin_root_check(&directory)?;
-    let manifest_bytes =
-        std::fs::read(regular_file(&directory, "manifest.json")?).map_err(|e| e.to_string())?;
+    let manifest_path = regular_file(&directory, "manifest.json")?;
+    if std::fs::metadata(&manifest_path)
+        .map_err(|e| e.to_string())?
+        .len()
+        > MAX_PACKAGE_MANIFEST_BYTES
+    {
+        return Err("Plugin manifest exceeds the 1 MiB size limit".to_string());
+    }
+    let manifest_bytes = std::fs::read(&manifest_path).map_err(|e| e.to_string())?;
     let manifest_value: Value =
         serde_json::from_slice(&manifest_bytes).map_err(|e| e.to_string())?;
     let manifest = parse_plugin_manifest(&manifest_value, id, app_version)?;
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    collect_files(&directory, "", &mut files)?;
+    let mut total_bytes: u64 = 0;
+    collect_files(&directory, "", &mut files, 0, &mut total_bytes)?;
     for entry in [
         manifest.main.as_deref(),
         manifest.backend.as_deref(),
@@ -4845,11 +4865,27 @@ fn snapshot_package(
     })
 }
 
+/// Snapshot size/count/depth ceilings: a hostile or corrupt package
+/// must fail (the caller marks it blocked) instead of OOMing or
+/// stack-overflowing the host while its files are read into memory.
+const MAX_PACKAGE_MANIFEST_BYTES: u64 = 1024 * 1024;
+const MAX_PACKAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PACKAGE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PACKAGE_FILES: usize = 2_000;
+const MAX_PACKAGE_DEPTH: usize = 32;
+
 fn collect_files(
     directory: &Path,
     relative: &str,
     files: &mut Vec<(String, Vec<u8>)>,
+    depth: usize,
+    total_bytes: &mut u64,
 ) -> Result<(), String> {
+    if depth > MAX_PACKAGE_DEPTH {
+        return Err(format!(
+            "Plugin package nesting exceeds the {MAX_PACKAGE_DEPTH}-level depth limit"
+        ));
+    }
     let dir = if relative.is_empty() {
         directory.to_path_buf()
     } else {
@@ -4881,11 +4917,35 @@ fn collect_files(
         }
         if stat.is_dir() {
             if file == "assets" || file.starts_with("assets/") {
-                collect_files(directory, &file, files)?;
+                collect_files(directory, &file, files, depth + 1, total_bytes)?;
             }
         } else if stat.is_file() {
+            if files.len() >= MAX_PACKAGE_FILES {
+                return Err(format!(
+                    "Plugin package exceeds the {MAX_PACKAGE_FILES}-file limit"
+                ));
+            }
+            // Pre-read stat gates (the read below re-checks the
+            // actual bytes in case the file grew after the stat).
+            if stat.len() > MAX_PACKAGE_FILE_BYTES {
+                return Err(format!(
+                    "Plugin package file exceeds the 16 MiB per-file limit: {file}"
+                ));
+            }
+            if *total_bytes + stat.len() > MAX_PACKAGE_TOTAL_BYTES {
+                return Err("Plugin package exceeds the 64 MiB total size limit".to_string());
+            }
             let bytes =
                 std::fs::read(regular_file(directory, &file)?).map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > MAX_PACKAGE_FILE_BYTES {
+                return Err(format!(
+                    "Plugin package file exceeds the 16 MiB per-file limit: {file}"
+                ));
+            }
+            *total_bytes += bytes.len() as u64;
+            if *total_bytes > MAX_PACKAGE_TOTAL_BYTES {
+                return Err("Plugin package exceeds the 64 MiB total size limit".to_string());
+            }
             files.push((file, bytes));
         } else {
             return Err(format!("Invalid plugin file: {file}"));

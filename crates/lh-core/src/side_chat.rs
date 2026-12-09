@@ -775,7 +775,15 @@ pub fn side_conversation_entries(
             }
         }
     }
-    changes.sort_by_key(|c| date_parse_ms(&c.message.at));
+    // Deterministic total order: orphan-pending changes arrive via
+    // HashMap iteration, so (date, thread_id, message.id) — not date
+    // alone — must decide revision minting below.
+    changes.sort_by(|a, b| {
+        date_parse_ms(&a.message.at)
+            .cmp(&date_parse_ms(&b.message.at))
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
+            .then_with(|| a.message.id.cmp(&b.message.id))
+    });
     changes
         .into_iter()
         .map(|change| {

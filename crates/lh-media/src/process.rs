@@ -207,7 +207,7 @@ fn passthrough_dimensions(bytes: &[u8], mime: &str) -> (u32, u32) {
             (width, height)
         };
     }
-    if let Ok(decoded) = image::load_from_memory(bytes) {
+    if let Some(decoded) = crate::resize::decode_image_limited(bytes) {
         let oriented =
             crate::exif::apply_orientation(decoded, crate::exif::exif_orientation(bytes));
         return (oriented.width(), oriented.height());

@@ -39,10 +39,9 @@ use lh_core::{
         read_plugin_question_message_annotation, read_plugin_problem_submission,
         PluginQuestionAnnotationRead, PluginQuestionOccurrence, PluginSubmissionImages,
     },
-    question::QuestionAnswer,
 };
 use lh_pi_protocol::ToolResult;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -1569,6 +1568,7 @@ fn read_text_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lh_core::question::QuestionAnswer;
     #[test]
     fn prompt_agent_tool_sets_and_phase() {
         assert!(
@@ -2564,7 +2564,7 @@ mod tests {
         assert_eq!(synth_for(&out), 0);
 
         // Same ids, wrong occurrence → still dangling (synthesis added).
-        let mut wrong = json!({"id": "r3", "role": "toolResult", "toolCallId": "pc1", "toolName": "plugin_quiz",
+        let wrong = json!({"id": "r3", "role": "toolResult", "toolCallId": "pc1", "toolName": "plugin_quiz",
                               "content": [{"type": "text", "text": "answer"}], "isError": false, "timestamp": 4,
                               "lhQuestionOccurrence": {"messageId": "other", "contentIndex": 0, "toolCallId": "pc1", "toolName": "plugin_quiz"},
                               "details": {"kind": "plugin-question", "questionId": "q1", "pluginId": "p1",

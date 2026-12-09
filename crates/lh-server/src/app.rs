@@ -237,6 +237,11 @@ pub(crate) struct Inner {
     pub runtime: Mutex<HashMap<String, ChatRuntime>>,
     /// Serializes read-modify-write of one chat file.
     pub chat_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes whole `write_settings_section` operations (load →
+    /// awaited catalog gates → save): without it, two concurrent
+    /// section writes load the same record and the later save
+    /// silently overwrites the earlier section (lost update).
+    pub settings_write_lock: tokio::sync::Mutex<()>,
     /// Pi catalog rates (from one `models.list` fetch at startup),
     /// `None` until that fetch lands; reads never call the sidecar.
     pub catalog: Arc<Mutex<Option<Arc<PriceCatalog>>>>,
@@ -408,6 +413,7 @@ impl App {
                 events,
                 runtime: Mutex::new(HashMap::new()),
                 chat_locks: Mutex::new(HashMap::new()),
+                settings_write_lock: tokio::sync::Mutex::new(()),
                 catalog,
                 compactions: Mutex::new(HashMap::new()),
                 compaction_summarizer: Mutex::new(Some(production_summarizer)),
@@ -2563,6 +2569,11 @@ impl App {
                 supported: SETTINGS_SECTIONS.iter().map(|s| s.to_string()).collect(),
             });
         }
+        // Serialize the whole read-modify-write (including the
+        // awaited catalog gates below and the dictation delegate):
+        // concurrent section writes must not load the same record
+        // and overwrite each other's section on save.
+        let _write_guard = self.inner.settings_write_lock.lock().await;
         if section == "dictation" {
             self.set_dictation_settings(body)
                 .map_err(SectionWriteError::Stt)?;
@@ -2625,7 +2636,16 @@ impl App {
             _ => {}
         }
 
-        let mut next = record.0.clone();
+        // Reload right before saving and apply ONLY the updated
+        // section to the freshest record (the write lock serializes
+        // `write_settings_section` writers; the reload also covers
+        // writers outside it, e.g. the custom-provider commit).
+        let fresh = self
+            .inner
+            .settings
+            .load()
+            .map_err(|e| SectionWriteError::App(AppError::Store(e.to_string())))?;
+        let mut next = fresh.0.clone();
         next.insert(section.to_string(), Value::Object(parsed));
         let next = lh_core::settings::Settings(next);
         self.inner
@@ -4370,11 +4390,16 @@ async fn h2_discover_models(base: &str, api_key: Option<&str>) -> H2Discover {
         status,
         fatal,
     };
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    {
+        Ok(client) => client,
+        // Never fall back to a default client: it would silently
+        // lose the redirect ban and the 15s timeout above.
+        Err(e) => return failure(format!("Discovery request failed: {e}"), None, false),
+    };
     let mut request = client.get(format!("{base}/models"));
     if let Some(key) = api_key.map(h2_js_trim).filter(|k| !k.is_empty()) {
         request = request.bearer_auth(key);

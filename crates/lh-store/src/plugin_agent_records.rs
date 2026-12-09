@@ -46,6 +46,30 @@ fn invalid_record(id: &str) -> StoreError {
     StoreError::Corrupt(format!("Invalid plugin agent record: {id}"))
 }
 
+/// The `*.json` filename for a directory entry, or `None` when the
+/// entry is not a `.json` name. A non-UTF-8 `.json` name is an error,
+/// never a silent skip (on Unix the suffix test runs on the raw
+/// bytes, so `\xff.json` is caught rather than missed).
+fn json_filename(name: &std::ffi::OsStr) -> Result<Option<String>, StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if !name.as_bytes().ends_with(b".json") {
+            return Ok(None);
+        }
+    }
+    #[cfg(not(unix))]
+    if !name.to_string_lossy().ends_with(".json") {
+        return Ok(None);
+    }
+    name.to_str().map(str::to_string).map(Some).ok_or_else(|| {
+        StoreError::Corrupt(format!(
+            "Plugin agent record filename is not valid UTF-8: {}",
+            name.to_string_lossy()
+        ))
+    })
+}
+
 /// TS: `validate` (`src/store/plugin-agent-records.ts:10-23`). Deliberately
 /// loose compared with the task validator: timestamps are only checked
 /// to be strings, messages only to carry a known role, and unknown
@@ -166,10 +190,52 @@ pub struct PluginAgentStore {
 
 impl PluginAgentStore {
     pub fn new(agents_dir: &Path) -> Result<Self, StoreError> {
-        fs::create_dir_all(agents_dir).map_err(|e| StoreError::io(agents_dir, e))?;
-        Ok(Self {
+        let store = Self {
             root: agents_dir.to_path_buf(),
-        })
+        };
+        if store.directory_exists()? {
+            return Ok(store);
+        }
+        fs::create_dir_all(agents_dir).map_err(|e| StoreError::io(agents_dir, e))?;
+        // Re-check after creating: the final component must be a real
+        // directory, not a symlink a racing writer planted.
+        store.directory_exists()?;
+        Ok(store)
+    }
+
+    /// Mirror of the task store's `directory_exists`
+    /// (`plugin-task-records.ts:55-60`): a symlinked or non-directory
+    /// agents root is unsafe and refused before any read or write.
+    fn directory_exists(&self) -> Result<bool, StoreError> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(stat) => {
+                if !stat.is_dir() || stat.file_type().is_symlink() {
+                    return Err(StoreError::InvalidPlugin(
+                        "Unsafe plugin agent store directory".to_string(),
+                    ));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(StoreError::io(&self.root, e)),
+        }
+    }
+
+    /// Refuse a record path that is present but is a symlink or not a
+    /// regular file (the task store's `get`/`save` checks).
+    fn check_record_file(&self, id: &str, file: &Path) -> Result<bool, StoreError> {
+        match fs::symlink_metadata(file) {
+            Ok(stat) => {
+                if !stat.is_file() || stat.file_type().is_symlink() {
+                    return Err(StoreError::InvalidPlugin(format!(
+                        "Unsafe plugin agent file: {id}"
+                    )));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(StoreError::io(file, e)),
+        }
     }
 
     /// Convenience for the usual wiring: `<package data dir>/agents`.
@@ -191,6 +257,12 @@ impl PluginAgentStore {
     /// `Unable to read plugin agent record <id>`.
     pub fn get(&self, id: &str) -> Result<Option<PluginAgentRecord>, StoreError> {
         let file = self.filename(id)?;
+        if !self.directory_exists()? {
+            return Ok(None);
+        }
+        if !self.check_record_file(id, &file)? {
+            return Ok(None);
+        }
         let text = match fs::read(&file) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -206,14 +278,15 @@ impl PluginAgentStore {
     /// TS `list` (`plugin-agent-records.ts:49-56`): `*.json` files in
     /// name order; a vanished record fails the listing.
     pub fn list(&self) -> Result<Vec<PluginAgentRecord>, StoreError> {
+        if !self.directory_exists()? {
+            return Ok(Vec::new());
+        }
         let entries = fs::read_dir(&self.root).map_err(|e| StoreError::io(&self.root, e))?;
         let mut names: Vec<String> = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| StoreError::io(&self.root, e))?;
-            if let Some(name) = entry.file_name().to_str() {
-                if name.ends_with(".json") {
-                    names.push(name.to_string());
-                }
+            if let Some(name) = json_filename(&entry.file_name())? {
+                names.push(name);
             }
         }
         names.sort();
@@ -243,6 +316,11 @@ impl PluginAgentStore {
         body.push('\n');
         let reparsed = parse_ts_json(&body).map_err(|_| invalid_record(record.id()))?;
         validate_agent_value(&reparsed, record.id())?;
+        if !self.directory_exists()? {
+            fs::create_dir_all(&self.root).map_err(|e| StoreError::io(&self.root, e))?;
+            self.directory_exists()?;
+        }
+        self.check_record_file(record.id(), &file)?;
         write_text_atomic(&file, &body, Some(0o600), false)
             .map_err(|e| StoreError::io(&file, e))?;
         Ok(())

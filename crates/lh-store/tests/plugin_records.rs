@@ -1078,6 +1078,68 @@ fn agent_interrupt_running_rewrites_only_running() {
     assert!(bytes.ends_with('\n') && !bytes.ends_with("\n\n"));
 }
 
+#[cfg(unix)]
+#[test]
+fn agent_symlinked_dir_and_record_file_are_refused() {
+    use std::os::unix::fs::symlink;
+
+    // A symlinked agents root is refused at construction (mirrors the
+    // task store's unsafe-directory refusal).
+    let dir = tempfile::tempdir().unwrap();
+    let real_agents = dir.path().join("real-agents");
+    fs::create_dir_all(&real_agents).unwrap();
+    let linked_agents = dir.path().join("agents");
+    symlink(&real_agents, &linked_agents).unwrap();
+    assert_eq!(
+        err_text(PluginAgentStore::new(&linked_agents)),
+        "Unsafe plugin agent store directory"
+    );
+
+    // A symlinked record file is refused on read, list and write,
+    // even when the link target holds a perfectly valid record.
+    let agents = dir.path().join("agents2");
+    let store = PluginAgentStore::new(&agents).unwrap();
+    let record = agent_record();
+    store.save(&record).unwrap();
+    let bytes = fs::read(agents.join("agent_one.json")).unwrap();
+    let outside = dir.path().join("outside.json");
+    fs::write(&outside, &bytes).unwrap();
+    fs::remove_file(agents.join("agent_one.json")).unwrap();
+    symlink(&outside, agents.join("agent_one.json")).unwrap();
+    assert_eq!(
+        err_text(store.get("agent_one")),
+        "Unsafe plugin agent file: agent_one"
+    );
+    assert_eq!(
+        err_text(store.list()),
+        "Unsafe plugin agent file: agent_one"
+    );
+    assert_eq!(
+        err_text(store.save(&record)),
+        "Unsafe plugin agent file: agent_one"
+    );
+    // The link target was never written through.
+    assert_eq!(fs::read(&outside).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_list_surfaces_non_utf8_json_filenames() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let agents = dir.path().join("agents");
+    let store = PluginAgentStore::new(&agents).unwrap();
+    store.save(&agent_record()).unwrap();
+    let bad = OsString::from_vec(b"bad\xff.json".to_vec());
+    fs::write(agents.join(bad), "{}").unwrap();
+    assert!(
+        store.list().is_err(),
+        "a non-UTF-8 .json filename must surface, not be skipped"
+    );
+}
+
 // ------------------------------------------------------------ data paths
 
 #[test]

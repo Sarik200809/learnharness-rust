@@ -30,11 +30,22 @@ pub const CUSTOM_STT_AUTH: &str = "LH_CUSTOM_STT_AUTH";
 /// (`src/store/auth.ts:31`): stored as an object value
 /// `{"baseUrl": .., "key": ..}` under [`CUSTOM_STT_AUTH`], never as a
 /// plain env-style string entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CustomSttAuth {
     /// The normalized API base the key is bound to.
     pub base_url: String,
     pub key: String,
+}
+
+/// The key is a secret: `Debug` (log lines, panic messages) must
+/// never print it.
+impl std::fmt::Debug for CustomSttAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomSttAuth")
+            .field("base_url", &self.base_url)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Hand scan of the TS credential grammar `/^[!-~]{1,8192}$/`
@@ -515,6 +526,21 @@ mod tests {
         assert_eq!(store.read_custom_stt_auth(), None);
         assert!(store.write_custom_stt_auth(Some(&cred)).is_err());
         assert_eq!(fs::read_to_string(&file).unwrap(), "{malformed");
+    }
+
+    #[test]
+    fn custom_stt_auth_debug_redacts_the_key() {
+        let cred = CustomSttAuth {
+            base_url: "http://localhost:8000/v1".into(),
+            key: "super-secret-key".into(),
+        };
+        let rendered = format!("{cred:?}");
+        assert!(
+            !rendered.contains("super-secret-key"),
+            "Debug leaked the key: {rendered}"
+        );
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(rendered.contains("http://localhost:8000/v1"), "{rendered}");
     }
 
     #[test]

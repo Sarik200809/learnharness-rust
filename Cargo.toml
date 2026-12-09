@@ -9,6 +9,10 @@ default-members = [
     "crates/lh-agent",
     "crates/lh-server",
     "crates/lh-cli",
+    "crates/lh-media",
+    "crates/lh-browser",
+    "crates/lh-http",
+    "crates/lh-server-bin",
 ]
 
 [workspace.package]

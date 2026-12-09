@@ -54,8 +54,17 @@ fn convert_string(v: &Value) -> Option<String> {
 /// JS `String(number)` for the magnitudes stored tool arguments carry
 /// (exponent forms above 1e21 diverge from Rust's `{}` output).
 pub(crate) fn js_number_string(f: f64) -> String {
+    // JS `String(-0)` is `"0"`, not `"-0"`.
+    if f == 0.0 {
+        return "0".to_string();
+    }
     if f == f.trunc() && f.abs() < 1e21 {
-        format!("{}", f as i64)
+        // Rust's f64 Display is the shortest round-trip decimal and
+        // never exponentiates, so integral values in JS's non-exponent
+        // range print exactly as JS prints them (1e20 ->
+        // "100000000000000000000") — unlike `f as i64`, which saturates
+        // above i64::MAX (~9.22e18).
+        format!("{f}")
     } else {
         format!("{f}")
     }
@@ -428,7 +437,17 @@ pub fn seeded_random(seed: &str) -> impl FnMut() -> f64 {
 pub fn shuffle_options<T: Clone>(items: &[T], mut rand: impl FnMut() -> f64) -> Vec<T> {
     let mut out = items.to_vec();
     for i in (1..out.len()).rev() {
-        let j = (rand() * (i + 1) as f64).floor() as usize;
+        // Clamp into 0..=i so a NaN/Infinity/out-of-range rand() can
+        // never panic on swap-out-of-bounds (the seeded rand is in [0, 1),
+        // but the clamp keeps any caller-supplied rand safe).
+        let scaled = rand() * (i + 1) as f64;
+        let j = if scaled.is_nan() || scaled <= 0.0 {
+            0
+        } else if scaled >= (i + 1) as f64 {
+            i
+        } else {
+            (scaled.floor() as usize).min(i)
+        };
         out.swap(i, j);
     }
     out
@@ -628,5 +647,29 @@ mod tests {
         assert!(!parse_question_input("probe_done", Some(&quiz_args())));
         assert!(!parse_question_input("quiz", None));
         assert!(!parse_question_input("quiz", Some(&json!("nope"))));
+    }
+
+    #[test]
+    fn js_number_string_integral_large_values_match_js() {
+        assert_eq!(js_number_string(17.0), "17");
+        assert_eq!(js_number_string(0.0), "0");
+        assert_eq!(js_number_string(-0.0), "0");
+        // Above i64::MAX: `f as i64` used to saturate to
+        // 9223372036854775807; JS prints the full decimal.
+        assert_eq!(js_number_string(1e20), "100000000000000000000");
+        assert_eq!(js_number_string(-1e20), "-100000000000000000000");
+        assert_eq!(js_number_string(1.5), "1.5");
+    }
+
+    #[test]
+    fn shuffle_options_clamps_out_of_range_rand() {
+        let items = vec![1, 2, 3, 4];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 2.0] {
+            let mut sorted = shuffle_options(&items, || bad);
+            sorted.sort_unstable();
+            assert_eq!(sorted, items, "rand={bad} must stay a permutation");
+        }
+        // In-range behaviour is unchanged: rand() == 0 swaps with index 0.
+        assert_eq!(shuffle_options(&items, || 0.0), vec![2, 3, 4, 1]);
     }
 }

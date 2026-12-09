@@ -17,6 +17,7 @@
 //! the golden ledger bytes.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -430,6 +431,44 @@ pub fn derive_view(graph: &DerivedGraph) -> DerivedView {
 
 // ─── chain simplification ────────────────────────────────────────────────────
 
+/// One part of a lazily-unioned ancestry set (see `ancestry` in
+/// [`simplify_chains`]): a single premise, or a shared completed
+/// sub-ancestry. Memoizing the union DAG instead of materialized sets
+/// keeps a 10k-deep linear chain O(n) rather than O(n²) in retained
+/// sets, while expanding it on demand yields exactly the recursive
+/// implementation's `HashSet`.
+enum AncestryPart {
+    Single(Rc<str>),
+    Shared(Rc<Vec<AncestryPart>>),
+}
+
+/// Expand an ancestry union DAG to its materialized set. Shared
+/// sub-ancestries are expanded once (by `Rc` identity); set union is
+/// idempotent, so the result is identical to re-expanding them.
+fn materialize_ancestry(parts: &Rc<Vec<AncestryPart>>) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<*const Vec<AncestryPart>> = HashSet::new();
+    let mut stack: Vec<AncestryPart> = vec![AncestryPart::Shared(Rc::clone(parts))];
+    while let Some(part) = stack.pop() {
+        match part {
+            AncestryPart::Single(s) => {
+                out.insert(s.to_string());
+            }
+            AncestryPart::Shared(rc) => {
+                if seen.insert(Rc::as_ptr(&rc)) {
+                    for p in rc.iter() {
+                        stack.push(match p {
+                            AncestryPart::Single(s) => AncestryPart::Single(Rc::clone(s)),
+                            AncestryPart::Shared(r) => AncestryPart::Shared(Rc::clone(r)),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The deterministic chain-simplification pass: per conclusion, greedy
 /// in (premiseCount, createdAt, key) order — a candidate is redundant
 /// when a kept chain's premises are a subset of its own (rule 1), or
@@ -470,33 +509,101 @@ pub fn simplify_chains(lines: &[GraphChain]) -> (Vec<GraphChain>, usize) {
             .or_default()
             .push(line.premises.clone());
     }
-    let mut memo: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut memo: HashMap<String, Rc<Vec<AncestryPart>>> = HashMap::new();
+    // Iterative ancestry: an explicit frame stack mirrors the recursive
+    // TS walk exactly (memo hit first, visiting cycle-cut empty and not
+    // memoized, premise inserted before descending, frame memoized on
+    // completion) without growing the Rust call stack on deep chains.
+    // Frame results are union DAGs (see `AncestryPart`); only the value
+    // returned to the caller is materialized.
     fn ancestry(
         id: &str,
         premises_of: &HashMap<String, Vec<Vec<String>>>,
-        memo: &mut HashMap<String, HashSet<String>>,
+        memo: &mut HashMap<String, Rc<Vec<AncestryPart>>>,
         visiting: &mut HashSet<String>,
     ) -> HashSet<String> {
         if let Some(hit) = memo.get(id) {
-            return hit.clone();
+            return materialize_ancestry(hit);
         }
-        let mut out: HashSet<String> = HashSet::new();
         if visiting.contains(id) {
-            return out; // a cycle cut: empty, and NOT memoized (TS verbatim)
+            return HashSet::new(); // a cycle cut: empty, and NOT memoized (TS verbatim)
+        }
+        fn flattened(
+            premises_of: &HashMap<String, Vec<Vec<String>>>,
+            id: &str,
+        ) -> Vec<String> {
+            premises_of
+                .get(id)
+                .map(|buckets| {
+                    buckets
+                        .iter()
+                        .flat_map(|premises| premises.iter().cloned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        struct Frame {
+            id: String,
+            premises: Vec<String>,
+            idx: usize,
+            parts: Vec<AncestryPart>,
         }
         visiting.insert(id.to_string());
-        if let Some(buckets) = premises_of.get(id) {
-            for premises in buckets {
-                for premise in premises {
-                    out.insert(premise.clone());
-                    let below = ancestry(premise, premises_of, memo, visiting);
-                    out.extend(below);
+        let mut stack: Vec<Frame> = vec![Frame {
+            id: id.to_string(),
+            premises: flattened(premises_of, id),
+            idx: 0,
+            parts: Vec::new(),
+        }];
+        let mut root: Option<Rc<Vec<AncestryPart>>> = None;
+        while !stack.is_empty() {
+            let has_next = {
+                let top = stack.last().expect("non-empty stack");
+                top.idx < top.premises.len()
+            };
+            if has_next {
+                let premise = {
+                    let top = stack.last_mut().expect("non-empty stack");
+                    let premise = top.premises[top.idx].clone();
+                    top.idx += 1;
+                    top.parts
+                        .push(AncestryPart::Single(Rc::from(premise.as_str())));
+                    premise
+                };
+                if let Some(hit) = memo.get(&premise) {
+                    let hit = Rc::clone(hit);
+                    stack
+                        .last_mut()
+                        .expect("non-empty stack")
+                        .parts
+                        .push(AncestryPart::Shared(hit));
+                } else if visiting.contains(&premise) {
+                    // Cycle cut: contributes nothing, not memoized.
+                } else {
+                    visiting.insert(premise.clone());
+                    let premises = flattened(premises_of, &premise);
+                    stack.push(Frame {
+                        id: premise,
+                        premises,
+                        idx: 0,
+                        parts: Vec::new(),
+                    });
                 }
+                continue;
+            }
+            let frame = stack.pop().expect("non-empty stack");
+            visiting.remove(&frame.id);
+            let completed = Rc::new(frame.parts);
+            memo.insert(frame.id.clone(), Rc::clone(&completed));
+            match stack.last_mut() {
+                Some(parent) => parent.parts.push(AncestryPart::Shared(completed)),
+                None => root = Some(completed),
             }
         }
-        visiting.remove(id);
-        memo.insert(id.to_string(), out.clone());
-        out
+        match root {
+            Some(parts) => materialize_ancestry(&parts),
+            None => HashSet::new(),
+        }
     }
 
     // Per conclusion: one candidate per key-group, represented by the
@@ -3000,5 +3107,36 @@ mod tests {
             mint_prefixed_id("n_", &[0xde, 0xad, 0xbe, 0xef, 0x00, 0x1a]),
             "n_deadbeef001a"
         );
+    }
+
+    #[test]
+    fn simplify_chains_deep_chain_does_not_overflow_stack() {
+        // A 10,000-link linear chain plus a second candidate for the
+        // final conclusion whose redundancy can only be decided by
+        // walking ancestry 9,999 deep (rule 2). The recursive walk
+        // overflowed the call stack here; the explicit-stack walk
+        // must complete.
+        let mut lines: Vec<GraphChain> = Vec::new();
+        for i in 0..10_000 {
+            lines.push(chain_line(
+                &format!("arg_{i}"),
+                &[&format!("n_{i}")],
+                &format!("n_{}", i + 1),
+                "2026-01-01T00:00:00.000Z",
+                "c",
+            ));
+        }
+        // Later-created alternative derivation of n_10000 from n_5000:
+        // covered by ancestry(n_9999), so it is the one dropped line.
+        lines.push(chain_line(
+            "arg_alt",
+            &["n_5000"],
+            "n_10000",
+            "2026-01-02T00:00:00.000Z",
+            "c",
+        ));
+        let (kept, dropped) = simplify_chains(&lines);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept.len(), lines.len() - 1);
     }
 }

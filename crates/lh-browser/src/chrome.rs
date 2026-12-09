@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,6 +34,19 @@ const LAUNCH_BUDGET: Duration = Duration::from_secs(15);
 const RESET_TIMEOUT: Duration = Duration::from_secs(5);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded waits inside `shutdown()` so it can never hang forever.
+const SHUTDOWN_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const SHUTDOWN_ABORT_GRACE: Duration = Duration::from_secs(1);
+const CANCEL_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+/// Collector DoS caps: at most this many entries per list/map, messages
+/// truncated to this many bytes on a char boundary.
+const MAX_COLLECTOR_ITEMS: usize = 200;
+const MAX_COLLECTOR_MESSAGE_BYTES: usize = 4096;
+/// Demo HTML larger than this is rejected before launch/load.
+const MAX_HTML_BYTES: usize = 8 * 1024 * 1024;
+/// `settle_ms` is clamped to this ceiling.
+const MAX_SETTLE_MS: u64 = 60_000;
 
 type Ws = tokio_tungstenite::WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -49,6 +62,27 @@ struct CollectorState {
     /// requestId → URL, from Network.requestWillBeSent.
     requests: HashMap<String, String>,
     load_fired: bool,
+}
+
+/// Truncate to [`MAX_COLLECTOR_MESSAGE_BYTES`] on a char boundary.
+fn truncate_message(mut msg: String) -> String {
+    if msg.len() <= MAX_COLLECTOR_MESSAGE_BYTES {
+        return msg;
+    }
+    let mut end = MAX_COLLECTOR_MESSAGE_BYTES;
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    msg.truncate(end);
+    msg
+}
+
+/// Push onto a collector list, honouring the item cap and truncation.
+fn push_capped(buf: &mut Vec<String>, msg: String) {
+    if buf.len() >= MAX_COLLECTOR_ITEMS {
+        return;
+    }
+    buf.push(truncate_message(msg));
 }
 
 impl CollectorState {
@@ -67,7 +101,14 @@ enum SessionCmd {
         method: String,
         params: Value,
         with_session: bool,
+        /// Caller-chosen token so a timed-out `call()` can ask the
+        /// session loop to drop that call's `pending` entry (the loop
+        /// owns the CDP id assignment, so the caller cannot).
+        cancel_token: i64,
         reply: oneshot::Sender<Result<Value, String>>,
+    },
+    Cancel {
+        cancel_token: i64,
     },
     Shutdown,
 }
@@ -75,9 +116,16 @@ enum SessionCmd {
 struct SessionInner {
     tx: mpsc::Sender<SessionCmd>,
     state: Arc<StdMutex<CollectorState>>,
-    current_url: StdMutex<String>,
     profile_dir: PathBuf,
-    pid: u32,
+    /// Chrome's PID, only ever `Some(pid)` when `pid > 1` (never let a
+    /// `0`/missing PID reach `kill -9 -<pid>`, which would signal our
+    /// own process group / every process).
+    pid: Option<u32>,
+    /// Set exactly once by [`SessionInner::kill_once`] so `shutdown()`
+    /// killing Chrome also disarms `Drop` — a recycled PID must never
+    /// be killed a second time.
+    killed: AtomicBool,
+    next_cancel_token: AtomicI64,
     task: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     child: StdMutex<Option<Child>>,
 }
@@ -87,7 +135,12 @@ struct SessionInner {
 /// renderer children too; `Child::kill` (leader only) is the fallback
 /// where no `kill` binary exists. Grandchildren that setpgid themselves
 /// could still escape — accepted and documented for V2.
-fn kill_process_group(pid: u32) {
+fn kill_process_group(pid: Option<u32>) {
+    // Guard: never run `kill -9 -0` (pid 0 = our own process group) or
+    // signal a pid we did not positively obtain from the spawned child.
+    let Some(pid) = pid.filter(|p| *p > 1) else {
+        return;
+    };
     #[cfg(unix)]
     {
         let _ = std::process::Command::new("kill")
@@ -111,6 +164,16 @@ impl SessionInner {
         }
     }
 
+    /// Kill Chrome's process group exactly once per session. Later
+    /// calls (notably `Drop` after an explicit `shutdown()`) are no-ops,
+    /// so a PID the OS has since recycled is never signalled again.
+    fn kill_once(&self) {
+        if self.killed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        kill_process_group(self.pid);
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -119,30 +182,68 @@ impl SessionInner {
         timeout: Duration,
     ) -> Result<Value, String> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(SessionCmd::Call {
-                method: method.to_string(),
-                params,
-                with_session,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| "protocol: browser session closed".to_string())?;
-        match tokio::time::timeout(timeout, reply_rx).await {
-            Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(e))) => Err(format!("protocol: {e}")),
-            Ok(Err(_)) => Err("protocol: browser session closed".to_string()),
-            Err(_) => Err(format!("protocol: CDP {method} timed out")),
+        let cancel_token = self.next_cancel_token.fetch_add(1, Ordering::SeqCst);
+        // Timeout wraps the ENTIRE send + receive, not just the receive:
+        // a full mpsc channel must not be able to hang the caller either.
+        let outcome = tokio::time::timeout(timeout, async {
+            self.tx
+                .send(SessionCmd::Call {
+                    method: method.to_string(),
+                    params,
+                    with_session,
+                    cancel_token,
+                    reply: reply_tx,
+                })
+                .await
+                .map_err(|_| "protocol: browser session closed".to_string())?;
+            match reply_rx.await {
+                Ok(Ok(v)) => Ok(v),
+                Ok(Err(e)) => Err(format!("protocol: {e}")),
+                Err(_) => Err("protocol: browser session closed".to_string()),
+            }
+        })
+        .await;
+        match outcome {
+            Ok(r) => r,
+            Err(_) => {
+                // Drop the pending entry in the session loop so a
+                // timed-out call cannot leak it (bounded best effort).
+                let _ = tokio::time::timeout(
+                    CANCEL_SEND_TIMEOUT,
+                    self.tx.send(SessionCmd::Cancel { cancel_token }),
+                )
+                .await;
+                Err(format!("protocol: CDP {method} timed out"))
+            }
         }
     }
 
     /// Kill the whole session: task, process group, profile dir.
+    /// Every wait is bounded, so this can never hang forever even if
+    /// the session task is wedged.
     async fn shutdown(&self) {
-        let _ = self.tx.send(SessionCmd::Shutdown).await;
-        if let Some(h) = self.task.lock().unwrap().take() {
-            h.abort();
+        let _ = tokio::time::timeout(
+            SHUTDOWN_SEND_TIMEOUT,
+            self.tx.send(SessionCmd::Shutdown),
+        )
+        .await;
+        self.kill_once();
+        let task_opt = self.task.lock().unwrap().take();
+        if let Some(h) = task_opt {
+            // Grace period for a clean exit, then abort. Poll
+            // `is_finished` (bounded) rather than awaiting the handle.
+            let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
+            while !h.is_finished() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if !h.is_finished() {
+                h.abort();
+                let deadline = tokio::time::Instant::now() + SHUTDOWN_ABORT_GRACE;
+                while !h.is_finished() && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
         }
-        kill_process_group(self.pid);
         let child_opt = self.child.lock().unwrap().take();
         if let Some(mut child) = child_opt {
             let _ = child.kill().await;
@@ -154,10 +255,12 @@ impl SessionInner {
 
 impl Drop for SessionInner {
     fn drop(&mut self) {
-        if let Some(h) = self.task.lock().unwrap().take() {
+        let task_opt = self.task.lock().unwrap().take();
+        if let Some(h) = task_opt {
             h.abort();
         }
-        kill_process_group(self.pid);
+        // No-op if `shutdown()` already killed Chrome (see `kill_once`).
+        self.kill_once();
         // Dropping the Child (kill_on_drop) SIGKILLs the leader as a fallback.
         let _ = std::fs::remove_dir_all(&self.profile_dir);
     }
@@ -173,24 +276,35 @@ async fn session_loop(
     session_id: String,
     state: Arc<StdMutex<CollectorState>>,
 ) {
-    let mut pending: HashMap<i64, oneshot::Sender<Result<Value, String>>> = HashMap::new();
+    // CDP id -> (caller cancel token, reply channel). The token lets a
+    // timed-out `call()` remove its entry without knowing the CDP id.
+    let mut pending: HashMap<i64, (i64, oneshot::Sender<Result<Value, String>>)> =
+        HashMap::new();
     let mut next_id: i64 = 1;
     loop {
         tokio::select! {
             cmd = rx.recv() => {
                 match cmd {
-                    Some(SessionCmd::Call { method, params, with_session, reply }) => {
+                    Some(SessionCmd::Call { method, params, with_session, cancel_token, reply }) => {
                         let id = next_id; next_id += 1;
                         let mut msg = json!({ "id": id, "method": method, "params": params });
                         if with_session {
                             msg["sessionId"] = json!(session_id);
                         }
-                        pending.insert(id, reply);
+                        pending.insert(id, (cancel_token, reply));
                         if ws.send(Message::Text(msg.to_string().into())).await.is_err() {
-                            if let Some(r) = pending.remove(&id) {
+                            if let Some((_, r)) = pending.remove(&id) {
                                 let _ = r.send(Err("websocket send failed".to_string()));
                             }
                             break;
+                        }
+                    }
+                    Some(SessionCmd::Cancel { cancel_token }) => {
+                        if let Some(id) = pending
+                            .iter()
+                            .find_map(|(id, (tok, _))| (*tok == cancel_token).then_some(*id))
+                        {
+                            pending.remove(&id);
                         }
                     }
                     Some(SessionCmd::Shutdown) | None => break,
@@ -201,7 +315,7 @@ async fn session_loop(
                     Some(Ok(Message::Text(text))) => {
                         let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                         if let Some(id) = v.get("id").and_then(|i| i.as_i64()) {
-                            if let Some(reply) = pending.remove(&id) {
+                            if let Some((_, reply)) = pending.remove(&id) {
                                 let out = if let Some(err) = v.get("error") {
                                     let m = err.get("message").and_then(|m| m.as_str()).unwrap_or("CDP error");
                                     Err(m.to_string())
@@ -293,7 +407,7 @@ async fn handle_event(
                     .cloned()
                     .unwrap_or_default();
                 // parity: headless.ts:383 — msg.type() === "error" → msg.text().
-                st.console_errors.push(format_console_args(&args));
+                push_capped(&mut st.console_errors, format_console_args(&args));
             }
         }
         "Runtime.exceptionThrown" => {
@@ -307,7 +421,7 @@ async fn handle_event(
                 .map(format_exception)
                 .unwrap_or_default();
             if !msg.is_empty() {
-                st.page_errors.push(msg);
+                push_capped(&mut st.page_errors, msg);
             }
         }
         "Network.requestWillBeSent" => {
@@ -325,7 +439,9 @@ async fn handle_event(
                 .and_then(|r| r.get("url"))
                 .and_then(|u| u.as_str())
             {
-                st.requests.insert(rid, url.to_string());
+                if st.requests.len() < MAX_COLLECTOR_ITEMS || st.requests.contains_key(&rid) {
+                    st.requests.insert(rid, truncate_message(url.to_string()));
+                }
             }
         }
         "Network.loadingFinished" => {
@@ -353,10 +469,10 @@ async fn handle_event(
                 .filter(|e| !e.is_empty())
                 .unwrap_or("failed");
             if !url.is_empty() {
-                st.failed_requests.push(format!("{url} ({error_text})"));
+                push_capped(&mut st.failed_requests, format!("{url} ({error_text})"));
                 return;
             }
-            st.failed_requests.push(format!("({error_text})"));
+            push_capped(&mut st.failed_requests, format!("({error_text})"));
         }
         "Page.loadEventFired" => {
             state.lock().unwrap().load_fired = true;
@@ -415,9 +531,22 @@ async fn fetch_version_ws_url(port: u16) -> Option<String> {
         .ok()?
         .ok()?;
     let mut buf = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut buf)).await;
+    // Cap the read at 64 KiB: the version document is tiny, and an
+    // unbounded close-delimited read is a memory DoS from any local
+    // process that grabs the debugging port first.
+    let mut limited = AsyncReadExt::take(&mut stream, 65_536);
+    let _ = tokio::time::timeout(Duration::from_secs(2), limited.read_to_end(&mut buf)).await;
     let url = parse_version_response(&String::from_utf8_lossy(&buf))?;
-    Some(with_explicit_port(&url, port))
+    let url = with_explicit_port(&url, port);
+    // Only ever connect back to our own loopback debugging endpoint.
+    is_valid_version_ws_url(&url, port).then_some(url)
+}
+
+/// The version endpoint's WebSocket URL must point at the loopback
+/// debugging port we asked Chrome to open.
+fn is_valid_version_ws_url(url: &str, port: u16) -> bool {
+    url.starts_with(&format!("ws://127.0.0.1:{port}/devtools/"))
+        || url.starts_with(&format!("ws://localhost:{port}/devtools/"))
 }
 
 /// Insert `:{port}` into the authority of `ws://host/path` when the host
@@ -442,13 +571,80 @@ fn with_explicit_port(url: &str, port: u16) -> String {
 
 static PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn fresh_profile_dir() -> PathBuf {
-    let n = PROFILE_COUNTER.fetch_add(1, Ordering::SeqCst);
+/// Random suffix from std's per-instance `RandomState` hasher (no extra
+/// crate): each `RandomState::new()` carries fresh SipHash keys, so the
+/// finished hash of pid/nanos/counter is unpredictable to other users.
+fn profile_random() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let n = PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!("lh-browser-{}-{nanos}-{n}", std::process::id()))
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(std::process::id() as u64);
+    hasher.write_u128(nanos);
+    hasher.write_u64(n);
+    hasher.finish()
+}
+
+/// Create a fresh, private (0700 on Unix) profile directory.
+///
+/// Deliberately NOT `create_dir_all`/`recursive(true)`: a predictable
+/// path under a shared temp dir could be pre-planted as a symlink by
+/// another user and Chrome would follow it. `DirBuilder::create`
+/// without recursive fails with `AlreadyExists` on any pre-existing
+/// dir/symlink, and we simply retry with a new random name.
+fn create_profile_dir() -> std::io::Result<PathBuf> {
+    for _ in 0..64 {
+        let rand = profile_random();
+        let path = std::env::temp_dir().join(format!(
+            "lh-browser-{}-{rand:016x}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique browser profile directory",
+    ))
+}
+
+/// Effective UID on Linux from `/proc/self/status` (no `libc` dep).
+/// `None` off Linux or when unreadable.
+#[cfg(target_os = "linux")]
+fn current_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_uid() -> Option<u32> {
+    None
+}
+
+fn should_use_no_sandbox(env_flag: bool, uid: Option<u32>) -> bool {
+    env_flag || uid == Some(0)
+}
+
+fn should_add_no_sandbox() -> bool {
+    let env_flag = std::env::var("LH_BROWSER_NO_SANDBOX").ok().as_deref() == Some("1");
+    should_use_no_sandbox(env_flag, current_uid())
 }
 
 async fn pick_free_port() -> Result<u16, BrowserError> {
@@ -460,18 +656,24 @@ async fn pick_free_port() -> Result<u16, BrowserError> {
 
 async fn launch(exe: &Path) -> Result<Arc<SessionInner>, BrowserError> {
     let port = pick_free_port().await?;
-    let profile_dir = fresh_profile_dir();
-    std::fs::create_dir_all(&profile_dir)
+    let profile_dir = create_profile_dir()
         .map_err(|e| BrowserError::Launch(format!("cannot create profile dir: {e}")))?;
 
-    // parity: headless.ts:300 — TS fallback launch args verbatim.
+    // parity: headless.ts:300 — TS fallback launch args, hardened:
+    // debugging binds to loopback only, and `--no-sandbox` is opt-in
+    // (`LH_BROWSER_NO_SANDBOX=1`) or for root (where Chrome refuses to
+    // run sandboxed at all) instead of being unconditional.
     let mut cmd = tokio::process::Command::new(exe);
-    cmd.args(["--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage"])
+    cmd.args(["--disable-gpu", "--disable-dev-shm-usage"])
         .arg("--headless")
+        .arg("--remote-debugging-address=127.0.0.1")
         .arg(format!("--remote-debugging-port={port}"))
         .arg(format!("--user-data-dir={}", profile_dir.display()))
-        .arg("about:blank")
-        .stdin(Stdio::null())
+        .arg("about:blank");
+    if should_add_no_sandbox() {
+        cmd.arg("--no-sandbox");
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
@@ -487,7 +689,8 @@ async fn launch(exe: &Path) -> Result<Arc<SessionInner>, BrowserError> {
             )));
         }
     };
-    let pid = child.id().unwrap_or(0);
+    // Only a positively-reported PID greater than 1 may ever be killed.
+    let pid = child.id().filter(|p| *p > 1);
     let fail = |child: &mut Child, profile_dir: &Path, msg: String| -> BrowserError {
         kill_process_group(pid);
         let _ = child.start_kill();
@@ -615,9 +818,10 @@ async fn launch(exe: &Path) -> Result<Arc<SessionInner>, BrowserError> {
     let inner = Arc::new(SessionInner {
         tx,
         state,
-        current_url: StdMutex::new("about:blank".to_string()),
         profile_dir: profile_dir.clone(),
         pid,
+        killed: AtomicBool::new(false),
+        next_cancel_token: AtomicI64::new(1),
         task: StdMutex::new(Some(handle)),
         child: StdMutex::new(Some(child)),
     });
@@ -730,7 +934,6 @@ async fn navigate_about_blank(session: &SessionInner, budget: Duration) -> Resul
             return Err(err.to_string());
         }
     }
-    *session.current_url.lock().unwrap() = "about:blank".to_string();
     wait_ready_complete(session, budget).await
 }
 
@@ -755,10 +958,11 @@ async fn load_isolated_page(session: &SessionInner, html: &str) -> Result<(), St
         )
         .await?;
     // parity: headless.ts:356-357 — setContent retains the current origin;
-    // reset under the guard first.
-    if session.current_url.lock().unwrap().as_str() != "about:blank" {
-        navigate_about_blank(session, RESET_TIMEOUT).await?;
-    }
+    // reset under the guard first. Always navigate (no cached-URL skip):
+    // a run interrupted mid-write could leave a stale document/origin
+    // behind that a tracked URL would not reflect, leaking it into the
+    // next run.
+    navigate_about_blank(session, RESET_TIMEOUT).await?;
     let literal = serde_json::to_string(html).map_err(|e| e.to_string())?;
     let expr = format!(
         "(function(html){{document.open();document.write(html);document.close();}})({literal})"
@@ -793,8 +997,9 @@ async fn run_on_session(
 
     match load_isolated_page(session, html).await {
         Ok(()) => {
-            if opts.settle_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(opts.settle_ms)).await;
+            let settle = opts.settle_ms.min(MAX_SETTLE_MS);
+            if settle > 0 {
+                tokio::time::sleep(Duration::from_millis(settle)).await;
             }
             if let Some(probe) = &opts.probe {
                 match evaluate(session, probe, true, LOAD_TIMEOUT).await {
@@ -802,12 +1007,8 @@ async fn run_on_session(
                     Ok(EvalOutcome::Undefined) => {}
                     Err(msg) => {
                         // parity: headless.ts:398-399.
-                        session
-                            .state
-                            .lock()
-                            .unwrap()
-                            .page_errors
-                            .push(format!("probe failed: {msg}"));
+                        let mut st = session.state.lock().unwrap();
+                        push_capped(&mut st.page_errors, format!("probe failed: {msg}"));
                     }
                 }
                 // parity: headless.ts:401 — probed=true even when it threw.
@@ -816,7 +1017,8 @@ async fn run_on_session(
         }
         Err(msg) => {
             // parity: headless.ts:403-405 — load errors are recorded, not thrown.
-            session.state.lock().unwrap().page_errors.push(msg);
+            let mut st = session.state.lock().unwrap();
+            push_capped(&mut st.page_errors, msg);
         }
     }
 
@@ -875,7 +1077,7 @@ impl SystemChromeVerifier {
     fn resolved_exe(&self) -> Option<PathBuf> {
         match &self.exe_override {
             Some(p) => {
-                if p.exists() {
+                if p.is_file() {
                     Some(p.clone())
                 } else {
                     None
@@ -925,6 +1127,15 @@ impl DemoVerifier for SystemChromeVerifier {
         html: &str,
         opts: RunDemoOptions,
     ) -> Result<DemoRunResult, BrowserError> {
+        if html.len() > MAX_HTML_BYTES {
+            return Err(BrowserError::Protocol(format!(
+                "demo HTML exceeds maximum size ({MAX_HTML_BYTES} bytes)"
+            )));
+        }
+        let opts = RunDemoOptions {
+            settle_ms: opts.settle_ms.min(MAX_SETTLE_MS),
+            ..opts
+        };
         // parity: headless.ts:258-288 — one page target, serialized queue.
         let _run_guard = self.run_lock.lock().await;
         let session = self.ensure_session().await?;
@@ -986,5 +1197,79 @@ mod tests {
             EvalOutcome::Value(v) => assert_eq!(v, json!(123)),
             _ => panic!("expected bigint value"),
         }
+    }
+
+    #[test]
+    fn version_ws_url_validation() {
+        assert!(is_valid_version_ws_url(
+            "ws://127.0.0.1:42027/devtools/browser/x",
+            42027
+        ));
+        assert!(is_valid_version_ws_url(
+            "ws://localhost:42027/devtools/browser/x",
+            42027
+        ));
+        assert!(!is_valid_version_ws_url(
+            "ws://127.0.0.1:9222/devtools/browser/x",
+            42027
+        ));
+        assert!(!is_valid_version_ws_url(
+            "ws://evil.example:42027/devtools/browser/x",
+            42027
+        ));
+        assert!(!is_valid_version_ws_url(
+            "ws://127.0.0.1:42027/not-devtools/x",
+            42027
+        ));
+        assert!(!is_valid_version_ws_url(
+            "http://127.0.0.1:42027/devtools/browser/x",
+            42027
+        ));
+    }
+
+    #[test]
+    fn no_sandbox_only_for_env_or_root() {
+        assert!(!should_use_no_sandbox(false, Some(1000)));
+        assert!(!should_use_no_sandbox(false, None));
+        assert!(should_use_no_sandbox(true, Some(1000)));
+        assert!(should_use_no_sandbox(false, Some(0)));
+    }
+
+    #[test]
+    fn collector_truncation_and_cap() {
+        // 2-byte chars: truncation must land on a char boundary.
+        let big = "é".repeat(3000);
+        let truncated = truncate_message(big);
+        assert!(truncated.len() <= MAX_COLLECTOR_MESSAGE_BYTES);
+        assert!(truncated.is_char_boundary(truncated.len()));
+
+        let mut buf: Vec<String> = Vec::new();
+        for i in 0..(MAX_COLLECTOR_ITEMS + 50) {
+            push_capped(&mut buf, format!("m{i}"));
+        }
+        assert_eq!(buf.len(), MAX_COLLECTOR_ITEMS);
+    }
+
+    #[test]
+    fn profile_dir_is_fresh_and_private() {
+        let dir = create_profile_dir().expect("create profile dir");
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn oversized_html_is_protocol_error() {
+        let v = SystemChromeVerifier::with_executable(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+        );
+        let html = "x".repeat(MAX_HTML_BYTES + 1);
+        let err = v.run_demo(&html, RunDemoOptions::default()).await.unwrap_err();
+        assert!(matches!(err, BrowserError::Protocol(_)), "{err:?}");
     }
 }

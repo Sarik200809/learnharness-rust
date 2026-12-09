@@ -20,7 +20,7 @@
 //! Error strings from the pdfium layer differ from pdfjs's messages.
 
 use std::collections::HashSet;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -144,63 +144,78 @@ fn pdfium() -> Result<&'static Pdfium, String> {
     }
 }
 
-fn open(bytes: &[u8]) -> Result<PdfDocument<'_>, String> {
+fn with_doc<T>(
+    bytes: &[u8],
+    f: impl FnOnce(&PdfDocument<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    // PDFium is not thread-safe (concurrent calls corrupt heap / SIGABRT).
+    // Hold a process-wide mutex across document load, page/text/render work,
+    // and document drop so no two threads ever enter libpdfium concurrently.
+    static PDFIUM_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    let _guard = PDFIUM_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let pdfium = pdfium()?;
-    pdfium
+    let doc = pdfium
         .load_pdf_from_byte_slice(bytes, None)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let res = f(&doc);
+    drop(doc);
+    res
 }
 
 impl PdfEngine for PdfiumEngine {
     fn page_count(&self, bytes: &[u8]) -> Result<usize, String> {
-        let doc = open(bytes)?;
-        Ok(doc.pages().len() as usize)
+        with_doc(bytes, |doc| Ok(doc.pages().len() as usize))
     }
 
     fn info(&self, bytes: &[u8], path: &str) -> Result<PdfInfo, String> {
-        let doc = open(bytes)?;
-        let total = doc.pages().len() as usize;
-        let mut pages = Vec::with_capacity(total);
-        let mut total_text: u64 = 0;
-        for i in 1..=total {
-            let page = doc.pages().get((i - 1) as PdfPageIndex).map_err(|e| e.to_string())?;
-            let glyphs = page_glyphs(&page);
-            let text: String = glyphs.iter().map(|g| g.text.as_str()).collect();
-            let image_count = page
-                .objects()
-                .iter()
-                .filter(|o| matches!(o, PdfPageObject::Image(_)))
-                .count();
-            total_text += utf16_len(&text) as u64;
-            pages.push(PdfPageInfo {
-                page: i,
-                text_length: utf16_len(&text),
-                image_count,
-                math_density: (math_density(&text) * 10000.0).round() / 10000.0,
-            });
-        }
-        Ok(PdfInfo {
-            path: path.to_string(),
-            page_count: total,
-            // TS: Math.round(totalText / Math.max(doc.numPages, 1)) (pdf-ops.ts:181).
-            mean_text_length: (total_text as f64 / total.max(1) as f64).round() as usize,
-            pages,
+        with_doc(bytes, |doc| {
+            let total = doc.pages().len() as usize;
+            let mut pages = Vec::with_capacity(total);
+            let mut total_text: u64 = 0;
+            for i in 1..=total {
+                let page = doc.pages().get((i - 1) as PdfPageIndex).map_err(|e| e.to_string())?;
+                let glyphs = page_glyphs(&page);
+                let text: String = glyphs.iter().map(|g| g.text.as_str()).collect();
+                let image_count = page
+                    .objects()
+                    .iter()
+                    .filter(|o| matches!(o, PdfPageObject::Image(_)))
+                    .count();
+                total_text += utf16_len(&text) as u64;
+                pages.push(PdfPageInfo {
+                    page: i,
+                    text_length: utf16_len(&text),
+                    image_count,
+                    math_density: (math_density(&text) * 10000.0).round() / 10000.0,
+                });
+            }
+            Ok(PdfInfo {
+                path: path.to_string(),
+                page_count: total,
+                // TS: Math.round(totalText / Math.max(doc.numPages, 1)) (pdf-ops.ts:181).
+                mean_text_length: (total_text as f64 / total.max(1) as f64).round() as usize,
+                pages,
+            })
         })
     }
 
     fn extract(&self, bytes: &[u8], spec: &str) -> Result<String, String> {
-        let doc = open(bytes)?;
-        let total = doc.pages().len() as usize;
-        let pages = parse_page_spec(spec, total);
-        if pages.is_empty() {
-            return Ok("No pages selected — page spec matched nothing.".to_string());
-        }
-        let converted = document_to_markdown(&doc, &pages);
-        Ok(converted
-            .iter()
-            .map(|p| format!("--- Page {} ---\n{}", p.number(), p.markdown()))
-            .collect::<Vec<_>>()
-            .join("\n"))
+        with_doc(bytes, |doc| {
+            let total = doc.pages().len() as usize;
+            let pages = parse_page_spec(spec, total);
+            if pages.is_empty() {
+                return Ok("No pages selected — page spec matched nothing.".to_string());
+            }
+            let converted = document_to_markdown(doc, &pages);
+            Ok(converted
+                .iter()
+                .map(|p| format!("--- Page {} ---\n{}", p.number(), p.markdown()))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        })
     }
 
     fn search(
@@ -221,39 +236,43 @@ impl PdfEngine for PdfiumEngine {
                 .build()
                 .map_err(|e| format!("Invalid regex: {e}"))?
         };
-        let doc = open(bytes)?;
-        let total = doc.pages().len() as usize;
-        let all: Vec<usize> = (1..=total).collect();
-        let mut hits = Vec::new();
-        for page in document_to_markdown(&doc, &all) {
-            let text = page.markdown();
-            let lines: Vec<&str> = text.split('\n').collect();
-            for (ln, line) in lines.iter().enumerate() {
-                if !pattern.is_match(line) {
-                    continue;
+        with_doc(bytes, |doc| {
+            let total = doc.pages().len() as usize;
+            let all: Vec<usize> = (1..=total).collect();
+            let mut hits = Vec::new();
+            for page in document_to_markdown(doc, &all) {
+                let text = page.markdown();
+                let lines: Vec<&str> = text.split('\n').collect();
+                for (ln, line) in lines.iter().enumerate() {
+                    if !pattern.is_match(line) {
+                        continue;
+                    }
+                    let start = ln.saturating_sub(context_lines);
+                    let end = ln
+                        .saturating_add(context_lines)
+                        .saturating_add(1)
+                        .min(lines.len());
+                    let context = lines[start..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(j, l)| {
+                            format!(
+                                "{} {}",
+                                if start + j == ln { ">>>" } else { "   " },
+                                l
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    hits.push(PdfSearchHit {
+                        page: page.number(),
+                        line: ln + 1,
+                        context,
+                    });
                 }
-                let start = ln.saturating_sub(context_lines);
-                let end = (ln + context_lines + 1).min(lines.len());
-                let context = lines[start..end]
-                    .iter()
-                    .enumerate()
-                    .map(|(j, l)| {
-                        format!(
-                            "{} {}",
-                            if start + j == ln { ">>>" } else { "   " },
-                            l
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                hits.push(PdfSearchHit {
-                    page: page.number(),
-                    line: ln + 1,
-                    context,
-                });
             }
-        }
-        Ok(hits)
+            Ok(hits)
+        })
     }
 
     fn render_pages(
@@ -265,27 +284,44 @@ impl PdfEngine for PdfiumEngine {
         fit_long_side: Option<f64>,
     ) -> Result<Vec<(usize, Vec<u8>)>, String> {
         let opts = render_options(dpi, crop, fit_long_side)?;
-        let doc = open(bytes)?;
-        let total = doc.pages().len() as usize;
-        let mut out = Vec::new();
-        for &page_no in pages {
-            if page_no < 1 || page_no > total {
-                continue;
+        with_doc(bytes, |doc| {
+            let total = doc.pages().len() as usize;
+            let mut out = Vec::new();
+            for &page_no in pages {
+                if page_no < 1 || page_no > total {
+                    continue;
+                }
+                let page = doc
+                    .pages()
+                    .get((page_no - 1) as PdfPageIndex)
+                    .map_err(|e| e.to_string())?;
+                out.push((page_no, paint_page(&page, &opts)?));
             }
-            let page = doc
-                .pages()
-                .get((page_no - 1) as PdfPageIndex)
-                .map_err(|e| e.to_string())?;
-            out.push((page_no, paint_page(&page, &opts)?));
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 }
 
 // ─── path-facing convenience (openDocument reads the file per op) ───────────
 
 fn read_pdf(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| e.to_string())
+    // Reject multi-GB PDFs before reading (metadata) and bound the read
+    // itself (special files report a zero length), so an oversized input
+    // fails with the TS size error instead of OOMing.
+    let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if metadata.len() > MAX_PDF_FIGURE_BYTES {
+        return Err(PDF_FIGURE_SIZE_ERROR.to_string());
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_PDF_FIGURE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PDF_FIGURE_BYTES {
+        return Err(PDF_FIGURE_SIZE_ERROR.to_string());
+    }
+    Ok(bytes)
 }
 
 /// TS `pdfProbe` (pdf-ops.ts:149-152): resolves only for parseable PDFs.
@@ -470,12 +506,13 @@ impl PdfFigureSource {
             return Err(format!("PDF page {page} does not exist"));
         }
         let opts = render_options(MAX_FIGURE_DPI, crop, Some(FIGURE_LONG_SIDE))?;
-        let doc = open(&self.bytes)?;
-        let page_obj = doc
-            .pages()
-            .get((page - 1) as PdfPageIndex)
-            .map_err(|e| e.to_string())?;
-        paint_page(&page_obj, &opts)
+        with_doc(&self.bytes, |doc| {
+            let page_obj = doc
+                .pages()
+                .get((page - 1) as PdfPageIndex)
+                .map_err(|e| e.to_string())?;
+            paint_page(&page_obj, &opts)
+        })
     }
 }
 
@@ -537,12 +574,19 @@ pub fn parse_page_spec(spec: &str, total: usize) -> Vec<usize> {
     out
 }
 
+/// Finite ceiling applied when `cap` is `None`, so a spec like
+/// `"1-999999999"` cannot enumerate (and OOM/hang) unboundedly. The
+/// TS `"all"` quirk in `spec_numbers` is unaffected: it still maps an
+/// infinite cap to the literal `"Infinity"` spec, which parses to
+/// no pages at all.
+const MAX_SPEC_PAGES: usize = 10_000;
+
 /// TS `specNumbers` (pdf-reader.ts:386-405) — the driver's bookkeeping
 /// parser, ported faithfully INCLUDING its "all" quirk: "all" becomes the
 /// single spec `` `${cap}` `` (page `cap` itself; with an infinite cap the
 /// literal string "Infinity", which parses to no pages at all).
 pub fn spec_numbers(spec: &str, cap: Option<usize>) -> Vec<usize> {
-    let cap_f = cap.map_or(f64::INFINITY, |c| c as f64);
+    let cap_f = cap.map_or(MAX_SPEC_PAGES as f64, |c| c as f64);
     let parts: Vec<String> = if spec.trim().to_lowercase() == "all" {
         vec![cap.map_or_else(|| "Infinity".to_string(), |c| c.to_string())]
     } else {
@@ -569,10 +613,17 @@ pub fn spec_numbers(spec: &str, cap: Option<usize>) -> Vec<usize> {
                 Some(v) => v,
             };
             let end = (end0 as f64).min(start as f64 + cap_f - 1.0);
+            // Saturating float→int cast; breaking at `end_clamped`
+            // (before incrementing) keeps `pg == i64::MAX` from
+            // overflowing on the next step.
+            let end_clamped = end as i64;
             let mut pg = start;
             while (pg as f64) <= end && (out.len() as f64) < cap_f {
                 out.insert(pg as usize);
-                pg += 1;
+                if pg >= end_clamped {
+                    break;
+                }
+                pg = pg.saturating_add(1);
             }
         } else if let Some(pg) = js_parse_int(p) {
             if pg >= 1 && (out.len() as f64) < cap_f {
@@ -897,8 +948,19 @@ fn is_prose_column(halves: &[Vec<Glyph>]) -> bool {
     median >= 15 && (lowercase as f64) >= (words.len() as f64) / 2.0
 }
 
+/// Recursion ceiling for `split_columns`: past this depth the lines are
+/// returned unsplit instead of recursing (and re-scanning gaps) forever.
+const MAX_SPLIT_DEPTH: usize = 32;
+
 /// TS `splitColumns` (pdf-markdown.ts:129-155).
 fn split_columns(lines: Vec<Vec<Glyph>>) -> Vec<Vec<Glyph>> {
+    split_columns_at(lines, 0)
+}
+
+fn split_columns_at(lines: Vec<Vec<Glyph>>, depth: usize) -> Vec<Vec<Glyph>> {
+    if depth >= MAX_SPLIT_DEPTH {
+        return lines;
+    }
     let mut gaps: Vec<Gap> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         for mut gap in gaps_in(line) {
@@ -976,7 +1038,7 @@ fn split_columns(lines: Vec<Vec<Glyph>>) -> Vec<Vec<Glyph>> {
                 out.push(l.clone());
             }
         }
-        return split_columns(out);
+        return split_columns_at(out, depth.saturating_add(1));
     }
     lines
 }
@@ -1417,5 +1479,26 @@ mod tests {
 
         let err = source.render_page(9).unwrap_err();
         assert_eq!(err, "PDF page 9 does not exist");
+    }
+
+    #[test]
+    fn spec_numbers_huge_range_is_capped_and_i64_max_does_not_overflow() {
+        let capped = spec_numbers("1-999999999", None);
+        assert_eq!(capped.len(), MAX_SPEC_PAGES);
+        assert_eq!(capped.first(), Some(&1));
+        assert_eq!(capped.last(), Some(&MAX_SPEC_PAGES));
+
+        // `pg += 1` at i64::MAX must saturate/break, never wrap or panic.
+        assert_eq!(
+            spec_numbers("9223372036854775807-9223372036854775807", None),
+            vec![i64::MAX as usize]
+        );
+        assert_eq!(
+            spec_numbers("9223372036854775807-9223372036854775807", Some(6)),
+            vec![i64::MAX as usize]
+        );
+
+        // The TS "all" quirk survives the finite None cap (see MAX_SPEC_PAGES).
+        assert!(spec_numbers("all", None).is_empty());
     }
 }

@@ -223,6 +223,7 @@ pub(crate) fn is_job_live(app: &App, job_id: &str) -> bool {
     app.inner.job_runs.lock().unwrap().contains_key(job_id)
 }
 
+#[allow(dead_code)]
 pub(crate) fn any_live_job_for_chat(app: &App, chat_id: &str) -> bool {
     let runs = app.inner.job_runs.lock().unwrap();
     runs.keys().any(|job_id| {
@@ -809,6 +810,12 @@ fn lexical_abs(p: &Path) -> PathBuf {
 
 /// TS `scopedPath` (pdf-read.ts:49-54): the resolved path must live
 /// INSIDE the job's pdf dir (strictly: the dir itself fails the prefix).
+/// The lexical check alone is symlink-blind, so both paths are also
+/// canonicalized (the `canonical_or_parent` law of
+/// `resolve_source_path`) and the canonical candidate must stay
+/// inside the canonical root — a symlink inside the download dir
+/// cannot escape it. The lexical resolved path is returned (the
+/// canonical form is only the containment proof).
 fn scoped_pdf_path(dir: &Path, file_path: &str) -> Option<PathBuf> {
     let root = lexical_abs(dir);
     let joined = if Path::new(file_path).is_absolute() {
@@ -818,7 +825,12 @@ fn scoped_pdf_path(dir: &Path, file_path: &str) -> Option<PathBuf> {
     };
     let resolved = lexical_abs(&joined);
     let root_prefix = format!("{}/", root.to_string_lossy().trim_end_matches('/'));
-    if resolved.to_string_lossy().starts_with(&root_prefix) {
+    if !resolved.to_string_lossy().starts_with(&root_prefix) {
+        return None;
+    }
+    let canonical_root = canonical_or_parent(&root);
+    let canonical_candidate = canonical_or_parent(&resolved);
+    if canonical_candidate != canonical_root && canonical_candidate.starts_with(&canonical_root) {
         Some(resolved)
     } else {
         None
@@ -1596,6 +1608,11 @@ fn probe_readable_pdf(path: &Path) -> Result<(), String> {
     if meta.len() == 0 {
         return Err("file is empty".to_string());
     }
+    // The 64 MiB figure cap (`load_pdf_figure_source`): probe/parse
+    // must never be handed an unbounded file to read into memory.
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err("file exceeds the 64 MiB size limit".to_string());
+    }
     lh_media::probe_pdf(path).map(|_| ())
 }
 
@@ -1704,7 +1721,13 @@ fn execute_pdf_call(
             activity(format!("pdf_extract: {spec}"));
             match lh_media::pdf_extract(pdf_path, &spec) {
                 Ok(text) => {
-                    for p in lh_media::spec_numbers(&spec, None) {
+                    // Finite cap so `all` (and ranges past the end)
+                    // record the pages actually read instead of the
+                    // empty `None`-cap quirk result.
+                    let page_cap = lh_media::pdf_info(pdf_path)
+                        .ok()
+                        .map(|info| info.page_count);
+                    for p in lh_media::spec_numbers(&spec, page_cap) {
                         consulted.insert(p);
                         read.insert(p);
                     }
@@ -1719,7 +1742,10 @@ fn execute_pdf_call(
                 .filter(|v| !v.is_null())
                 .map(js_string)
                 .unwrap_or_default();
-            let context_lines = num_or(args.get("context_lines"), 3.0);
+            // `reader_pdf_search` bounds context_lines to 0..=8; clamp
+            // here too — this dispatch is reachable without the decl
+            // schema in front of it.
+            let context_lines = num_or(args.get("context_lines"), 3.0).clamp(0.0, 8.0);
             let literal = args
                 .get("literal")
                 .and_then(Value::as_bool)
@@ -2116,6 +2142,7 @@ fn visual_activity(app: &App, job_id: &str, line: String) {
 /// it through lh-browser discovery (no Electron helper exists here,
 /// so the wording is lh-browser's `UNAVAILABLE_MESSAGE`, the same
 /// deviation V2 recorded for demo).
+#[cfg(test)]
 fn visual_unavailable_reason(browser_found: bool) -> Option<String> {
     if browser_found {
         None
@@ -2680,7 +2707,10 @@ async fn run_visual_maker_driver(
     let job_id = job.id().to_string();
     // parity: visual-maker.ts:211-214 — the unavailable pre-check,
     // before the first model call (the runner's prep has already run).
-    if let Some(reason) = visual_unavailable_reason(lh_browser::find_browser_exe().is_some()) {
+    // Routed through `demo_verifier_seam()` (production default is
+    // `SystemChromeVerifier`, which checks `find_browser_exe()`), so
+    // integration tests stay hermetic on headless CI/Codespaces.
+    if let Some(reason) = app.demo_verifier_seam().unavailable_reason() {
         return Ok((
             json!({"svg": "", "notes": format!("FAILED: {reason}")}),
             learner,

@@ -1341,22 +1341,37 @@ fn read_image_tool_result(
 /// parity: `read.ts:125-142` — `resolveSourcePath` (the shared
 /// jobs/show_image policy resolver), `detectSupportedImageMimeTypeFromFile`
 /// (4100-byte prefix, `mime.mjs:23-33`), then a whole-file
-/// `fs.readFile` — TS imposes NO size cap on this path (the 25 MiB
-/// learner-image cap belongs to show_image/`loadLearnerImage`
-/// only), so none is imposed here either. Decode/resize runs
-/// off-blocking, like the show_image normalize.
+/// `fs.readFile`. Decode/resize runs off-blocking, like the
+/// show_image normalize. Security deviation from TS (which imposes
+/// NO size cap here): a sniffed image over the 25 MiB learner-image
+/// cap is a clean tool error, checked from file metadata BEFORE the
+/// whole-file read — an unbounded read of a multi-GB file would OOM
+/// the server. Non-images still fall through to lh_agent's read.
 async fn execute_read_image(app: &App, model: &ModelSpec, args: &Value) -> Option<ToolResult> {
     let raw_path = args
         .get("path")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())?;
     let absolute = crate::jobs::resolve_source_path(app, raw_path).ok()?;
-    if !std::fs::metadata(&absolute).ok()?.is_file() {
+    let meta = std::fs::metadata(&absolute).ok()?;
+    if !meta.is_file() {
         return None;
     }
     let sniffed = lh_media::sniff_file_prefix(&absolute).ok()??.to_string();
+    if meta.len() > 25 * 1024 * 1024 {
+        return Some(ToolResult::error(
+            "Image exceeds 25 MiB; provide a smaller image".to_string(),
+            Value::Null,
+        ));
+    }
     let policy = submission_policy_for_spec(app, model);
     let joined = tokio::task::spawn_blocking(move || -> Result<ToolResult, String> {
+        // Re-stat inside the blocking read: the file may have grown
+        // since the outer check.
+        let meta = std::fs::metadata(&absolute).map_err(|e| e.to_string())?;
+        if meta.len() > 25 * 1024 * 1024 {
+            return Err("Image exceeds 25 MiB; provide a smaller image".to_string());
+        }
         let bytes = std::fs::read(&absolute).map_err(|e| e.to_string())?;
         Ok(read_image_tool_result(&bytes, &sniffed, &policy))
     })
@@ -1509,6 +1524,17 @@ fn turn_usage_entry(
         steps,
         extra: Default::default(),
     })
+}
+
+/// Whether the settlement usage append may run: only after the
+/// canonical save succeeded and settlement did not fail. A failed save
+/// leaves the first assistant unpersisted, so appending its usage
+/// would reference a message that was never saved; when Pi threw,
+/// `settle_failed` is already set. TS appends usage inside `onFinish`
+/// only after `persistTurn` has landed (`chat-handler.ts:877-898`);
+/// a persist failure takes the `onSettleFailure` path instead.
+fn should_append_turn_usage(settle_failed: bool, save_ok: bool) -> bool {
+    save_ok && !settle_failed
 }
 
 /// Append one usage entry through the store (idempotent per turn
@@ -1846,9 +1872,9 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         // Job toggles from settings (absent = enabled). TS:
         // `filterEnabledTools` over `agent.tools` (pending.ts:106-114);
         // `Settings::tool_enabled` is the same law (only explicit
-        // `false` disables). Decls for these tools remain hidden this
-        // wave (`NOT_YET_EXECUTABLE`), so the dispatch intercept is
-        // test/recovery-reached only.
+        // `false` disables). These job decls are sent (decls.rs
+        // `NOT_YET_EXECUTABLE` hides only the graph tools), so the
+        // dispatch intercept is production-reached (deviation D6).
         research: settings.tool_enabled("research"),
         demo: settings.tool_enabled("demo"),
         visual: settings.tool_enabled("visual"),
@@ -2081,7 +2107,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
     // (chat-handler.ts:884-898): aborted steps were never collected,
     // earlier completed steps still append.
     let mut usage_failed = false;
-    if !settle_failed || !pi_threw {
+    if should_append_turn_usage(settle_failed, save_ok) {
         let steps = std::mem::take(&mut *handler.steps.lock().unwrap());
         if let Some(entry) = turn_usage_entry(
             &turn_usage_id,
@@ -2528,6 +2554,18 @@ mod tests {
         assert_eq!(entry.model, "faux:faux");
         assert_eq!(entry.at, "at");
         assert_eq!(entry.steps.len(), 1);
+    }
+
+    // The append gate: a failed save (settle_failed via save, Pi did
+    // not throw) must not append usage referencing the unpersisted
+    // first assistant; a Pi throw must not append either. Only a
+    // successful settlement appends.
+    #[test]
+    fn usage_append_skipped_on_failed_settlement() {
+        assert!(should_append_turn_usage(false, true));
+        assert!(!should_append_turn_usage(true, false));
+        assert!(!should_append_turn_usage(true, true));
+        assert!(!should_append_turn_usage(false, false));
     }
 
     // Duplicate settlement appends once: the store's per-id

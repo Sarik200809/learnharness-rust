@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::Router;
 use lh_core::chat::ImageSnapshot;
@@ -396,7 +396,7 @@ async fn chats_create_list_get_rename() {
 
     // rename validation (existence first, then the title gate)
     let before = saved(&dir, &id);
-    let (status, _, value) = call_json(
+    let (status, _, _value) = call_json(
         r.clone(),
         request("PUT", "/api/chats/chat_nope", Some(json!({ "title": "" }))),
     )
@@ -2499,6 +2499,37 @@ async fn custom_provider_discover_pins_and_disconnect() {
     assert_eq!(value["baseUrl"], "");
     assert_eq!(value["authMode"], "keyless");
     assert_eq!(value["models"], json!([]));
+}
+
+// A chunked (streaming, no `Content-Length`) body over the 64 KiB
+// bound must refuse 413 cleanly from the bounded collection — not
+// buffer unboundedly, and not fall through to the JSON parse (400).
+#[tokio::test]
+async fn custom_provider_chunked_oversize_body_is_413() {
+    let (app, _dir) = app_with(vec![]).await;
+    let r = browser_router(&app);
+    // Two chunks, each under the limit, 80_000 bytes in total. A
+    // streamed body carries no `Content-Length` header — the
+    // declared-length check cannot see this one.
+    let chunks: Vec<Result<Bytes, std::convert::Infallible>> = vec![
+        Ok(Bytes::from(vec![b'a'; 40_000])),
+        Ok(Bytes::from(vec![b'b'; 40_000])),
+    ];
+    let req = Request::builder()
+        .method("POST")
+        .uri("http://localhost/api/custom-provider")
+        .header("host", "localhost")
+        .header("origin", "http://localhost")
+        .header("content-type", "application/json")
+        .body(Body::from_stream(futures_util::stream::iter(chunks)))
+        .unwrap();
+    assert!(
+        !req.headers().contains_key("content-length"),
+        "chunked-shaped body must not declare a length"
+    );
+    let (status, _, value) = call_json(r, req).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{value}");
+    assert_eq!(value, json!({ "error": "Configuration body exceeds 64 KiB." }));
 }
 
 // parity: app/api/claude-code/route.ts + src/server/claude-code.ts

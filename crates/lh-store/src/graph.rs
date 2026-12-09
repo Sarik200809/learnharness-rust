@@ -18,6 +18,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use lh_core::chat::ExtractionRunUsage;
@@ -31,6 +32,19 @@ use serde_json::{json, Map, Value};
 use crate::atomic::{create_parent, remove_leftover_temps, write_text_atomic};
 use crate::error::StoreError;
 use crate::json::{parse_ts_json, to_ts_json, to_ts_json_compact};
+
+/// TS runs every graph read-modify-write synchronously on one thread;
+/// this does the same job for Rust threads (the `chats.rs` /
+/// `source_organization.rs` precedent), so separate `GraphStore`
+/// instances for the same data dir still exclude each other. Held
+/// across every write / read-modify-write below; the private
+/// `*_unlocked` helpers assume the caller already holds it (the mutex
+/// is not reentrant, so public wrappers must lock exactly once).
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// One JSONL ledger in the graph directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +89,7 @@ impl GraphStore {
     }
 
     fn purge_legacy_ledgers(&self) {
+        let _guard = lock();
         for legacy in ["edges.jsonl", "events.jsonl"] {
             let file = self.dir.join(legacy);
             if !file.exists() {
@@ -148,11 +163,34 @@ impl GraphStore {
     /// is left untouched. Content is exactly
     /// `JSON.stringify({version: 1}, null, "\t") + "\n"`, written
     /// atomically with the in-place fallback allowed.
+    ///
+    /// Deliberate deviation from the TS lazy stamp: a `format.json`
+    /// that is present but unparseable / unstamped (corrupt JSON, a
+    /// non-integer `version`, a non-object document) is REFUSED with
+    /// [`StoreError::Corrupt`] instead of being silently overwritten
+    /// with v1 — it may be a newer build's stamp this build cannot
+    /// read. Only a genuinely absent file (`NotFound`) is stamped.
     pub fn ensure_format(&self) -> Result<(), StoreError> {
+        let _guard = lock();
+        self.ensure_format_unlocked()
+    }
+
+    /// [`Self::ensure_format`] for callers already holding the write lock.
+    fn ensure_format_unlocked(&self) -> Result<(), StoreError> {
         if self.stamped_version().is_some() {
             return Ok(());
         }
         let file = self.format_file();
+        match fs::symlink_metadata(&file) {
+            Ok(_) => {
+                return Err(StoreError::Corrupt(format!(
+                    "Corrupt or unsupported graph format stamp: {}",
+                    file.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::io(&file, e)),
+        }
         create_parent(&file).map_err(|e| StoreError::io(&file, e))?;
         let body = format!("{}\n", to_ts_json(&json!({"version": 1})));
         write_text_atomic(&file, &body, None, true).map_err(|e| StoreError::io(&file, e))
@@ -216,15 +254,26 @@ impl GraphStore {
 
     // ─── JSONL writes ──────────────────────────────────────────────────────
 
-    /// Append one compact JSON line: creates the graph dir, ensures
-    /// the format stamp (no assert — TS `appendLine` parity), appends
-    /// with no fsync. Torn-tail repair (delegated deviation): when the
+    /// Append one compact JSON line: creates the graph dir, asserts
+    /// then ensures the format stamp, appends with no fsync. The
+    /// assert is a deliberate deviation from TS `appendLine` (which
+    /// never asserts): a newer-stamped dir refuses the write instead
+    /// of appending v1 records into data this build does not
+    /// understand. Torn-tail repair (delegated deviation): when the
     /// file is non-empty and does not end in `\n`, a `\n` is appended
-    /// first so the new record never glues onto a torn tail.
+    /// first so the new record never glues onto a torn tail. The
+    /// whole check-and-append runs under the process-wide write lock.
     pub fn append_line(&self, kind: LedgerKind, record: &Value) -> Result<(), StoreError> {
+        let _guard = lock();
+        self.append_line_unlocked(kind, record)
+    }
+
+    /// [`Self::append_line`] for callers already holding the write lock.
+    fn append_line_unlocked(&self, kind: LedgerKind, record: &Value) -> Result<(), StoreError> {
+        self.assert_format()?;
         let file = self.file(kind);
         create_parent(&file).map_err(|e| StoreError::io(&file, e))?;
-        self.ensure_format()?;
+        self.ensure_format_unlocked()?;
         let mut line = String::new();
         if file_needs_newline(&file) {
             line.push('\n');
@@ -273,9 +322,22 @@ impl GraphStore {
     /// semantics). Per file: body = compact lines joined `"\n"` plus a
     /// trailing `"\n"` when non-empty (empty → empty file), atomic
     /// write (no in-place fallback), then leftover temps removed.
-    /// Neither asserts nor ensures the format stamp (TS parity:
-    /// callers have just read, which asserts). TS: `rewriteLedgers`.
+    /// Asserts — but still does not ensure — the format stamp: TS
+    /// `rewriteLedgers` relied on callers having just read (which
+    /// asserts), but a direct call must not rewrite a newer-stamped
+    /// dir either. The whole rewrite runs under the write lock.
+    /// TS: `rewriteLedgers`.
     pub fn rewrite_ledgers(&self, ledgers: &[(LedgerKind, &[Value])]) -> Result<(), StoreError> {
+        let _guard = lock();
+        self.rewrite_ledgers_unlocked(ledgers)
+    }
+
+    /// [`Self::rewrite_ledgers`] for callers already holding the lock.
+    fn rewrite_ledgers_unlocked(
+        &self,
+        ledgers: &[(LedgerKind, &[Value])],
+    ) -> Result<(), StoreError> {
+        self.assert_format()?;
         for (kind, records) in ledgers {
             let file = self.file(*kind);
             create_parent(&file).map_err(|e| StoreError::io(&file, e))?;
@@ -405,13 +467,21 @@ impl GraphStore {
             .collect())
     }
 
-    /// Persist the whole sources map: ensures the stamp, pretty
-    /// tab-indented JSON with no trailing newline, atomic with the
-    /// in-place fallback allowed. TS: `writeSourceMap`.
+    /// Persist the whole sources map: asserts then ensures the stamp,
+    /// pretty tab-indented JSON with no trailing newline, atomic with
+    /// the in-place fallback allowed. TS: `writeSourceMap`.
     pub fn write_source_map(&self, map: &Map<String, Value>) -> Result<(), StoreError> {
+        let _guard = lock();
+        self.write_source_map_unlocked(map)
+    }
+
+    /// [`Self::write_source_map`] for callers already holding the lock
+    /// (the read-modify-write methods below), so they never re-lock.
+    fn write_source_map_unlocked(&self, map: &Map<String, Value>) -> Result<(), StoreError> {
+        self.assert_format()?;
         let file = self.sources_file();
         create_parent(&file).map_err(|e| StoreError::io(&file, e))?;
-        self.ensure_format()?;
+        self.ensure_format_unlocked()?;
         let body = to_ts_json(&Value::Object(map.clone()));
         write_text_atomic(&file, &body, None, true).map_err(|e| StoreError::io(&file, e))
     }
@@ -420,6 +490,7 @@ impl GraphStore {
     /// log when re-importing (an existing record without a log clears
     /// the key, as TS's `undefined` spread does). TS: `upsertSource`.
     pub fn upsert_source(&self, source: &NotesSource) -> Result<(), StoreError> {
+        let _guard = lock();
         let mut map = self.read_source_map()?;
         let mut entry =
             serde_json::to_value(source).map_err(|e| StoreError::Serialize(e.to_string()))?;
@@ -437,7 +508,7 @@ impl GraphStore {
             }
         }
         map.insert(source.id.clone(), entry);
-        self.write_source_map(&map)
+        self.write_source_map_unlocked(&map)
     }
 
     /// Append one usage entry to a source's log, idempotent per
@@ -449,6 +520,7 @@ impl GraphStore {
         id: &str,
         entry: &ExtractionRunUsage,
     ) -> Result<(), StoreError> {
+        let _guard = lock();
         let mut map = self.read_source_map()?;
         let Some(source) = map.get_mut(id) else {
             return Ok(());
@@ -483,7 +555,7 @@ impl GraphStore {
                 }
             }
         }
-        self.write_source_map(&map)
+        self.write_source_map_unlocked(&map)
     }
 
     /// Delete sources by id. An empty id list — or no matching
@@ -494,6 +566,7 @@ impl GraphStore {
         if ids.is_empty() {
             return Ok(0);
         }
+        let _guard = lock();
         let mut map = self.read_source_map()?;
         let mut removed = 0usize;
         for id in ids {
@@ -561,6 +634,7 @@ impl GraphStore {
         positions: &Map<String, Value>,
         updated_at: &str,
     ) -> Result<(), StoreError> {
+        let _guard = lock();
         let file = self.positions_file();
         create_parent(&file).map_err(|e| StoreError::io(&file, e))?;
         let mut root = Map::new();

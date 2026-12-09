@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use lh_browser::fake::FakeVerifier;
 use lh_core::chat::ChatRecord;
 use lh_core::ids::now_iso;
 use lh_core::jobs::{CreateJobInit, JobRecord};
@@ -80,7 +81,9 @@ async fn app_with(
         enable_extraction: true,
         prepare_stages: None,
     };
-    (App::start(config).await.expect("start"), dir, data_dir)
+    let app = App::start(config).await.expect("start");
+    app.set_demo_verifier(Arc::new(FakeVerifier::ok()));
+    (app, dir, data_dir)
 }
 
 fn seed_chat(data_dir: &Path, id: &str) {
