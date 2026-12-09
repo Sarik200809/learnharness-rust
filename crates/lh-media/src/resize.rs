@@ -10,7 +10,7 @@ use image::{DynamicImage, ImageEncoder};
 use crate::exif::{apply_orientation, exif_orientation};
 
 /// TS: `DEFAULT_MAX_BYTES` (`resize-core.mjs:11`) — 4.5 MiB of base64.
-pub const DEFAULT_MAX_BYTES_BASE64: usize = 4_715_520;
+pub const DEFAULT_MAX_BYTES_BASE64: usize = 4_718_592;
 
 /// Caller-supplied resize limits.
 /// TS: `ModelImageResizeOptions` + `DEFAULT_OPTIONS`

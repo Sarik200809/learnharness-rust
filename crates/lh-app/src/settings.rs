@@ -1467,6 +1467,7 @@ mod tests {
             thinking_levels: vec![],
             key_present: true,
             cost: None,
+            input_limits: None,
         }
     }
 

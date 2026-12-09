@@ -1206,6 +1206,7 @@ mod tests {
                 image_output: None,
                 tiers: None,
             }),
+            input_limits: None,
         };
         let catalog = PriceCatalog::from_models(&[glm]);
 

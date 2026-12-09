@@ -23,6 +23,10 @@ use lh_core::chat::{CallUsage, ChatKind, ChatRecord, TurnUsage};
 use lh_core::ids::{new_id, now_iso, now_ms, uuid_v4};
 use lh_core::messages;
 use lh_core::question::QuestionAnswer;
+use lh_core::submission_images::{
+    native_answer_content, user_message_with_images, validate_submission_image, ImageContent,
+    SubmissionImageChannels, SubmissionImagePolicy,
+};
 use lh_pi_client::RunHandler;
 use lh_pi_protocol::*;
 use serde_json::{json, Value};
@@ -75,8 +79,24 @@ pub(crate) async fn create_chat(
 }
 
 pub(crate) async fn send_message(app: &App, chat_id: &str, text: String) -> Result<(), AppError> {
+    send_message_with_images(app, chat_id, text, Vec::new()).await
+}
+
+/// Text input with explicit byte images. TS: the `text` input event
+/// (`input-events.ts:63,242-248`) prepared at admission step 10
+/// (`chat-handler.ts:364-366`, spec 03 §1.3): images are structurally
+/// validated, sniff-checked against their declaration, and resized to
+/// the conversation model's envelope BEFORE anything is appended —
+/// any refusal keeps the input (the chat record is unchanged).
+/// Empty text is allowed iff images are present (TS parse law).
+pub(crate) async fn send_message_with_images(
+    app: &App,
+    chat_id: &str,
+    text: String,
+    images: Vec<ImageContent>,
+) -> Result<(), AppError> {
     let text = text.trim().to_string();
-    if text.is_empty() {
+    if text.is_empty() && images.is_empty() {
         return Err(AppError::Invalid("empty message".into()));
     }
     // Admission prelude (TS chat-handler.ts steps 6+8, spec 03 §1.3):
@@ -85,9 +105,20 @@ pub(crate) async fn send_message(app: &App, chat_id: &str, text: String) -> Resu
     // resolve refuses only; the locked section below re-resolves as
     // before (faux peek never pops a script). Projection: saved +
     // the about-to-append user message (side chats not ported yet).
+    // Image preparation (step 10) rides the peek phase after the model
+    // resolve, so the projection/save/spawn below all carry the exact
+    // processed blocks; the locked section re-checks the captured
+    // policy key before appending (step 12 stale seam).
     let peek = app.load_chat(chat_id)?;
-    resolve_model(app, Some(&peek))?;
-    let msg = messages::user_text(new_id("msg"), &text, now_ms());
+    let spec = resolve_model(app, Some(&peek))?;
+    let policy = submission_policy_for_spec(app, &spec);
+    let prepared_images = prepare_submission_images(&images, &policy)?;
+    let captured_key = policy.policy_key();
+    let msg = if prepared_images.is_empty() {
+        messages::user_text(new_id("msg"), &text, now_ms())
+    } else {
+        user_message_with_images(new_id("msg"), &text, &prepared_images, now_ms())
+    };
     let projected: Vec<Value> = peek
         .messages()
         .iter()
@@ -102,7 +133,13 @@ pub(crate) async fn send_message(app: &App, chat_id: &str, text: String) -> Resu
     claim(app, chat_id)?;
     let prepared = (|| {
         let mut record = app.load_chat(chat_id)?;
-        resolve_model(app, Some(&record))?;
+        let spec = resolve_model(app, Some(&record))?;
+        if !prepared_images.is_empty() {
+            let current = submission_policy_for_spec(app, &spec);
+            if current.policy_key() != captured_key {
+                return Err(AppError::Invalid(ERR_SUBMISSION_STALE.to_string()));
+            }
+        }
         // Typing past an open question dismisses it (keeps the transcript valid
         // for the provider: every tool call needs a result).
         dismiss_open_questions(&mut record);
@@ -133,6 +170,34 @@ pub(crate) async fn answer_question(
     tool_call_id: &str,
     answer: QuestionAnswer,
 ) -> Result<(), AppError> {
+    answer_question_with_images(
+        app,
+        chat_id,
+        tool_call_id,
+        answer,
+        SubmissionImageChannels::default(),
+    )
+    .await
+}
+
+/// Answer a pending question with explicit answer/thinking/
+/// reading-thinking image channels. TS: the `answer` input event's
+/// `answer.images` (`input-events.ts:64,256-260`), prepared as
+/// channels at admission (`chat-handler.ts:367-369`) and persisted as
+/// labelled toolResult content blocks (`native-messages.ts:217-224`).
+/// Refusals append nothing (input kept). Occurrence binding is the
+/// direct-API open-call check below; the input-events occurrence law
+/// belongs to the future lh-http parser.
+pub(crate) async fn answer_question_with_images(
+    app: &App,
+    chat_id: &str,
+    tool_call_id: &str,
+    answer: QuestionAnswer,
+    images: SubmissionImageChannels,
+) -> Result<(), AppError> {
+    let has_images = !images.is_empty();
+    let mut prepared_channels = SubmissionImageChannels::default();
+    let mut captured_key: Option<String> = None;
     // Admission prelude (TS steps 2/6/8): peek-load → answer-target
     // check → model refusal → COMPACTION GATE, before the chat_lock.
     // The synthesized answer result is computed pre-gate for the
@@ -146,9 +211,15 @@ pub(crate) async fn answer_question(
         let Some(peek_call) = peek_call else {
             return Err(AppError::Invalid("that question is no longer open".into()));
         };
-        resolve_model(app, Some(&peek))?;
+        let spec = resolve_model(app, Some(&peek))?;
+        if has_images {
+            let policy = submission_policy_for_spec(app, &spec);
+            prepared_channels = prepare_submission_image_channels(&images, &policy)?;
+            captured_key = Some(policy.policy_key());
+        }
         let mut result = lh_agent::answer_tool_result(&peek_call, &answer, &now_iso(), now_ms());
         stamp_id(&mut result);
+        apply_answer_images(&mut result, &prepared_channels);
         let mut projected = peek.messages().to_vec();
         projected.push(result);
         if let Some(deps) = crate::compaction::build_compaction_deps(app, chat_id, Some(projected))
@@ -168,8 +239,16 @@ pub(crate) async fn answer_question(
         .find(|c| c.get("id").and_then(Value::as_str) == Some(tool_call_id))
         .cloned()
         .ok_or_else(|| AppError::Invalid("that question is no longer open".into()))?;
+    if let Some(key) = &captured_key {
+        let spec = resolve_model(app, Some(&record))?;
+        let current = submission_policy_for_spec(app, &spec);
+        if &current.policy_key() != key {
+            return Err(AppError::Invalid(ERR_SUBMISSION_STALE.to_string()));
+        }
+    }
     let mut result = lh_agent::answer_tool_result(&call, &answer, &now_iso(), now_ms());
     stamp_id(&mut result);
+    apply_answer_images(&mut result, &prepared_channels);
     record.messages_mut().push(result);
     record.touch(now_iso());
     save(app, &record)?;
@@ -378,6 +457,189 @@ fn dismiss_open_questions(record: &mut ChatRecord) {
         );
         stamp_id(&mut r);
         record.messages_mut().push(r);
+    }
+}
+
+// ─── submission image admission ───────────────────────────────────────────
+// parity: learnharness/src/server/submission-images.ts:20-55
+// (`prepareSubmissionImages`), spec 03 §1.3 step 10. Every refusal is
+// an `AppError::Invalid` carrying the TS `ChatInputError` message
+// verbatim (Rust's 400 analogue) and appends nothing — the caller's
+// input is kept exactly as TS keeps it.
+
+const ERR_MODEL_NO_IMAGES: &str =
+    "The selected model does not support images. Your input has been kept.";
+const ERR_IMAGE_BYTES_MISMATCH: &str = "Submitted image bytes do not match their declared format";
+const ERR_IMAGE_PREPARE: &str = "Could not prepare the submitted image. Your input has been kept.";
+/// TS step-12 stale seam (`submission-stale`, spec 03 §1.3): the
+/// captured policy no longer matches the resolved model at append time.
+const ERR_SUBMISSION_STALE: &str =
+    "The submission target or selected model changed. Your input has been kept.";
+
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+/// The admission policy for one resolved conversation spec. TS captures
+/// it from the dispatched engine (`submissionImagePolicyKey`,
+/// submission-images.ts:12-16); Rust reads the same fields from the
+/// startup catalog cache (`PriceCatalog::model_info`, the retained
+/// `ModelInfo` map) keyed `provider:id`.
+///
+/// Supports-image derivation mirrors the engine sidecar-side resolves:
+/// - faux: pi-ai's faux model input is `["text", "image"]` by default.
+/// - custom endpoint: owners authorize image attempts independently of
+///   discovery metadata (TS `permitImages`, agent/models.ts:223-226).
+/// - catalog hit: `input` contains `"image"`, resize envelope from
+///   `inputLimits.images.resize`.
+/// - catalog miss (non-faux/non-custom): fail open with TS resize
+///   defaults. DEVIATION (to log): TS resolves the engine synchronously
+///   from the live Pi catalog and would 503 an unknown model before
+///   image prep; the Rust catalog is an async startup fetch, so a miss
+///   here usually means "not landed yet", not "unknown model". The
+///   provider still rejects genuinely unsupported image content at run
+///   time, and the input is already persisted (kept) either way.
+fn submission_policy_for_spec(app: &App, spec: &ModelSpec) -> SubmissionImagePolicy {
+    let key = format!("{}:{}", spec.provider, spec.id);
+    let info = app.price_catalog().model_info(&key).cloned();
+    submission_policy_from(spec, info.as_ref())
+}
+
+fn submission_policy_from(spec: &ModelSpec, info: Option<&ModelInfo>) -> SubmissionImagePolicy {
+    let resize = info
+        .and_then(|m| m.input_limits.as_ref())
+        .and_then(|l| l.images.as_ref())
+        .and_then(|i| i.resize.as_ref());
+    let supports_image =
+        if spec.provider == "faux" || spec.provider == "custom" || spec.custom_provider.is_some() {
+            true
+        } else {
+            match info {
+                Some(m) => m.input.iter().any(|i| i == "image"),
+                None => true,
+            }
+        };
+    SubmissionImagePolicy {
+        provider: spec.provider.clone(),
+        id: spec.id.clone(),
+        supports_image,
+        max_width: resize.and_then(|r| r.max_width),
+        max_height: resize.and_then(|r| r.max_height),
+        max_bytes: resize.and_then(|r| r.max_bytes),
+        jpeg_quality: resize.and_then(|r| r.jpeg_quality),
+    }
+}
+
+/// TS `prepareSubmissionImages` (submission-images.ts:20-55), sync form
+/// (lh-media's process envelope is synchronous): structural validation
+/// → model-image support → byte capture with declared-format sniff →
+/// process to the model envelope. Processor hints are dropped (TS:
+/// only normalized image blocks become accepted content, :47-49).
+pub(crate) fn prepare_submission_images(
+    images: &[ImageContent],
+    policy: &SubmissionImagePolicy,
+) -> Result<Vec<ImageContent>, AppError> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Structural law first (TS validates before the support check):
+    // typed Rust values re-run the plugin-submissions validation so a
+    // hand-built block cannot bypass it.
+    let mut validated: Vec<ImageContent> = Vec::with_capacity(images.len());
+    for image in images {
+        validated
+            .push(validate_submission_image(&image.to_value()).map_err(|e| AppError::Invalid(e))?);
+    }
+    if !policy.supports_image {
+        return Err(AppError::Invalid(ERR_MODEL_NO_IMAGES.to_string()));
+    }
+    // Capture bytes + sniff before processing (TS :32-41). The file-tool
+    // sniffer excludes animated PNG; submission PNGs may still decode,
+    // so a bare PNG signature is accepted as png when sniffing declines
+    // (:37 — the APNG exception).
+    let mut captured: Vec<(Vec<u8>, String)> = Vec::with_capacity(validated.len());
+    for image in &validated {
+        let bytes = lh_media::b64_decode(&image.data);
+        let detected = bytes.as_deref().and_then(|b| {
+            lh_media::sniff_mime(b).map(str::to_string).or_else(|| {
+                b.starts_with(&PNG_SIGNATURE)
+                    .then(|| "image/png".to_string())
+            })
+        });
+        let mismatch = match (&bytes, &detected) {
+            (Some(b), Some(d)) => {
+                b.is_empty() || lh_media::b64_encode(b) != image.data || d != &image.mime_type
+            }
+            _ => true,
+        };
+        if mismatch {
+            return Err(AppError::Invalid(ERR_IMAGE_BYTES_MISMATCH.to_string()));
+        }
+        captured.push((bytes.expect("checked above"), image.mime_type.clone()));
+    }
+    let envelope = lh_media::ResizeEnvelope {
+        max_width: policy.effective_max_width(),
+        max_height: policy.effective_max_height(),
+        max_bytes_base64: usize::try_from(policy.effective_max_bytes_base64())
+            .unwrap_or(usize::MAX),
+        jpeg_quality: policy.effective_jpeg_quality(),
+    };
+    let mut prepared: Vec<ImageContent> = Vec::with_capacity(captured.len());
+    for (bytes, mime_type) in &captured {
+        match lh_media::process_image(bytes, mime_type, &envelope) {
+            lh_media::ProcessedImage::Processed { mime, bytes, .. } => {
+                prepared.push(ImageContent::new(lh_media::b64_encode(&bytes), mime));
+            }
+            lh_media::ProcessedImage::Omitted { .. } => {
+                return Err(AppError::Invalid(ERR_IMAGE_PREPARE.to_string()));
+            }
+        }
+    }
+    Ok(prepared)
+}
+
+/// TS `prepareSubmissionImageChannels` (submission-images.ts:65-81):
+/// every channel is prepared (any refusal aborts all — nothing is
+/// appended by the caller on error).
+pub(crate) fn prepare_submission_image_channels(
+    channels: &SubmissionImageChannels,
+    policy: &SubmissionImagePolicy,
+) -> Result<SubmissionImageChannels, AppError> {
+    Ok(SubmissionImageChannels {
+        answer: prepare_submission_images(&channels.answer, policy)?,
+        thinking: prepare_submission_images(&channels.thinking, policy)?,
+        reading_thinking: prepare_submission_images(&channels.reading_thinking, policy)?,
+    })
+}
+
+/// Shape one answer toolResult with its prepared image channels:
+/// `content` becomes `nativeAnswerContent` (compact text first, then
+/// labelled channel blocks) and `details.images` carries the non-empty
+/// prepared channels (TS `newAnswerResult`, native-messages.ts:260-263
+/// over the prepared input).
+fn apply_answer_images(result: &mut Value, channels: &SubmissionImageChannels) {
+    if channels.is_empty() {
+        return;
+    }
+    let answer_text = result
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    result["content"] = native_answer_content(&answer_text, Some(channels));
+    if let Some(details) = result.get_mut("details").and_then(Value::as_object_mut) {
+        let mut obj = serde_json::Map::new();
+        for (key, channel) in [
+            ("answer", &channels.answer),
+            ("thinking", &channels.thinking),
+            ("readingThinking", &channels.reading_thinking),
+        ] {
+            if !channel.is_empty() {
+                obj.insert(
+                    key.to_string(),
+                    Value::Array(channel.iter().map(ImageContent::to_value).collect()),
+                );
+            }
+        }
+        details.insert("images".to_string(), Value::Object(obj));
     }
 }
 
@@ -1419,6 +1681,248 @@ mod tests {
 
     fn message_end(message: Value) -> Value {
         json!({"type": "message_end", "message": message})
+    }
+
+    // ─── submission image admission (E2) ──────────────────────────────
+    // parity: learnharness/src/server/submission-images.ts:20-55,
+    // tests/native-input-images.test.ts — spec 03 §1.3 step 10.
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        use std::io::Cursor;
+        let img = image::DynamicImage::ImageRgba8(image::ImageBuffer::from_pixel(
+            width,
+            height,
+            image::Rgba([0x33, 0xaa, 0xdd, 255]),
+        ));
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc ^ 0xFFFF_FFFF
+    }
+
+    /// A valid PNG with an `acTL` chunk inserted after IHDR: sniffing
+    /// declines it (animated), exactly the submission-images.ts:37 case.
+    fn apng_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut png = png_bytes(width, height);
+        let mut chunk: Vec<u8> = Vec::new();
+        chunk.extend_from_slice(&8u32.to_be_bytes()); // acTL data length
+        chunk.extend_from_slice(b"acTL");
+        chunk.extend_from_slice(&1u32.to_be_bytes()); // numFrames
+        chunk.extend_from_slice(&0u32.to_be_bytes()); // numPlays
+        let crc = crc32(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        // 8-byte signature + 25-byte IHDR chunk.
+        png.splice(33..33, chunk);
+        png
+    }
+
+    fn image_of(bytes: &[u8], mime_type: &str) -> ImageContent {
+        ImageContent::new(lh_media::b64_encode(bytes), mime_type)
+    }
+
+    fn vision_policy() -> SubmissionImagePolicy {
+        SubmissionImagePolicy::new("test", "vision", true)
+    }
+
+    // parity: submission-images.ts:28 — text-only model refuses, input kept.
+    #[test]
+    fn prepare_refuses_images_for_text_only_model() {
+        let policy = SubmissionImagePolicy::new("test", "text-only", false);
+        let err = prepare_submission_images(&[image_of(&png_bytes(4, 4), "image/png")], &policy)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "The selected model does not support images. Your input has been kept."
+        );
+        // Structural validation still runs first (TS order, :25-28):
+        // a BMP block refuses structurally even for a text-only model.
+        let bmp = ImageContent::new("Qk0=", "image/bmp");
+        let err = prepare_submission_images(&[bmp], &policy).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Submission images require PNG, JPEG, WebP or GIF native base64 image blocks"
+        );
+    }
+
+    // parity: submission-images.ts:38-39 — sniffed type must equal the
+    // declared type; canonical-padding-bits law (plugin-submissions.ts:104).
+    #[test]
+    fn prepare_rejects_sniff_mismatch_and_non_canonical_base64() {
+        let policy = vision_policy();
+        // PNG bytes declared JPEG.
+        let err = prepare_submission_images(&[image_of(&png_bytes(4, 4), "image/jpeg")], &policy)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Submitted image bytes do not match their declared format"
+        );
+        // "AB==" has non-zero padding bits (structural phase).
+        let bad = ImageContent::new("AB==", "image/png");
+        let err = prepare_submission_images(&[bad], &policy).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Submission image data must be canonical base64"
+        );
+    }
+
+    // parity: submission-images.ts:37 — APNG signature accepted as png
+    // even though the sniffer rejects animated PNG.
+    #[test]
+    fn prepare_accepts_apng_declared_png() {
+        let apng = apng_bytes(4, 4);
+        assert_eq!(lh_media::sniff_mime(&apng), None, "sniffer declines APNG");
+        let prepared = prepare_submission_images(&[image_of(&apng, "image/png")], &vision_policy())
+            .expect("APNG exception admits declared png");
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].mime_type, "image/png");
+    }
+
+    // parity: submission-images.ts:44-52 — already-fit images pass through
+    // byte-identical; undecodable bytes refuse with the kept-input error.
+    #[test]
+    fn prepare_passes_already_fit_bytes_through_and_refuses_undecodable() {
+        let raw = png_bytes(4, 4);
+        let prepared =
+            prepare_submission_images(&[image_of(&raw, "image/png")], &vision_policy()).unwrap();
+        assert_eq!(prepared[0].data, lh_media::b64_encode(&raw));
+        assert_eq!(prepared[0].mime_type, "image/png");
+
+        // Signature-only PNG (the native-input-images fixture data):
+        // sniff exception passes, the processor cannot decode it.
+        let sig_only = ImageContent::new("iVBORw0KGgo=", "image/png");
+        let err = prepare_submission_images(&[sig_only], &vision_policy()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Could not prepare the submitted image. Your input has been kept."
+        );
+    }
+
+    // parity: submission-images.ts:31,45 — the model resize envelope
+    // shrinks oversize images (TS tests use a 2x2/2048 envelope).
+    #[test]
+    fn prepare_resizes_to_model_envelope() {
+        let mut policy = vision_policy();
+        policy.max_width = Some(2);
+        policy.max_height = Some(2);
+        policy.max_bytes = Some(2048);
+        let prepared =
+            prepare_submission_images(&[image_of(&png_bytes(24, 16), "image/png")], &policy)
+                .unwrap();
+        let bytes = lh_media::b64_decode(&prepared[0].data).unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert!(decoded.width() <= 2 && decoded.height() <= 2, "{decoded:?}");
+    }
+
+    // parity: submission-images.ts:12-16 policy derivation — catalog
+    // input/inputLimits, faux + custom engine overrides (models.ts:225).
+    #[test]
+    fn submission_policy_derives_from_catalog_and_engine_overrides() {
+        let spec = |provider: &str, id: &str| ModelSpec {
+            provider: provider.to_string(),
+            id: id.to_string(),
+            thinking_level: None,
+            faux: None,
+            custom_provider: None,
+        };
+        let info = |input: &[&str], resize: Option<ModelImageResize>| ModelInfo {
+            provider: "openrouter".into(),
+            id: "m1".into(),
+            name: None,
+            api: None,
+            reasoning: false,
+            input: input.iter().map(|s| s.to_string()).collect(),
+            context_window: None,
+            max_tokens: None,
+            thinking_levels: vec![],
+            key_present: false,
+            cost: None,
+            input_limits: resize.map(|r| ModelInputLimits {
+                images: Some(ModelImageLimits { resize: Some(r) }),
+            }),
+        };
+        // Text-only catalog model: refuses.
+        let p = submission_policy_from(&spec("openrouter", "m1"), Some(&info(&["text"], None)));
+        assert!(!p.supports_image);
+        assert_eq!(
+            p.policy_key(),
+            r#"["openrouter","m1",false,null,null,null,null]"#
+        );
+        // Vision catalog model with an envelope.
+        let p = submission_policy_from(
+            &spec("openrouter", "m1"),
+            Some(&info(
+                &["text", "image"],
+                Some(ModelImageResize {
+                    max_width: Some(1600),
+                    max_height: Some(1700),
+                    max_bytes: Some(2_000_000),
+                    jpeg_quality: Some(85),
+                }),
+            )),
+        );
+        assert!(p.supports_image);
+        assert_eq!(p.effective_max_width(), 1600);
+        assert_eq!(
+            p.policy_key(),
+            r#"["openrouter","m1",true,1600,1700,2000000,85]"#
+        );
+        // Faux engine model: pi-ai faux input includes image.
+        let p = submission_policy_from(&spec("faux", "faux"), None);
+        assert!(p.supports_image);
+        // Custom endpoint: permitImages override (models.ts:225-226).
+        let p = submission_policy_from(&spec("custom", "m1"), Some(&info(&["text"], None)));
+        assert!(p.supports_image);
+        // Catalog miss: fail open with TS defaults (documented deviation).
+        let p = submission_policy_from(&spec("openrouter", "m1"), None);
+        assert!(p.supports_image);
+        assert_eq!(p.effective_max_bytes_base64(), 4_718_592);
+    }
+
+    // parity: native-messages.ts:217-224 — labelled channel blocks +
+    // details.images with empty channels omitted.
+    #[test]
+    fn apply_answer_images_shapes_tool_result_content() {
+        let mut result = json!({
+            "role": "toolResult",
+            "content": [{"type": "text", "text": "compact"}],
+            "details": {"kind": "ask"}
+        });
+        let img = image_of(&png_bytes(2, 2), "image/png");
+        let channels = SubmissionImageChannels {
+            answer: vec![img.clone()],
+            thinking: vec![],
+            reading_thinking: vec![img.clone()],
+        };
+        apply_answer_images(&mut result, &channels);
+        let content = result["content"].as_array().unwrap();
+        let types: Vec<&str> = content
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["text", "text", "image", "text", "image"]);
+        assert_eq!(content[1]["text"], "Answer images:");
+        assert_eq!(content[3]["text"], "Reading thinking images:");
+        let details_images = &result["details"]["images"];
+        assert!(
+            details_images.get("thinking").is_none(),
+            "empty channel omitted"
+        );
+        assert_eq!(details_images["answer"][0]["mimeType"], "image/png");
     }
 
     // parity: chat-handler.ts:642-652 collector mapping — cacheWrite1h

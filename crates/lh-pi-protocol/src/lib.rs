@@ -265,6 +265,49 @@ pub struct ModelInfo {
     /// Absent when the sidecar omits it (older sidecars).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<ModelCost>,
+    /// Pi `model.inputLimits` verbatim (the image-resize envelope the
+    /// submission admission reads). Absent when the sidecar omits it
+    /// (older sidecars, models without limits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ModelInputLimits>,
+}
+
+/// Pi `Model.inputLimits` (images leg): TS reads
+/// `model.inputLimits?.images?.resize` for submission admission
+/// (`server/submission-images.ts:13,31`). Fields are optional at every
+/// level — Pi models may carry partial limits, and unknown sibling
+/// fields (`maxRequestBytes`, `maxPerMessage`, …) are ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInputLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<ModelImageLimits>,
+}
+
+/// The `images` leg of `inputLimits`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelImageLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize: Option<ModelImageResize>,
+}
+
+/// `inputLimits.images.resize`: the model image envelope. TS:
+/// `ModelImageResizeOptions` (`agent/image-processing/types.ts`) —
+/// `maxWidth`/`maxHeight`/`maxBytes`/`jpegQuality`, each optional and
+/// filled from the resize-core defaults when absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelImageResize {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+    /// Base64 payload cap (TS `maxBytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jpeg_quality: Option<u8>,
 }
 
 /// Pi `Model.cost` rates (USD per 1M tokens), mirrored field-for-field
@@ -459,6 +502,59 @@ mod tests {
         let bare: ModelInfo =
             serde_json::from_str(r#"{"provider":"x","id":"y","keyPresent":false}"#).unwrap();
         assert_eq!(bare.cost, None);
+    }
+
+    // parity: learnharness/src/server/submission-images.ts:13,31 — the
+    // resize envelope rides models.list verbatim; absent stays absent,
+    // unknown sibling fields (maxRequestBytes, maxPerMessage) are ignored.
+    #[test]
+    fn model_info_input_limits_round_trips_pi_shape() {
+        let info: ModelInfo = serde_json::from_str(
+            r#"{"provider":"openrouter","id":"m1","input":["text","image"],"inputLimits":{"maxRequestBytes":20000000,"images":{"maxPerRequest":10,"resize":{"maxWidth":1600,"maxHeight":1700,"maxBytes":2000000,"jpegQuality":85}}}}"#,
+        )
+        .unwrap();
+        let resize = info
+            .input_limits
+            .as_ref()
+            .and_then(|l| l.images.as_ref())
+            .and_then(|i| i.resize.as_ref())
+            .expect("resize envelope");
+        assert_eq!(resize.max_width, Some(1600));
+        assert_eq!(resize.max_height, Some(1700));
+        assert_eq!(resize.max_bytes, Some(2_000_000));
+        assert_eq!(resize.jpeg_quality, Some(85));
+        let v = serde_json::to_value(&info).unwrap();
+        assert_eq!(v["inputLimits"]["images"]["resize"]["maxWidth"], 1600);
+        assert_eq!(v["inputLimits"]["images"]["resize"]["jpegQuality"], 85);
+
+        // Partial envelopes: jpegQuality (and whole legs) may be absent.
+        let partial: ModelInfo = serde_json::from_str(
+            r#"{"provider":"x","id":"y","inputLimits":{"images":{"resize":{"maxWidth":20}}}}"#,
+        )
+        .unwrap();
+        let resize = partial
+            .input_limits
+            .clone()
+            .unwrap()
+            .images
+            .unwrap()
+            .resize
+            .unwrap();
+        assert_eq!(resize.max_width, Some(20));
+        assert_eq!(resize.jpeg_quality, None);
+        let v = serde_json::to_value(&partial).unwrap();
+        assert!(v["inputLimits"]["images"]["resize"]
+            .get("jpegQuality")
+            .is_none());
+
+        // Older payloads without inputLimits read None and omit the key.
+        let bare: ModelInfo =
+            serde_json::from_str(r#"{"provider":"x","id":"y","keyPresent":false}"#).unwrap();
+        assert_eq!(bare.input_limits, None);
+        assert!(serde_json::to_value(&bare)
+            .unwrap()
+            .get("inputLimits")
+            .is_none());
     }
 
     // parity: learnharness/src/server/custom-provider.ts:36-111 — the custom

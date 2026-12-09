@@ -4099,6 +4099,7 @@ dependencies = [
  "lh-core",
  "rand 0.9.5",
  "ryu-js",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

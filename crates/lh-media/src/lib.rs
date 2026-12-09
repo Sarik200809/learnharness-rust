@@ -7,6 +7,7 @@
 //! - `src/agent/tools/learner-image-dimensions.ts`
 //! - `src/agent/image-processing/exif-orientation.mjs`
 //! - `src/agent/image-processing/resize-core.mjs` / `convert.mjs`
+//! - `src/agent/image-processing/index.ts` (`processImage` envelope + hints)
 //! - `src/agent/subagents/headless.ts` (`providerSafePng`)
 
 pub mod dimensions;
@@ -14,6 +15,7 @@ pub mod exif;
 pub mod mime;
 pub mod pdf;
 pub mod png;
+pub mod process;
 pub mod resize;
 
 pub use dimensions::{
@@ -29,6 +31,10 @@ pub use pdf::{
     MAX_PDF_CANVAS_PIXELS, MAX_PDF_CANVAS_SIDE, MAX_PDF_FIGURE_BYTES, PDF_FIGURE_SIZE_ERROR,
 };
 pub use png::provider_safe_png;
+pub use process::{
+    process_image, process_image_with_setting, ProcessedImage, ResizeEnvelope, ResizeSetting,
+    OMITTED_CONVERSION_MESSAGE, OMITTED_RESIZE_MESSAGE,
+};
 pub use resize::{
     b64_decode, b64_encode, convert_to_png, normalize_snapshot, resize_in_process, sha256_hex,
     ResizeOpts, ResizeOutcome, SnapshotImage, DEFAULT_MAX_BYTES_BASE64,

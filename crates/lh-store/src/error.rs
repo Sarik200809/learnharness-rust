@@ -42,6 +42,17 @@ pub enum StoreError {
          The app is older than its data — upgrade the app before touching the knowledge map."
     )]
     GraphFormatVersion(i64),
+    /// TS `parseSourceOrganization` (`src/core/source-organization.ts:72`):
+    /// the one refusal for corrupt, malformed or newer organization data.
+    #[error(
+        "Could not read source organization. Its data is invalid or newer than this app."
+    )]
+    InvalidSourceOrganization,
+    /// A `parseOrganizationAction` / `applyOrganizationAction` refusal
+    /// (`src/core/source-organization.ts:92-135`); the message is the
+    /// exact TS wording, carried verbatim.
+    #[error("{0}")]
+    InvalidSourceOrganizationAction(String),
 }
 
 impl StoreError {

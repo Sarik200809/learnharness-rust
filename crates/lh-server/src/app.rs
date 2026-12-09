@@ -540,6 +540,22 @@ impl App {
         crate::turn::send_message(self, chat_id, text).await
     }
 
+    /// Send learner text with explicit byte images and start a turn.
+    /// Admission validates/sniffs/resizes the images against the
+    /// conversation model before anything is appended (TS
+    /// `prepareSubmissionImages`, spec 03 §1.3 step 10); a refusal
+    /// keeps the input and appends nothing. Internal-API split (the
+    /// `send_message` text-only form delegates here with no images) —
+    /// the unified input-event parsing belongs to a future lh-http.
+    pub async fn send_message_with_images(
+        &self,
+        chat_id: &str,
+        text: String,
+        images: Vec<lh_core::submission_images::ImageContent>,
+    ) -> Result<(), AppError> {
+        crate::turn::send_message_with_images(self, chat_id, text, images).await
+    }
+
     /// Answer a pending question; when no other question is pending, the turn continues.
     pub async fn answer_question(
         &self,
@@ -548,6 +564,21 @@ impl App {
         answer: QuestionAnswer,
     ) -> Result<(), AppError> {
         crate::turn::answer_question(self, chat_id, tool_call_id, answer).await
+    }
+
+    /// Answer a pending question with explicit answer/thinking/
+    /// reading-thinking image channels (prepared at admission; the
+    /// saved toolResult carries labelled channel blocks — TS
+    /// `nativeAnswerContent`). `answer_question` delegates here with
+    /// empty channels.
+    pub async fn answer_question_with_images(
+        &self,
+        chat_id: &str,
+        tool_call_id: &str,
+        answer: QuestionAnswer,
+        images: lh_core::submission_images::SubmissionImageChannels,
+    ) -> Result<(), AppError> {
+        crate::turn::answer_question_with_images(self, chat_id, tool_call_id, answer, images).await
     }
 
     /// Re-run after a failed turn.

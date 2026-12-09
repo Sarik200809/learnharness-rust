@@ -317,6 +317,7 @@ const methods = {
 			thinkingLevels: getSupportedThinkingLevels(model),
 			keyPresent: auth.get(model.provider) ?? false,
 			cost: model.cost,
+			inputLimits: model.inputLimits,
 		}));
 	},
 	async "agent.run"(params) {

@@ -14,6 +14,7 @@ pub mod jobs;
 pub mod json;
 pub mod paths;
 pub mod settings;
+pub mod source_organization;
 pub mod themes;
 
 pub use atomic::write_json_atomic;
@@ -25,4 +26,5 @@ pub use jobs::JobStore;
 pub use json::{parse_ts_json, to_ts_json, to_ts_json_compact};
 pub use paths::Paths;
 pub use settings::SettingsStore;
+pub use source_organization::SourceOrganizationStore;
 pub use themes::ThemeStore;

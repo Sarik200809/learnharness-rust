@@ -1326,6 +1326,7 @@ mod tests {
             thinking_levels: vec![],
             key_present: false,
             cost: Some(gpt5()),
+            input_limits: None,
         };
         let without = ModelInfo {
             id: "free".into(),
