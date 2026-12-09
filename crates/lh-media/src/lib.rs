@@ -17,6 +17,7 @@ pub mod pdf;
 pub mod png;
 pub mod process;
 pub mod resize;
+pub mod svg;
 
 pub use dimensions::{
     check_image_dimensions, MAX_LEARNER_IMAGE_BYTES, MAX_LEARNER_IMAGE_PIXELS,
@@ -38,4 +39,8 @@ pub use process::{
 pub use resize::{
     b64_decode, b64_encode, convert_to_png, normalize_snapshot, resize_in_process, sha256_hex,
     ResizeOpts, ResizeOutcome, SnapshotImage, DEFAULT_MAX_BYTES_BASE64,
+};
+pub use svg::{
+    annotation_placement_problem, embed_learner_image, render_svg, svg_image_source, svg_viewport,
+    RenderSvgOptions, LEARNER_IMAGE_HREF,
 };

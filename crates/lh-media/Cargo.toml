@@ -15,6 +15,14 @@ base64.workspace = true
 pdfium-render = "=0.9.4"
 pdfium-bundled = { version = "0.2", features = ["bundled"] }
 regex.workspace = true
+# SVG rasterization + annotation protocol (svg.rs). Versions pin the
+# resvg/usvg/fontdb/roxmltree already locked transitively (gpui-component
+# via lh-app, usvg 0.49) so the graph keeps a single resvg on weak machines;
+# tiny-skia comes via resvg's re-export. fontdb is usvg 0.49's 0.24 line.
+resvg = "=0.49.0"
+usvg = "=0.49.0"
+fontdb = "=0.24.0"
+roxmltree = "=0.21.2"
 
 [dev-dependencies]
 tempfile.workspace = true

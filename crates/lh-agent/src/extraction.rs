@@ -18,8 +18,7 @@ use serde_json::{json, Map, Value};
 // ─── prompts (verbatim) ─────────────────────────────────────────────────────
 
 /// parity: learnharness/src/agent/subagents/extraction.ts:390-391 — spec 04 §2.7
-pub const SESSION_MESSAGE_ID_RULE: &str =
-    "For each new proposition, copy the message ID of the passage that most directly states or explains it into messageId.";
+pub const SESSION_MESSAGE_ID_RULE: &str = "For each new proposition, copy the message ID of the passage that most directly states or explains it into messageId.";
 
 /// parity: extraction.ts:393-396
 pub const SESSION_PREAMBLE: &str = "You are the extraction stage of a learning application. You read one stretch of a source — a teaching session, rendered as the teacher's prose in reading order — and report what it teaches as findings for the learner's global knowledge graph, building on everything already extracted from this source.";
@@ -81,12 +80,23 @@ pub fn compose_notes_instructions() -> String {
     compose_extraction_instructions(NOTES_PREAMBLE, NOTES_GOAL, NOTES_SELECTION)
 }
 
+/// The identity auditor's system prompt, verbatim (the string is one
+/// template literal in TS; line breaks preserved exactly).
+/// parity: learnharness/src/agent/subagents/extraction.ts:562-585
+/// (`AUDITOR_INSTRUCTIONS`) — spec 04 §2.8
+pub const AUDITOR_INSTRUCTIONS: &str = "You reconcile newly extracted knowledge with existing graph records. The extractor has\nalready read the source and supplied its findings. Your task is to identify useful matches, not verify the source.\n\nREVIEW THE PROVIDED RECORDS:\nYour input already contains five ranked candidates per finding (or fewer when fewer exist). matches associates\nfinding ids with candidateIds; candidates contains each record once. For each finding, decide whether its main\nknowledge point is already represented by one of these records. Link useful paraphrases, compressions and different\nexplanations of that same knowledge point. Otherwise leave the finding new. Shared subject matter alone is not a match.\n\nA record's statement AND its matched aliases are accepted knowledge already in the graph. Use either as evidence\nof what it represents; its name is just a label. If an accepted alias already states the incoming knowledge point,\nrecognize that match rather than reconsidering why the alias was grouped there. You are not redesigning earlier\nnodes or finding the ideal granularity. Make a practical judgment, not a proof of exact logical equivalence.\n\nAfter reviewing the candidates, an unmatched finding can remain new. You do not need to establish that no equivalent\nexists anywhere in the graph. Additional tools are for a specific missing candidate or a named, promising source,\nnot for confirming every negative judgment. A fresh find_candidates search can add alternative wording; nextCursor\ncontinues its fixed query. Once a finding is decided, revisit it only if another lookup actually supplies new evidence.\n\nComplete this task by CALLING the submit_review TOOL with its links argument. A text message, including JSON\nprinted as text, does not submit a review. Each link supplies the finding's id and the existing record's id as linkTo.\nInclude only useful matches to existing records you have seen. Omitted findings become new nodes; use \"links\": []\nwhen none match. Do not restate findings, invent relations, or justify verdicts in the output. The merger retains the\nexisting record's name and statement and adds the incoming wording as an alias with its provenance.";
+
 // ─── tool declarations (TypeBox-shaped schemas, verbatim descriptions) ──────
 // parity: extraction.ts:149-262 — spec 04 §2.7. Key order follows TypeBox's
 // JSON output, as in `decls.rs`.
 
 fn described_string(description: &str) -> Value {
     json!({"type": "string", "description": description})
+}
+
+/// A required non-empty string (`minLength: 1`, tools/graph.ts).
+fn described_nonempty_string(description: &str) -> Value {
+    json!({"type": "string", "minLength": 1, "description": description})
 }
 
 /// `Type.Object` schema: `required` (property order) omitted when empty.
@@ -233,7 +243,9 @@ pub fn submit_review_decl() -> ToolDecl {
         ),
         (
             "linkTo",
-            described_string("The id of the EXISTING graph node this proposition IS — your identity verdict. EQUIVALENCE BIAS (2026-09-27): paraphrases, rewordings, and compressions of the same claim MERGE; only genuinely distinct propositions stay apart."),
+            described_string(
+                "The id of the EXISTING graph node this proposition IS — your identity verdict. EQUIVALENCE BIAS (2026-09-27): paraphrases, rewordings, and compressions of the same claim MERGE; only genuinely distinct propositions stay apart.",
+            ),
             true,
         ),
     ]);
@@ -250,6 +262,85 @@ pub fn submit_review_decl() -> ToolDecl {
         "submit_review",
         "Submit the identity verdicts ONLY (links) — never the propositions themselves.",
         parameters,
+    )
+}
+
+/// The auditor's `find_candidates` declaration (batched ranked lookup).
+/// parity: learnharness/src/agent/tools/graph.ts:123-131, :162-174 — spec 04 §2.8
+pub fn find_candidates_decl() -> ToolDecl {
+    let mut item = object_schema(&[
+        (
+            "id",
+            described_nonempty_string(
+                "An id from the proposed findings. Its name, statement and aliases are searched automatically.",
+            ),
+            true,
+        ),
+        (
+            "hints",
+            json!({
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "description": "Optional alternative words or phrases to add to the search. Plain text, not glob patterns."
+            }),
+            false,
+        ),
+        (
+            "cursor",
+            described_nonempty_string(
+                "Continue a previous query with its nextCursor. Do not supply hints with a cursor; its query is already fixed. Omit cursor to start a new search at its first page.",
+            ),
+            false,
+        ),
+    ]);
+    if let Some(map) = item.as_object_mut() {
+        map.insert("additionalProperties".into(), json!(false));
+    }
+    let mut parameters = object_schema(&[(
+        "propositions",
+        json!({
+            "type": "array",
+            "items": item,
+            "minItems": 1,
+            "description": "Look up only findings needing a specific additional search. Include each id once."
+        }),
+        true,
+    )]);
+    if let Some(map) = parameters.as_object_mut() {
+        map.insert("additionalProperties".into(), json!(false));
+    }
+    decl(
+        "find_candidates",
+        "Find existing proposition candidates for a batch of proposed ids, using their full text and optional hints. Ranks word overlap across names, statements and aliases, not exact phrases or glob patterns. The first page is already in your input. A new search returns five ranked candidates; nextCursor continues that exact query. Each candidate's full statement and relevant matched aliases appear once in candidates; matches lists its ids per finding. An unmatched finding can remain new; a continuation is an option, not a requirement to keep searching. There is no cross-call suppression: repeating a request returns its full page again.",
+        parameters,
+    )
+}
+
+/// The auditor's `list_sessions` declaration (no timestamps — the
+/// auditor variant, deliberately unlike the prober's).
+/// parity: tools/graph.ts:175-188 — spec 04 §2.8
+pub fn auditor_list_sessions_decl() -> ToolDecl {
+    decl(
+        "list_sessions",
+        "List the knowledge graph's birth sessions — every chat or imported-notes file that ever contributed a proposition. Each line: name, kind, proposition count, id. Use the id with list_propositions to see what a session covered.",
+        object_schema(&[]),
+    )
+}
+
+/// The auditor's `list_propositions` declaration (full statement text —
+/// the auditor variant, unlike the prober's names-only view).
+/// parity: tools/graph.ts:36-41 (shared input), :189-206 — spec 04 §2.8
+pub fn auditor_list_propositions_decl() -> ToolDecl {
+    decl(
+        "list_propositions",
+        "List the propositions BORN in one session, with FULL statement text — the content-level view for identity work (deciding whether a new proposition is really one of these).",
+        object_schema(&[(
+            "session",
+            described_nonempty_string(
+                "The session's id exactly as list_sessions reported it (a chat id or a notes source id)",
+            ),
+            true,
+        )]),
     )
 }
 
@@ -330,8 +421,13 @@ pub fn fill_notes_findings(args: &Value) -> Value {
     fill_findings(&out)
 }
 
-/// The auditor fill (identity placeholder for F2c: the links ride through,
-/// malformed entries drop — TS's `fillAudit` is the same identity).
+/// The auditor fill: TS's `fillAudit` is the identity over the
+/// schema-valid `links` (`{ links: raw.links }` — a proposition absent
+/// from `links` creates a new node at the merge; there is no per-entry
+/// default). The submit handler validates the wire shape strictly
+/// (mirroring that schema gate) before this fill runs, so malformed
+/// entries never reach it in-app; defensively here they drop and a
+/// missing `links` reads as `[]`.
 /// parity: extraction.ts:368-372 (`fillAudit`)
 pub fn fill_audit(args: &Value) -> AuditVerdicts {
     let links = args
@@ -350,6 +446,118 @@ pub fn fill_audit(args: &Value) -> AuditVerdicts {
         })
         .unwrap_or_default();
     AuditVerdicts { links }
+}
+
+// ─── JS-exact pretty JSON (the auditor's input rendering) ───────────────────
+
+/// `JSON.stringify(value, null, 2)` semantics: two-space indent, keys in
+/// map (insertion) order, empty containers inline (`{}`/`[]`), strings
+/// escaped exactly as JS (quote/backslash, `\b\f\n\r\t`, other C0
+/// controls as `\u00xx`; everything else — including non-ASCII and
+/// U+2028/U+2029 — raw), numbers plain (integers without a fraction,
+/// `-0` as `0`). The auditor prompt is this rendering of the findings +
+/// initial candidates, so the bytes must match TS's `JSON.stringify`
+/// (`extraction.ts:1153-1165`).
+/// parity: learnharness/src/agent/subagents/extraction.ts:1153-1165
+pub fn json_stringify_pretty(value: &Value) -> String {
+    let mut out = String::new();
+    write_pretty(value, 0, &mut out);
+    out
+}
+
+fn write_pretty(value: &Value, depth: usize, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&js_number(n)),
+        Value::String(s) => write_js_string(s, out),
+        Value::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            let pad = "  ".repeat(depth + 1);
+            let close_pad = "  ".repeat(depth);
+            out.push_str("[\n");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str(&pad);
+                write_pretty(item, depth + 1, out);
+            }
+            out.push('\n');
+            out.push_str(&close_pad);
+            out.push(']');
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            let pad = "  ".repeat(depth + 1);
+            let close_pad = "  ".repeat(depth);
+            out.push_str("{\n");
+            for (i, (key, val)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str(&pad);
+                write_js_string(key, out);
+                out.push_str(": ");
+                write_pretty(val, depth + 1, out);
+            }
+            out.push('\n');
+            out.push_str(&close_pad);
+            out.push('}');
+        }
+    }
+}
+
+fn write_js_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// JS `Number` → string for the values this renderer meets (plain
+/// decimal; integers print without a fraction, `-0` as `0`).
+fn js_number(n: &serde_json::Number) -> String {
+    if let Some(i) = n.as_i64() {
+        return i.to_string();
+    }
+    if let Some(u) = n.as_u64() {
+        return u.to_string();
+    }
+    let f = n.as_f64().unwrap_or(0.0);
+    if f == 0.0 {
+        return "0".to_string();
+    }
+    if f.fract() == 0.0 && f.abs() < 1e21 {
+        return format!("{f:.0}");
+    }
+    let mut s = serde_json::to_string(&Value::Number(n.clone())).unwrap_or_default();
+    if let Some(pos) = s.find('e') {
+        let after = &s[pos + 1..];
+        if after.starts_with(|c: char| c.is_ascii_digit()) {
+            s.insert(pos + 1, '+');
+        }
+    }
+    s
 }
 
 // ─── validators (exact TS problem strings) ──────────────────────────────────
@@ -643,5 +851,85 @@ mod tests {
             review.parameters["properties"]["links"]["items"]["required"],
             json!(["id", "linkTo"])
         );
+    }
+
+    // parity: extraction.ts:562-585 (AUDITOR_INSTRUCTIONS verbatim) +
+    // tools/graph.ts:162-206 (auditor tool decls) — spec 04 §2.8.
+    #[test]
+    fn auditor_instructions_and_graph_tool_decls_are_verbatim() {
+        assert!(AUDITOR_INSTRUCTIONS.starts_with(
+            "You reconcile newly extracted knowledge with existing graph records. The extractor has\n"
+        ));
+        assert!(AUDITOR_INSTRUCTIONS.contains("REVIEW THE PROVIDED RECORDS:"));
+        assert!(AUDITOR_INSTRUCTIONS.contains("CALLING the submit_review TOOL"));
+        assert!(AUDITOR_INSTRUCTIONS
+            .contains("statement AND its matched aliases are accepted knowledge"));
+        assert!(AUDITOR_INSTRUCTIONS
+            .ends_with("adds the incoming wording as an alias with its provenance."));
+        assert!(
+            AUDITOR_INSTRUCTIONS.contains("use \"links\": []\nwhen none match"),
+            "the TS line break inside the links literal is verbatim"
+        );
+
+        let find = find_candidates_decl();
+        assert_eq!(find.name, "find_candidates");
+        assert!(find
+            .description
+            .starts_with("Find existing proposition candidates"));
+        assert!(find
+            .description
+            .ends_with("repeating a request returns its full page again."));
+        assert_eq!(find.parameters["required"], json!(["propositions"]));
+        assert_eq!(find.parameters["additionalProperties"], json!(false));
+        let items = &find.parameters["properties"]["propositions"];
+        assert_eq!(items["minItems"], json!(1));
+        assert_eq!(items["items"]["required"], json!(["id"]));
+        assert_eq!(items["items"]["additionalProperties"], json!(false));
+        assert_eq!(items["items"]["properties"]["id"]["minLength"], json!(1));
+        assert!(items["items"]["properties"]["cursor"].is_object());
+        assert!(items["items"]["properties"]["hints"].is_object());
+
+        let sessions = auditor_list_sessions_decl();
+        assert_eq!(sessions.name, "list_sessions");
+        assert!(sessions
+            .description
+            .starts_with("List the knowledge graph's birth sessions"));
+        let props = auditor_list_propositions_decl();
+        assert_eq!(props.name, "list_propositions");
+        assert!(props.description.contains("FULL statement text"));
+        assert_eq!(props.parameters["required"], json!(["session"]));
+
+        // fillAudit identity over schema-valid links; absent links = all create.
+        let verdicts = fill_audit(&json!({"links": [{"id": "p1", "linkTo": "n_1"}]}));
+        assert_eq!(
+            verdicts.links,
+            vec![IdentityLink {
+                id: "p1".into(),
+                link_to: "n_1".into()
+            }]
+        );
+        assert_eq!(fill_audit(&json!({})).links, Vec::<IdentityLink>::new());
+    }
+
+    // parity: extraction.ts:1153-1165 — JSON.stringify(value, null, 2):
+    // hand-derived expected bytes (unicode raw, control escapes, empty
+    // containers inline, numbers plain).
+    #[test]
+    fn json_stringify_pretty_matches_js_for_a_fixture() {
+        let value = json!({
+            "propositions": [
+                {"id": "p1", "name": "Café — “Bayes”", "statement": "line1\nline2\t\u{1}\u{1f}", "aliases": []}
+            ],
+            "matches": [{"propositionId": "p1", "candidateIds": ["n_1"], "nextCursor": null}],
+            "candidates": [],
+            "meta": {"count": 2, "ratio": 2.5, "whole": 3.0, "flag": true, "empty": {}, "quote": "a\"b\\c"}
+        });
+        let expected = "{\n  \"propositions\": [\n    {\n      \"id\": \"p1\",\n      \"name\": \"Café — “Bayes”\",\n      \"statement\": \"line1\\nline2\\t\\u0001\\u001f\",\n      \"aliases\": []\n    }\n  ],\n  \"matches\": [\n    {\n      \"propositionId\": \"p1\",\n      \"candidateIds\": [\n        \"n_1\"\n      ],\n      \"nextCursor\": null\n    }\n  ],\n  \"candidates\": [],\n  \"meta\": {\n    \"count\": 2,\n    \"ratio\": 2.5,\n    \"whole\": 3,\n    \"flag\": true,\n    \"empty\": {},\n    \"quote\": \"a\\\"b\\\\c\"\n  }\n}";
+        assert_eq!(json_stringify_pretty(&value), expected);
+        // Bare scalars render as JSON.stringify renders them.
+        assert_eq!(json_stringify_pretty(&json!("x")), "\"x\"");
+        assert_eq!(json_stringify_pretty(&json!(-0.0)), "0");
+        assert_eq!(json_stringify_pretty(&json!([])), "[]");
+        assert_eq!(json_stringify_pretty(&json!({})), "{}");
     }
 }

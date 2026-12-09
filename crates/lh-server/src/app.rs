@@ -223,6 +223,11 @@ pub(crate) struct Inner {
     /// The extraction registry: run rows, single-flight claims,
     /// stored errors, the audit gate (TS `__lhExtractionRuns`).
     pub extraction: Arc<crate::extraction::ExtractionRuntime>,
+    /// Extraction auditor override slot. `None` = the runtime's
+    /// production auditor (the real Pi identity loop); `set_auditor`
+    /// replaces it (tests inject blocking doubles to pin the
+    /// audit-gate serialization, abort, and deletion-guard laws).
+    pub extraction_auditor: Mutex<Option<Arc<dyn crate::extraction::Auditor>>>,
 }
 
 /// The LearnHarness service. Clone freely.
@@ -299,6 +304,7 @@ impl App {
                 web_fetch: Mutex::new(None),
                 graph,
                 extraction: Arc::new(crate::extraction::ExtractionRuntime::new()),
+                extraction_auditor: Mutex::new(None),
             }),
         })
     }
@@ -367,6 +373,15 @@ impl App {
     /// `None` restores the production reqwest fetcher.
     pub fn set_web_fetch(&self, fetcher: Option<Arc<dyn crate::search::WebFetch>>) {
         *self.inner.web_fetch.lock().unwrap() = fetcher;
+    }
+
+    /// Inject the extraction auditor, replacing the production Pi
+    /// identity loop (`crate::extraction::PiAuditor`). Tests inject
+    /// blocking doubles; production never calls this. The runtime's
+    /// own auditor stays the fallback when the slot is empty — TS's
+    /// direct `auditor` engine seam (extraction.ts:818).
+    pub fn set_auditor(&self, auditor: Arc<dyn crate::extraction::Auditor>) {
+        *self.inner.extraction_auditor.lock().unwrap() = Some(auditor);
     }
 
     /// The web-fetch seam for one tool call (production reqwest by

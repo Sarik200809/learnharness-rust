@@ -6,11 +6,9 @@
 //! `executeChatBatches` :1269-1366, `startExtraction` :1368-1449) and
 //! `src/server/turn-service.ts:109-139` (trigger). Spec 04 §2.2-§2.12.
 //!
-//! F2b interim seams (recorded for F2c):
-//! - The AUDITOR is a stub trait returning no links (every finding
-//!   creates; usage records the TS default `{model:"unknown",steps:[]}`).
-//!   F2c replaces [`StubAuditor`] with the agentic identity loop.
-//! - The layout SETTLER is a no-op trait (production default
+//! Seams:
+//! - The AUDITOR is the agentic identity loop ([`PiAuditor`]) behind
+//!   the [`Auditor`] trait; [`StubAuditor`] remains as a test double.
 //!   [`NoopLayoutSettler`], called inside the audit lock after the
 //!   merge, where TS runs `settleGraphLayout`). Deviation: graph layout
 //!   does not settle until the d3 port lands in its own batch.
@@ -30,10 +28,11 @@ use async_trait::async_trait;
 use lh_core::chat::{ChatKind, ExtractionRunUsage, ExtractionStageUsage, ExtractionStages};
 use lh_core::coverage::{batch_runs, coverage_of, CoverageEntry, CoverageOf, CoverageSlot};
 use lh_core::graph::{
-    get_graph, merge_findings_plan, mint_prefixed_id, source_digest, EmissionStats, IdentityLink,
-    LedgerOp, SessionFindings,
+    create_proposition_candidate_search, get_graph, merge_findings_plan, mint_prefixed_id,
+    proposition_candidate_batch, source_digest, CandidateProposition, CandidateRequest,
+    EmissionStats, GraphNode, IdentityLink, LedgerOp, PropositionCandidateSearch, SessionFindings,
 };
-use lh_core::ids::{new_id, now_iso, now_ms};
+use lh_core::ids::{new_id, now_iso, now_ms, uuid_v4};
 use lh_pi_client::RunHandler;
 use lh_pi_protocol::{
     AgentRunParams, FinishTurnParams, FinishTurnResult, Hooks, ModelSpec, ToolExecuteParams,
@@ -173,24 +172,68 @@ pub enum RunExtractionError {
     Failed(String),
 }
 
-/// The identity auditor seam. F2b ships [`StubAuditor`] (no links);
-/// F2c replaces it with the agentic loop over the graph tools.
+/// Why an audit ended without verdicts. `Aborted` mirrors TS's
+/// AbortError path (batch uncovered, no stored error, later batches
+/// never minted); `Failed` is an isolated batch failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditorError {
+    Aborted(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for AuditorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuditorError::Aborted(m) | AuditorError::Failed(m) => f.write_str(m),
+        }
+    }
+}
+impl std::error::Error for AuditorError {}
+
+/// The identity auditor seam. Production is [`PiAuditor`] (the agentic
+/// loop over the graph tools); tests inject doubles through
+/// `App::set_auditor` (TS's direct `auditor` engine seam,
+/// `extraction.ts:818`).
 /// TS: `runAuditor` (`extraction.ts:590-615`) + `audit` (`:1132-1179`).
 #[async_trait]
 pub trait Auditor: Send + Sync {
-    async fn audit(&self, findings: &SessionFindings) -> Vec<IdentityLink>;
+    async fn audit(
+        &self,
+        app: &App,
+        job_key: &str,
+        source_id: &str,
+        findings: &SessionFindings,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<IdentityLink>, AuditorError>;
 }
 
-/// Interim auditor: every finding creates a new node (`links: []`).
-/// The recorded auditor usage stays the TS default
-/// `{model:"unknown",steps:[]}` because no step is ever billed.
+/// Test-double auditor: every finding creates a new node (`links: []`),
+/// no steps billed (usage keeps the TS default for the stage).
 pub struct StubAuditor;
 
 #[async_trait]
 impl Auditor for StubAuditor {
-    async fn audit(&self, _findings: &SessionFindings) -> Vec<IdentityLink> {
-        Vec::new()
+    async fn audit(
+        &self,
+        _app: &App,
+        _job_key: &str,
+        _source_id: &str,
+        _findings: &SessionFindings,
+        _cancel: &CancellationToken,
+    ) -> Result<Vec<IdentityLink>, AuditorError> {
+        Ok(Vec::new())
     }
+}
+
+/// The effective auditor for a run: the injected override slot when
+/// set, else the runtime's production default.
+fn effective_auditor(app: &App) -> Arc<dyn Auditor> {
+    app.inner
+        .extraction_auditor
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(|| app.inner.extraction.auditor())
 }
 
 /// The post-merge layout settle seam, called INSIDE the audit lock
@@ -260,7 +303,7 @@ impl ExtractionRuntime {
             last_started_at: Mutex::new(0),
             errors: Mutex::new(VecDeque::new()),
             audit_gate: tokio::sync::Mutex::new(()),
-            auditor: Arc::new(StubAuditor),
+            auditor: Arc::new(PiAuditor),
             settler: Arc::new(NoopLayoutSettler),
         }
     }
@@ -431,15 +474,20 @@ fn record_step(app: &App, key: &str, stage: &str, step: lh_core::chat::CallUsage
     stage_usage.steps.push(step);
 }
 
-/// Stored-error LRU (cap 200; rewriting refreshes position).
-/// parity: extraction.ts:684-710
-fn set_extraction_error(app: &App, chat_id: &str, message: String) {
-    let mut errors = app.inner.extraction.errors.lock().unwrap();
+/// Stored-error LRU insert (cap 200; rewriting refreshes position).
+/// parity: extraction.ts:691-700 (`setExtractionError`: delete, set,
+/// evict oldest past 200).
+fn lru_insert(errors: &mut VecDeque<(String, String)>, chat_id: &str, message: String) {
     errors.retain(|(id, _)| id != chat_id);
     errors.push_back((chat_id.to_string(), message));
     while errors.len() > 200 {
         errors.pop_front();
     }
+}
+
+fn set_extraction_error(app: &App, chat_id: &str, message: String) {
+    let mut errors = app.inner.extraction.errors.lock().unwrap();
+    lru_insert(&mut errors, chat_id, message);
 }
 
 fn clear_extraction_error(app: &App, chat_id: &str) {
@@ -464,45 +512,63 @@ fn get_extraction_error(app: &App, chat_id: &str) -> Option<String> {
 }
 
 /// Classify a failure into the fixed user-facing line. Provider text is
-/// diagnostic input only. parity: extraction.ts:745-775
-/// (`formatExtractionError`, regex order preserved as substring checks).
-fn format_extraction_error(raw: &str) -> String {
+/// diagnostic input only — never part of the returned status.
+/// parity: extraction.ts:745-775 (`formatExtractionError`).
+///
+/// The typed-envelope passthroughs come first (TS checks the typed
+/// errors before touching the message): in Rust the envelopes reach
+/// this pure string seam as their `AdmissionError` Display forms, so
+/// the models-not-configured line and the provider-key-missing tail
+/// (settings.ts:166-187's own matcher) pass through verbatim. Then the
+/// TS regex cascade in TS order — emulated faithfully without a regex
+/// engine: `.?` is one non-line-terminator char, `.*` stays on one
+/// line (JS `.` excludes `\n \r \u2028 \u2029`), matching is
+/// case-insensitive.
+pub fn format_extraction_error(raw: &str) -> String {
+    // Typed-envelope passthrough (extraction.ts:746-748).
+    if raw == "No model configured — set up your models first"
+        || raw == "Claude Code is unavailable. Enable and set it up in Settings → Providers."
+        || raw.ends_with("key is set — add one in Settings → Providers")
+        || raw.ends_with("key is set — add one in Settings → Keys")
+    {
+        return raw.to_string();
+    }
     let lower = raw.to_lowercase();
     let any = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    // /background use (?:is off|disabled)/i
     if any(&["background use is off", "background use disabled"]) {
         return "Extraction requires background use. Enable it for the selected connection in Providers.".into();
     }
+    // /never submitted findings/i — the extractor's own never-submit line.
     if lower.contains("never submitted findings") {
         return "The extractor did not submit findings. Try running extraction again.".into();
     }
+    // /never submitted a review/i — the auditor's never-submit line.
     if lower.contains("never submitted a review") {
         return "The auditor did not submit a review. Try running extraction again.".into();
     }
-    if any(&[
-        "429",
-        "rate limit",
-        "rate-limit",
-        "ratelimit",
-        "quota",
-        "usage limit",
-    ]) {
+    // /(?:429|rate.?limit|quota|usage limit)/i
+    if any(&["429", "quota", "usage limit"]) || dot_join(&lower, "rate", "limit") {
         return "Extraction was rate-limited by the provider. Try again later.".into();
     }
+    // /(?:401|403|unauthorized|forbidden|authentication|invalid.?api.?key|
+    //   expired|permission is missing|authorization could not be refreshed)/i
     if any(&[
         "401",
         "403",
         "unauthorized",
         "forbidden",
         "authentication",
-        "invalid api key",
-        "invalid-api-key",
         "expired",
         "permission is missing",
         "authorization could not be refreshed",
-    ]) {
+    ]) || dot_chain(&lower, &["invalid", "api", "key"])
+    {
         return "Extraction authentication failed. Check your provider credentials in Settings."
             .into();
     }
+    // /(?:timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|
+    //   network|fetch failed)/i
     if any(&[
         "timeout",
         "timed out",
@@ -515,21 +581,74 @@ fn format_extraction_error(raw: &str) -> String {
     ]) {
         return "Extraction failed due to a network or provider timeout. Try again.".into();
     }
-    if any(&[
-        "context length",
-        "context-length",
-        "contextlength",
-        "maximum context",
-        "too many tokens",
-    ]) {
+    // /(?:context.?length|maximum context|too many tokens)/i
+    if any(&["maximum context", "too many tokens"]) || dot_join(&lower, "context", "length") {
         return "Extraction exceeded the model's context limit. Try lowering the extraction chunk size.".into();
     }
-    if (lower.contains("model") && lower.contains("not found"))
-        || any(&["unknown model", "catalog", "unavailable"])
-    {
+    // /(?:model.*not found|unknown model|catalog|unavailable)/i
+    if any(&["unknown model", "catalog", "unavailable"]) || model_not_found_same_line(&lower) {
         return "The selected extraction model is unavailable. Check your model settings.".into();
     }
     "Extraction failed. Check the server logs for details.".into()
+}
+
+/// JS `.`: any char except a line terminator.
+fn is_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// `left.?right` (case-folded haystack): `right` immediately after
+/// `left`, or after exactly one non-line-terminator char.
+fn dot_join(lower: &str, left: &str, right: &str) -> bool {
+    for (idx, _) in lower.match_indices(left) {
+        let rest = &lower[idx + left.len()..];
+        if rest.starts_with(right) {
+            return true;
+        }
+        let mut chars = rest.chars();
+        if let Some(c) = chars.next() {
+            if !is_line_terminator(c) && chars.as_str().starts_with(right) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `a.?b.?c` over the case-folded haystack (the `invalid.?api.?key`
+/// branch): each gap is empty or one non-line-terminator char.
+fn dot_chain(lower: &str, parts: &[&str]) -> bool {
+    fn go(haystack: &str, parts: &[&str]) -> bool {
+        let Some((first, rest_parts)) = parts.split_first() else {
+            return true;
+        };
+        for (idx, _) in haystack.match_indices(first) {
+            let rest = &haystack[idx + first.len()..];
+            if go(rest, rest_parts) {
+                return true;
+            }
+            let mut chars = rest.chars();
+            if let Some(c) = chars.next() {
+                if !is_line_terminator(c) && go(chars.as_str(), rest_parts) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    go(lower, parts)
+}
+
+/// `model.*not found` on one line (JS `.` never crosses a terminator).
+fn model_not_found_same_line(lower: &str) -> bool {
+    for (idx, _) in lower.match_indices("model") {
+        let rest = &lower[idx + "model".len()..];
+        let line_end = rest.find(is_line_terminator).unwrap_or(rest.len());
+        if rest[..line_end].contains("not found") {
+            return true;
+        }
+    }
+    false
 }
 
 // ─── readiness + engine resolution ──────────────────────────────────────────
@@ -909,10 +1028,613 @@ impl RunHandler for ExtractionHandler {
 /// submit tool: `Invalid tool input for tool "submit_findings":\n- {p}`
 /// with details `{tool, problems:[p]}`.
 fn invalid_submit_result(problem: &str) -> ToolResult {
+    invalid_tool_input("submit_findings", problem)
+}
+
+/// The generic `invalidInputResult` shape for any tool of this pipeline.
+fn invalid_tool_input(tool: &str, problem: &str) -> ToolResult {
     ToolResult::error(
-        format!("Invalid tool input for tool \"submit_findings\":\n- {problem}"),
-        json!({"tool": "submit_findings", "problems": [problem]}),
+        format!("Invalid tool input for tool \"{tool}\":\n- {problem}"),
+        json!({"tool": tool, "problems": [problem]}),
     )
+}
+
+// ─── the auditor stage (real agentic identity loop) ─────────────────────────
+
+/// One `find_candidates` request as parsed at the handler seam.
+/// `hints`/`cursor` presence is preserved: TS distinguishes an absent
+/// hints field from a present one (a continuation with hints — even
+/// `[]` — is an error, tools/graph.ts:138).
+struct CandidateLookupInput {
+    id: String,
+    hints: Option<Vec<String>>,
+    cursor: Option<String>,
+}
+
+/// The per-audit candidate session: the BM25 index built ONCE for this
+/// audit (TS builds it lazily on the first lookup — which is the
+/// initial-candidates computation — and never refreshes it), plus the
+/// continuation-token maps. Tokens are memoized per
+/// `[id, hints ?? [], offset]` key, so repeating a request returns the
+/// same `nextCursor`; a continuation binds the token to its exact
+/// `{id, hints, offset}` query for this audit only.
+/// parity: tools/graph.ts:132-160 (`prepareAuditorReview`) +
+/// proposition-candidates.ts:128-169 (batch validation/paging).
+struct AuditorSession {
+    search: PropositionCandidateSearch,
+    propositions: Vec<CandidateProposition>,
+    continuations: HashMap<String, CandidateRequest>,
+    tokens: HashMap<(String, Vec<String>, usize), String>,
+}
+
+impl AuditorSession {
+    fn new(nodes: &[GraphNode], propositions: Vec<CandidateProposition>) -> Self {
+        Self {
+            search: create_proposition_candidate_search(nodes),
+            propositions,
+            continuations: HashMap::new(),
+            tokens: HashMap::new(),
+        }
+    }
+
+    /// The initial batch: one hints-less request per distinct finding
+    /// id, first-occurrence order.
+    /// parity: tools/graph.ts:160.
+    fn initial(&mut self) -> Result<Value, String> {
+        let mut ids: Vec<String> = Vec::new();
+        for p in &self.propositions {
+            if !ids.contains(&p.id) {
+                ids.push(p.id.clone());
+            }
+        }
+        let requests: Vec<CandidateLookupInput> = ids
+            .into_iter()
+            .map(|id| CandidateLookupInput {
+                id,
+                hints: None,
+                cursor: None,
+            })
+            .collect();
+        self.lookup(&requests)
+    }
+
+    /// Resolve cursors/hints into exact queries, run the batch, and
+    /// reshape to the auditor's `{matches, candidates}` wire shape
+    /// (key order: propositionId, candidateIds, nextCursor per match;
+    /// id, name, statement, matchedAliases, sessions per candidate).
+    fn lookup(&mut self, requests: &[CandidateLookupInput]) -> Result<Value, String> {
+        let mut queries: Vec<CandidateRequest> = Vec::with_capacity(requests.len());
+        for request in requests {
+            match &request.cursor {
+                None => queries.push(CandidateRequest {
+                    id: request.id.clone(),
+                    hints: request.hints.clone().unwrap_or_default(),
+                    offset: 0.0,
+                }),
+                Some(cursor) => {
+                    if request.hints.is_some() {
+                        return Err("A continuation already fixes its query. Omit hints, or omit cursor to start a new search.".to_string());
+                    }
+                    let query = self.continuations.get(cursor);
+                    match query {
+                        Some(q) if q.id == request.id => queries.push(q.clone()),
+                        _ => {
+                            return Err("Unknown cursor for this finding and audit. Start a fresh lookup without cursor.".to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let batch = proposition_candidate_batch(&self.search, &self.propositions, &queries)?;
+        let mut matches: Vec<Value> = Vec::with_capacity(batch.matches.len());
+        for (index, m) in batch.matches.iter().enumerate() {
+            let next_cursor = m.next_offset.map(|offset| {
+                let query = &queries[index];
+                let key = (query.id.clone(), query.hints.clone(), offset);
+                if let Some(existing) = self.tokens.get(&key) {
+                    existing.clone()
+                } else {
+                    let token = uuid_v4();
+                    self.tokens.insert(key, token.clone());
+                    self.continuations.insert(
+                        token.clone(),
+                        CandidateRequest {
+                            id: query.id.clone(),
+                            hints: query.hints.clone(),
+                            offset: offset as f64,
+                        },
+                    );
+                    token
+                }
+            });
+            matches.push(json!({
+                "propositionId": m.proposition_id,
+                "candidateIds": m.candidate_ids,
+                "nextCursor": next_cursor,
+            }));
+        }
+        Ok(json!({"matches": matches, "candidates": batch.candidates}))
+    }
+}
+
+/// The derived graph nodes, read fresh (the session-list tools read
+/// live; only the candidate index is a per-audit snapshot).
+/// parity: tools/graph.ts:183,196-199 (getGraph per call).
+fn derived_nodes(app: &App) -> Result<Vec<GraphNode>, String> {
+    let node_lines = app.inner.graph.read_nodes().map_err(|e| e.to_string())?;
+    let chain_lines = app.inner.graph.read_chains().map_err(|e| e.to_string())?;
+    Ok(get_graph(&node_lines, &chain_lines).nodes)
+}
+
+/// One birth-session entry for the auditor's `list_sessions`.
+struct AuditorSessionEntry {
+    id: String,
+    name: String,
+    kind: &'static str,
+    created_at: String,
+    updated_at: String,
+    propositions: usize,
+}
+
+/// The birth-session index: counts by first-provenance chatId, chat
+/// title/kind/dates when the record exists, else the notes file path,
+/// sorted most-recently-active first (undatable sink, id asc).
+/// parity: core/graph.ts:638-675 (`graphSessionIndex`) +
+/// core/session-clusters.ts:50-52 (`birthSessionOf`).
+fn auditor_session_index(app: &App, nodes: &[GraphNode]) -> Vec<AuditorSessionEntry> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for node in nodes {
+        if let Some(first) = node.provenance.first() {
+            *counts.entry(first.chat_id.clone()).or_insert(0) += 1;
+        }
+    }
+    let chats: HashMap<String, (String, String, String)> = app
+        .inner
+        .chats
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            (
+                r.id().to_string(),
+                (
+                    r.title().to_string(),
+                    r.created_at().to_string(),
+                    r.updated_at().to_string(),
+                ),
+            )
+        })
+        .collect();
+    let sources: HashMap<String, (String, String)> = app
+        .inner
+        .graph
+        .read_sources()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| (s.id.clone(), (s.file_path.clone(), s.imported_at.clone())))
+        .collect();
+    let mut entries: Vec<AuditorSessionEntry> = counts
+        .into_iter()
+        .map(|(id, propositions)| {
+            if let Some((title, created_at, updated_at)) = chats.get(&id) {
+                AuditorSessionEntry {
+                    id: id.clone(),
+                    name: title.clone(),
+                    kind: "chat",
+                    created_at: created_at.clone(),
+                    updated_at: updated_at.clone(),
+                    propositions,
+                }
+            } else {
+                let (name, created_at) = sources
+                    .get(&id)
+                    .map(|(path, at)| (path.clone(), at.clone()))
+                    .unwrap_or_else(|| (id.clone(), String::new()));
+                AuditorSessionEntry {
+                    id,
+                    name,
+                    kind: "file",
+                    created_at,
+                    updated_at: String::new(),
+                    propositions,
+                }
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    entries
+}
+
+/// Render the auditor's `list_sessions` text (no timestamps).
+/// parity: tools/graph.ts:182-187.
+fn render_auditor_sessions(entries: &[AuditorSessionEntry]) -> String {
+    if entries.is_empty() {
+        return "The knowledge graph is empty — no session has contributed propositions yet."
+            .into();
+    }
+    let lines: Vec<String> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            format!(
+                "{}. {} ({}, {} proposition{}) — id: {}",
+                i + 1,
+                s.name,
+                s.kind,
+                s.propositions,
+                if s.propositions == 1 { "" } else { "s" },
+                s.id
+            )
+        })
+        .collect();
+    format!("{} session(s):\n{}", entries.len(), lines.join("\n"))
+}
+
+/// Render the auditor's `list_propositions` text (full statements).
+/// parity: tools/graph.ts:196-205.
+fn render_auditor_propositions(nodes: &[GraphNode], session: &str) -> String {
+    let mut born: Vec<&GraphNode> = nodes
+        .iter()
+        .filter(|n| n.provenance.first().is_some_and(|p| p.chat_id == session))
+        .collect();
+    born.sort_by(|a, b| a.id.cmp(&b.id));
+    if born.is_empty() {
+        return format!(
+            "No propositions born in session \"{session}\". Call list_sessions for the current ids."
+        );
+    }
+    let lines: Vec<String> = born
+        .iter()
+        .map(|n| format!("- {} :: {}\n  statement: {}", n.id, n.name, n.statement))
+        .collect();
+    format!(
+        "{} proposition(s) born in this session:\n{}",
+        born.len(),
+        lines.join("\n")
+    )
+}
+
+/// Strict submit_review shape gate mirroring the TypeBox schema
+/// (extraction.ts:251-262): `links` present, an array of
+/// `{id: string, linkTo: string}`. Pi validates before execute in-app;
+/// this is the handler-side mirror (the extractor handler's serde
+/// gate), returning a problem string for `invalidInputResult`.
+fn review_shape_problem(args: &Value) -> Option<String> {
+    let links = args.get("links")?;
+    let items = links.as_array()?;
+    for (i, item) in items.iter().enumerate() {
+        if item.get("id").and_then(Value::as_str).is_none() {
+            return Some(format!("links[{i}].id must be string"));
+        }
+        if item.get("linkTo").and_then(Value::as_str).is_none() {
+            return Some(format!("links[{i}].linkTo must be string"));
+        }
+    }
+    None
+}
+
+/// The production auditor: findings JSON + the initial candidate
+/// batch as the prompt, the graph tools plus `submit_review`, no turn
+/// cap, steps billed live into the row's auditor usage.
+/// parity: extraction.ts:1132-1179 (`audit`) + :590-615 (`runAuditor`)
+/// + submit-agent.ts:80-132 (encoded heal, capture, never-submit).
+pub struct PiAuditor;
+
+#[async_trait]
+impl Auditor for PiAuditor {
+    async fn audit(
+        &self,
+        app: &App,
+        job_key: &str,
+        source_id: &str,
+        findings: &SessionFindings,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<IdentityLink>, AuditorError> {
+        if cancel.is_cancelled() {
+            return Err(AuditorError::Aborted("aborted".to_string()));
+        }
+        let nodes = derived_nodes(app).map_err(AuditorError::Failed)?;
+        let propositions: Vec<CandidateProposition> = findings
+            .propositions
+            .iter()
+            .map(CandidateProposition::from)
+            .collect();
+        let mut session = AuditorSession::new(&nodes, propositions);
+        let initial = session.initial().map_err(AuditorError::Failed)?;
+        // The prompt: prefix + JSON.stringify({propositions, ...initial}, null, 2).
+        // Proposition projection omits messageId (identity-only, :1155-1165).
+        let mut input = serde_json::Map::new();
+        input.insert(
+            "propositions".into(),
+            Value::Array(
+                findings
+                    .propositions
+                    .iter()
+                    .map(|p| {
+                        json!({"id": p.id, "name": p.name, "statement": p.statement, "aliases": p.aliases})
+                    })
+                    .collect(),
+            ),
+        );
+        if let Some(initial_obj) = initial.as_object() {
+            for (key, value) in initial_obj {
+                input.insert(key.clone(), value.clone());
+            }
+        }
+        let prompt = format!(
+            "Review these proposed findings against the supplied existing records. matches points from finding ids to candidateIds; candidates contains those records:\n\n{}",
+            lh_agent::extraction::json_stringify_pretty(&Value::Object(input))
+        );
+        let engine = resolve_extraction_model(app, "auditor").map_err(AuditorError::Failed)?;
+        let model_stamp = format!("{}:{}", engine.provider, engine.id);
+        let handler = Arc::new(AuditorHandler {
+            app: app.clone(),
+            job_key: job_key.to_string(),
+            model_stamp: model_stamp.clone(),
+            cancel: cancel.clone(),
+            session: Mutex::new(session),
+            captured: Mutex::new(None),
+        });
+        let run_id = new_id("run");
+        set_row_run_id(app, job_key, &run_id);
+        let settings = app.inner.settings.load().unwrap_or_default();
+        let concurrency = u32::try_from(settings.worker_request_concurrency()).unwrap_or(u32::MAX);
+        let params = AgentRunParams {
+            run_id: run_id.clone(),
+            model: engine,
+            system_prompt: lh_agent::extraction::AUDITOR_INSTRUCTIONS.to_string(),
+            tools: vec![
+                lh_agent::extraction::find_candidates_decl(),
+                lh_agent::extraction::auditor_list_sessions_decl(),
+                lh_agent::extraction::auditor_list_propositions_decl(),
+                lh_agent::extraction::submit_review_decl(),
+            ],
+            messages: vec![],
+            prompt: Some(vec![lh_core::messages::user_text(
+                new_id("msg"),
+                &prompt,
+                now_ms(),
+            )]),
+            hooks: Hooks {
+                finish_turn: true,
+                prepare_arguments: true,
+            },
+            tool_execution: Some("parallel".into()),
+            session_id: Some(new_id("run")),
+            worker_concurrency: Some(concurrency),
+            bypass_worker_admission: false,
+        };
+        app.sync_custom_key_env().await;
+        let result = app
+            .inner
+            .pi
+            .run_agent(params, handler.clone())
+            .await
+            .map_err(|e| AuditorError::Failed(e.to_string()))?;
+
+        // Abort first (pi-run.ts:165), then the provider error, then
+        // the never-submitted throw (submit-agent.ts:131).
+        if cancel.is_cancelled() {
+            return Err(AuditorError::Aborted("aborted".to_string()));
+        }
+        let assistants: Vec<&Value> = result
+            .messages
+            .iter()
+            .filter(|m| lh_core::messages::role(m) == "assistant")
+            .collect();
+        if assistants
+            .iter()
+            .any(|m| m.get("stopReason").and_then(Value::as_str) == Some("aborted"))
+        {
+            return Err(AuditorError::Aborted("aborted".to_string()));
+        }
+        if let Some(err) = result.error_message.as_deref().filter(|e| !e.is_empty()) {
+            return Err(AuditorError::Failed(err.to_string()));
+        }
+        if let Some(m) = assistants
+            .iter()
+            .find(|m| m.get("stopReason").and_then(Value::as_str) == Some("error"))
+        {
+            return Err(AuditorError::Failed(
+                m.get("errorMessage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Subagent provider error")
+                    .to_string(),
+            ));
+        }
+        let _ = source_id;
+        let captured = handler.captured.lock().unwrap().clone();
+        match captured {
+            Some(verdicts) => Ok(verdicts.links),
+            None => Err(AuditorError::Failed(
+                "the auditor never submitted a review".to_string(),
+            )),
+        }
+    }
+}
+
+/// The auditor's tool handler. parity: submit-agent.ts:99-128 +
+/// tools/graph.ts:161-208 (`serverExecute` bodies over live stores;
+/// thrown lookup errors become error tool results with the exact
+/// message).
+struct AuditorHandler {
+    app: App,
+    job_key: String,
+    model_stamp: String,
+    cancel: CancellationToken,
+    session: Mutex<AuditorSession>,
+    captured: Mutex<Option<lh_core::graph::AuditVerdicts>>,
+}
+
+#[async_trait]
+impl RunHandler for AuditorHandler {
+    async fn execute_tool(&self, p: ToolExecuteParams) -> ToolResult {
+        if self.cancel.is_cancelled() {
+            return ToolResult::error("Operation aborted", json!({}));
+        }
+        match p.tool_name.as_str() {
+            "find_candidates" => {
+                let Some(items) = p.args.get("propositions").and_then(Value::as_array) else {
+                    return invalid_tool_input("find_candidates", "propositions must be an array");
+                };
+                if items.is_empty() {
+                    return invalid_tool_input(
+                        "find_candidates",
+                        "propositions must contain at least 1 item(s)",
+                    );
+                }
+                let mut requests: Vec<CandidateLookupInput> = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(id) = item.get("id").and_then(Value::as_str) else {
+                        return invalid_tool_input(
+                            "find_candidates",
+                            "propositions[].id must be string",
+                        );
+                    };
+                    let hints = match item.get("hints") {
+                        None => None,
+                        Some(Value::Array(values)) => {
+                            let mut hints = Vec::with_capacity(values.len());
+                            for value in values {
+                                let Some(hint) = value.as_str() else {
+                                    return invalid_tool_input(
+                                        "find_candidates",
+                                        "propositions[].hints[] must be string",
+                                    );
+                                };
+                                hints.push(hint.to_string());
+                            }
+                            Some(hints)
+                        }
+                        Some(_) => {
+                            return invalid_tool_input(
+                                "find_candidates",
+                                "propositions[].hints must be an array",
+                            );
+                        }
+                    };
+                    let cursor = match item.get("cursor") {
+                        None => None,
+                        Some(Value::String(s)) => Some(s.clone()),
+                        Some(_) => {
+                            return invalid_tool_input(
+                                "find_candidates",
+                                "propositions[].cursor must be string",
+                            );
+                        }
+                    };
+                    requests.push(CandidateLookupInput {
+                        id: id.to_string(),
+                        hints,
+                        cursor,
+                    });
+                }
+                let mut session = self.session.lock().unwrap();
+                match session.lookup(&requests) {
+                    Ok(value) => {
+                        let mut result = ToolResult::text(
+                            serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string()),
+                        );
+                        result.details = value;
+                        result
+                    }
+                    // TS: the lookup throws; pi turns the throw into an
+                    // error result carrying the exact message.
+                    Err(e) => ToolResult::error(e, json!({})),
+                }
+            }
+            "list_sessions" => match derived_nodes(&self.app) {
+                Ok(nodes) => {
+                    let text = render_auditor_sessions(&auditor_session_index(&self.app, &nodes));
+                    let mut result = ToolResult::text(text.clone());
+                    result.details = json!(text);
+                    result
+                }
+                Err(e) => ToolResult::error(e, json!({})),
+            },
+            "list_propositions" => {
+                let session = p
+                    .args
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                match derived_nodes(&self.app) {
+                    Ok(nodes) => {
+                        let text = render_auditor_propositions(&nodes, session);
+                        let mut result = ToolResult::text(text.clone());
+                        result.details = json!(text);
+                        result
+                    }
+                    Err(e) => ToolResult::error(e, json!({})),
+                }
+            }
+            "submit_review" => {
+                // Post-heal args arrive from Pi (the sidecar mirror
+                // already ran the encoded heal at prepareArguments);
+                // applying the Rust heal again is the idempotent
+                // second pass TS composes (submit-agent.ts:91-98).
+                let healed = lh_agent::heal::heal_encoded_arguments(
+                    p.args.clone(),
+                    &lh_agent::extraction::submit_review_decl().parameters,
+                );
+                if healed.get("links").is_none() {
+                    return invalid_tool_input("submit_review", "links is required");
+                }
+                if let Some(problem) = review_shape_problem(&healed) {
+                    return invalid_tool_input("submit_review", &problem);
+                }
+                let verdicts = lh_agent::extraction::fill_audit(&healed);
+                *self.captured.lock().unwrap() = Some(verdicts.clone());
+                let details =
+                    serde_json::to_value(&verdicts).unwrap_or_else(|_| json!({"links": []}));
+                let mut result = ToolResult::text(
+                    serde_json::to_string(&details).unwrap_or_else(|_| "{}".to_string()),
+                );
+                result.details = details;
+                result
+            }
+            other => ToolResult::error(
+                format!("Unknown tool: {other}"),
+                json!({"tool": other, "toolCallId": p.tool_call_id}),
+            ),
+        }
+    }
+
+    async fn finish_turn(&self, _params: FinishTurnParams) -> FinishTurnResult {
+        FinishTurnResult {
+            action: self
+                .captured
+                .lock()
+                .unwrap()
+                .is_some()
+                .then(|| "end".to_string()),
+        }
+    }
+
+    async fn convert_to_llm(&self, messages: Vec<Value>) -> Vec<Value> {
+        lh_agent::to_llm_messages(&messages)
+    }
+
+    fn on_event(&self, event: Value) {
+        if let Some(step) = crate::turn::call_usage_from_message_end(&event) {
+            let message = event.get("message");
+            let model = message
+                .and_then(|m| {
+                    Some(format!(
+                        "{}:{}",
+                        m.get("provider")?.as_str()?,
+                        m.get("model")?.as_str()?
+                    ))
+                })
+                .unwrap_or_else(|| self.model_stamp.clone());
+            record_step(&self.app, &self.job_key, "auditor", step, model);
+        }
+    }
 }
 
 /// One batch job body: extract → (audit gate: audit → deleted check →
@@ -961,8 +1683,17 @@ async fn execute_one_batch(
         ));
     }
     set_phase(app, job_key, chat_id, ExtractionPhase::Auditing, part);
-    let links = rt.auditor().audit(&findings).await;
+    let links = effective_auditor(app)
+        .audit(app, job_key, chat_id, &findings, &cancel)
+        .await
+        .map_err(|e| match e {
+            AuditorError::Aborted(m) => abort_failure(m),
+            AuditorError::Failed(m) => soft_failure(m),
+        })?;
     set_phase(app, job_key, chat_id, ExtractionPhase::Merging, part);
+    if cancel.is_cancelled() {
+        return Err(abort_failure("aborted"));
+    }
     if load_opt(app, chat_id).is_none() {
         return Err(abort_failure(format!("chat deleted mid-run: {chat_id}")));
     }
@@ -1399,4 +2130,177 @@ pub fn trigger_extraction(app: &App, chat_id: &str) {
             Ok(_) => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lh_core::graph::ProvenancePoint;
+
+    fn widget_node(i: usize) -> GraphNode {
+        GraphNode {
+            id: format!("n_w{i:02}"),
+            name: format!("Widget w{i:02}"),
+            statement: "Widget calibration alpha beta gamma delta epsilon".into(),
+            aliases: vec![],
+            created_at: "2026-01-01T00:00:00Z".into(),
+            provenance: vec![ProvenancePoint {
+                chat_id: "old_chat".into(),
+                message_id: "m0".into(),
+                extra: Default::default(),
+            }],
+            extra: Default::default(),
+        }
+    }
+
+    fn lookup(id: &str) -> CandidateLookupInput {
+        CandidateLookupInput {
+            id: id.into(),
+            hints: None,
+            cursor: None,
+        }
+    }
+
+    // parity: tools/graph.ts:135-160 — page size 5, stable tokens,
+    // continuation binding, exact lookup errors; §2.8 wire key order.
+    #[test]
+    fn auditor_session_paginates_binds_cursors_and_repeats_tokens() {
+        let nodes: Vec<GraphNode> = (1..=7).map(widget_node).collect();
+        let props = vec![CandidateProposition {
+            id: "p1".into(),
+            name: "Widget proposal".into(),
+            statement: "Widget calibration alpha beta gamma delta epsilon zeta".into(),
+            aliases: vec![],
+        }];
+        let mut session = AuditorSession::new(&nodes, props);
+
+        let initial = session.initial().expect("initial batch");
+        let matches = initial["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        let page1: Vec<&str> = matches[0]["candidateIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(page1.len(), 5);
+        let cursor = matches[0]["nextCursor"].as_str().expect("nextCursor");
+        assert!(!cursor.is_empty());
+        // Wire key order (TS object literals).
+        let match_keys: Vec<&str> = matches[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(match_keys, ["propositionId", "candidateIds", "nextCursor"]);
+        let cand_keys: Vec<&str> = initial["candidates"][0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            cand_keys,
+            ["id", "name", "statement", "matchedAliases", "sessions"]
+        );
+        assert_eq!(initial["candidates"][0]["sessions"], json!(["old_chat"]));
+        // Equal scores tie-break by node id asc: page 1 is w01..=w05.
+        assert_eq!(page1, ["n_w01", "n_w02", "n_w03", "n_w04", "n_w05"]);
+
+        // Repeating the fresh request returns the SAME page and token.
+        let again = session.lookup(&[lookup("p1")]).expect("repeat");
+        assert_eq!(again["matches"][0]["nextCursor"], json!(cursor));
+        assert_eq!(
+            again["matches"][0]["candidateIds"],
+            initial["matches"][0]["candidateIds"]
+        );
+
+        // Continuation: disjoint page 2, no further cursor.
+        let page2 = session
+            .lookup(&[CandidateLookupInput {
+                id: "p1".into(),
+                hints: None,
+                cursor: Some(cursor.to_string()),
+            }])
+            .expect("page 2");
+        assert_eq!(
+            page2["matches"][0]["candidateIds"],
+            json!(["n_w06", "n_w07"])
+        );
+        assert_eq!(page2["matches"][0]["nextCursor"], Value::Null);
+
+        // Exact TS error strings.
+        assert_eq!(
+            session
+                .lookup(&[CandidateLookupInput {
+                    id: "p1".into(),
+                    hints: None,
+                    cursor: Some("bogus".into()),
+                }])
+                .unwrap_err(),
+            "Unknown cursor for this finding and audit. Start a fresh lookup without cursor."
+        );
+        assert_eq!(
+            session
+                .lookup(&[CandidateLookupInput {
+                    id: "p1".into(),
+                    hints: Some(vec!["x".into()]),
+                    cursor: Some(cursor.to_string()),
+                }])
+                .unwrap_err(),
+            "A continuation already fixes its query. Omit hints, or omit cursor to start a new search."
+        );
+        assert_eq!(
+            session.lookup(&[lookup("ghost")]).unwrap_err(),
+            "Unknown proposition id \"ghost\". Use an id from the proposed findings."
+        );
+        assert_eq!(
+            session.lookup(&[lookup("p1"), lookup("p1")]).unwrap_err(),
+            "Repeated proposition id \"p1\". Combine its hints in one request."
+        );
+    }
+
+    // parity: extraction.ts:684-700 — 200 cap, rewrite refreshes position.
+    #[test]
+    fn error_lru_caps_at_200_and_refreshes_on_rewrite() {
+        let mut errors: VecDeque<(String, String)> = VecDeque::new();
+        lru_insert(&mut errors, "first", "e1".into());
+        for i in 0..200 {
+            lru_insert(&mut errors, &format!("d{i}"), "e".into());
+        }
+        assert_eq!(errors.len(), 200);
+        assert!(
+            !errors.iter().any(|(id, _)| id == "first"),
+            "oldest evicted"
+        );
+        // Rewrite refreshes: d0 survives the next insert, d1 evicts.
+        lru_insert(&mut errors, "d0", "fresh".into());
+        lru_insert(&mut errors, "last", "e".into());
+        assert!(errors.iter().any(|(id, m)| id == "d0" && m == "fresh"));
+        assert!(!errors.iter().any(|(id, _)| id == "d1"));
+        assert_eq!(errors.front().map(|(id, _)| id.as_str()), Some("d2"));
+    }
+
+    // parity: extraction.ts:750-774 — `.?`/`.*` JS regex semantics.
+    #[test]
+    fn classifier_regex_dot_semantics() {
+        let rate = "Extraction was rate-limited by the provider. Try again later.";
+        assert_eq!(format_extraction_error("rate_limit hit"), rate);
+        assert_eq!(format_extraction_error("RATE-LIMIT hit"), rate);
+        let auth = "Extraction authentication failed. Check your provider credentials in Settings.";
+        assert_eq!(format_extraction_error("invalidapikey"), auth);
+        assert_eq!(format_extraction_error("invalid_api-key"), auth);
+        // `.*` does not cross a line terminator.
+        assert_eq!(
+            format_extraction_error("model does\nnot found"),
+            "Extraction failed. Check the server logs for details."
+        );
+        assert_eq!(
+            format_extraction_error("model does not found"),
+            "The selected extraction model is unavailable. Check your model settings."
+        );
+        // Cascade order beats position: 429 anywhere wins over 401.
+        assert_eq!(format_extraction_error("401 then later 429"), rate);
+    }
 }
