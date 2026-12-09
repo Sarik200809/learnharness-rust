@@ -1410,6 +1410,8 @@ pub fn side_chat_lesson_document(messages: &[Value]) -> String {
         messages,
         calls,
         failed_output_calls: failed_outputs.clone(),
+        learner_record: false,
+        answered_inputs: HashMap::new(),
     };
     // The lesson's own call map was moved into the context; recover
     // the two lookups it served (answered inputs were resolved during
