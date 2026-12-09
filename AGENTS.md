@@ -33,36 +33,60 @@ Start with `spec/00-overview.md`, then the section for your task:
 
 ## Golden rules
 
-1. **No regressions.** Before porting a behavior, find it in the spec inventory **and** in
-   the TS source. Port what the code does, not what you think it should do. Every number,
-   limit, default, status code and error string is a contract.
+1. **No regressions — parity is the floor, not the ceiling.** Before porting a behavior, find
+   it in the spec inventory **and** in the TS source. Port what the code does, not what you
+   think it should do. Every number, limit, default, status code and error string is a
+   contract. Deliberate improvements on top of parity are the point of this port (see rule
+   8): they must be measured, gated, and recorded — never silently folded in.
 2. **No guessing.** All design authority belongs to the owner (inherited from upstream
-   `learnharness/AGENTS.md`). If behavior is ambiguous, the spec is silent, or the TS code
-   and docs disagree: stop and ask. Do not invent a design to keep moving.
+   `learnharness/AGENTS.md`). Designing idiomatically in Rust during the port — ownership,
+   typed state machines, async and data-layout choices — is expected under rule 8 and is not
+   "inventing a design". What still needs the owner: ambiguous behavior, a silent spec, TS
+   code and docs disagreeing, or any change to teaching behavior, prompts or pedagogy. Stop
+   and ask there; do not invent semantics to keep moving.
 3. **TS code is the source of truth for behavior.** If the spec is wrong, fix the spec in the
    same change and say so.
-4. **Deviations need approval.** A deliberate difference from the TS app (including fixing a
-   TS bug) goes in `spec/parity-deviations.md` as one line (TS behavior → Rust behavior →
-   why), and waits for owner approval before it ships.
+4. **Deviations are recorded, then approved.** A deliberate difference from the TS app
+   (including fixing a TS bug, or an optimization-driven restructuring) goes in
+   `spec/parity-deviations.md` as one line (TS behavior → Rust behavior → why → measured
+   effect where the claim is speed), in the same change, and the PR still waits for owner
+   approval (draft-first, see "Git and PRs"). The blanket direction — build a better,
+   optimized Rust app, optimize as you port — is owner-approved 09 Dec 2026; individual
+   behavior changes are not pre-approved by it.
 5. **Data compatibility is sacred.** Never change an on-disk format. The Rust app must read
    every existing `LH_DATA_DIR` / `LH_AUTH_FILE` unchanged, and the TS app must still read
    what Rust writes. Round-trip fixture tests guard this.
 6. **Pi stays the agent core.** Pi (`@earendil-works/pi-agent-core`, `pi-ai`) runs in
    `sidecar/pi-host/`. The sidecar only hosts Pi and forwards hooks/tool calls to Rust. All
-   LearnHarness rules (tools, hooks policy, persistence, jobs, graph) live in Rust.
+   LearnHarness rules (tools, hooks policy, persistence, jobs, graph) live in Rust. Sole
+   exception (owner-approved 09 Dec 2026, deviation D10): `sidecar/pi-host/src/heal.mjs`,
+   a synchronous mirror of `lh-agent::heal` at Pi's synchronous `prepareArguments` seam,
+   which cannot await a host round-trip in Pi 1.7. Keep the two copies pinned by tests.
 7. **Never touch real user data or real keys in tests.** Tests use temp `LH_DATA_DIR` and
    `LH_AUTH_FILE`, and the scripted fake provider. No test may hit the network or a real
    model.
+8. **Optimize as you port, idiomatically, with numbers.** Rust is chosen for what it makes
+   cheap and impossible: ownership-driven design (one owner per piece of state, actors over
+   lock maps where that is cleaner), types and enums that make illegal states
+   unrepresentable, bounded channels and backpressure in async code, typed values at crate
+   boundaries (`serde_json::Value` only at the Pi protocol seam), zero-copy and pre-sized
+   buffers in hot paths, and parallelism where the data is independent. Speed claims need a
+   before/after benchmark in the same change; correctness claims need the parity tests for
+   the unit. Profile first — model and network latency dominate turn time, so optimize
+   startup, persistence, rendering, search and other local work, not the model's wait. No
+   `unsafe` without a profile showing the need, a `// SAFETY:` comment, and a differential
+   or fuzz test. Performance work that cannot be measured does not ship.
 
 ## Porting workflow (one behavior or one module at a time)
 
 1. Read the spec section and the TS source file(s) it cites. Read the TS tests for it.
 2. Write the Rust test first. Cite the source in the test:
    `// parity: learnharness/src/core/coverage.ts:42 — spec 04 §2.3`.
-3. Implement. Keep the TS module's structure where it is sensible, so a reviewer can put the
-   two side by side.
-4. Run the checks (below). Tick the row(s) in the parity tracker
-   (`spec/parity-tracker.md`, created in M0).
+3. Implement idiomatically in Rust (rule 8). Keep the TS module's structure where it is
+   sensible, so a reviewer can put the two side by side; restructure where ownership,
+   types or async design measurably improve it, and say so in the PR.
+4. Run the checks (below); for any performance claim, record before/after numbers in the
+   PR. Tick the row(s) in the parity tracker (`spec/parity-tracker.md`, created in M0).
 5. If you found a spec error or a TS/doc disagreement, fix the spec or ask.
 
 ## Crate dependency law
