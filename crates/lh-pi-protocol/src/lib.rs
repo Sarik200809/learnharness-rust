@@ -51,6 +51,8 @@ pub mod method {
     pub const TOOL_EXECUTE: &str = "tool.execute";
     pub const HOOK_FINISH_TURN: &str = "hook.finishTurn";
     pub const HOOK_CONVERT_TO_LLM: &str = "hook.convertToLlm";
+    pub const HOOK_CONTEXT_UPDATES: &str = "hook.contextUpdates";
+    pub const HOOK_VALIDATE_CONTEXT: &str = "hook.validateContext";
     pub const AGENT_EVENT: &str = "agent.event";
 }
 
@@ -197,6 +199,20 @@ pub struct Hooks {
     /// `hook.prepareArguments` callback exists.
     #[serde(default)]
     pub prepare_arguments: bool,
+    /// When true the sidecar calls `hook.contextUpdates` from Pi's
+    /// `prepareNextTurnWithContext` seam (TS `contextUpdates`,
+    /// teacher-agent.ts:403-407) so the host can append fresh
+    /// side-question entries before internal model calls. Each call
+    /// returns only the NEW entries for Pi to append.
+    #[serde(default)]
+    pub context_updates: bool,
+    /// When true the sidecar calls `hook.validateContext` from Pi's
+    /// `prepareRequest` seam (TS `validateContext`,
+    /// teacher-agent.ts:410-429, chat-handler.ts:698-713) before every
+    /// model request, including the first. A host `{error}` result
+    /// throws through Pi's normal failed-response lifecycle.
+    #[serde(default)]
+    pub validate_context: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +425,43 @@ pub struct ConvertToLlmResult {
     pub messages: Vec<Value>,
 }
 
+/// `hook.contextUpdates` params: Pi's live `context.messages` at the
+/// preparation boundary (internal calls only; the first call is
+/// host-injected — see `lh-server::turn`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUpdatesParams {
+    pub run_id: String,
+    pub messages: Vec<Value>,
+}
+
+/// `hook.contextUpdates` result: the newly appended entries only
+/// (TS `contextUpdates` returns `asAgentMessages(updates)`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextUpdatesResult {
+    #[serde(default)]
+    pub messages: Vec<Value>,
+}
+
+/// `hook.validateContext` params: Pi's assembled
+/// `request.context.messages` for the upcoming request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateContextParams {
+    pub run_id: String,
+    pub messages: Vec<Value>,
+}
+
+/// `hook.validateContext` result: `{}` admits the request; `{error}`
+/// refuses it (the sidecar throws `Error(error)` through Pi).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateContextResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEventParams {
@@ -439,6 +492,8 @@ mod tests {
             hooks: Hooks {
                 finish_turn: true,
                 prepare_arguments: true,
+                context_updates: true,
+                validate_context: true,
             },
             tool_execution: None,
             session_id: None,
@@ -450,6 +505,8 @@ mod tests {
         assert_eq!(v["systemPrompt"], "s");
         assert_eq!(v["hooks"]["finishTurn"], true);
         assert_eq!(v["hooks"]["prepareArguments"], true);
+        assert_eq!(v["hooks"]["contextUpdates"], true);
+        assert_eq!(v["hooks"]["validateContext"], true);
         assert!(v.get("prompt").is_none());
         // D2a admission fields (fixed contract for lh-server, spec 03 §4.2).
         assert_eq!(v["workerConcurrency"], 3);
@@ -457,6 +514,21 @@ mod tests {
         // Older hosts that never set prepareArguments deserialize as false.
         let old: Hooks = serde_json::from_str(r#"{"finishTurn":true}"#).unwrap();
         assert!(!old.prepare_arguments);
+        assert!(!old.context_updates);
+        assert!(!old.validate_context);
+        // The side-chat delivery hook shapes ride the wire verbatim.
+        let cu: ContextUpdatesResult =
+            serde_json::from_str(r#"{"messages":[{"id":"exchange_1"}]}"#).unwrap();
+        assert_eq!(cu.messages[0]["id"], "exchange_1");
+        let refused: ValidateContextResult =
+            serde_json::from_str(r#"{"error":"too big"}"#).unwrap();
+        assert_eq!(refused.error.as_deref(), Some("too big"));
+        let admitted: ValidateContextResult = serde_json::from_str("{}").unwrap();
+        assert_eq!(admitted.error, None);
+        assert!(serde_json::to_value(&admitted)
+            .unwrap()
+            .get("error")
+            .is_none());
         // Pre-D2a payloads (no admission fields): concurrency stays unset
         // (sidecar keeps its pool limit) and bypass reads false.
         let legacy: AgentRunParams = serde_json::from_str(
@@ -564,7 +636,11 @@ mod tests {
         let mut overrides = BTreeMap::new();
         overrides.insert(
             "m1".to_string(),
-            CustomOverrideWire { reasoning: Some(false), context: Some(32768), max_tokens: None },
+            CustomOverrideWire {
+                reasoning: Some(false),
+                context: Some(32768),
+                max_tokens: None,
+            },
         );
         let spec = CustomProviderSpec {
             base_url: "http://127.0.0.1:11434/v1".into(),
@@ -596,18 +672,22 @@ mod tests {
         assert!(v["customProvider"]["models"][0].get("maxTokens").is_none());
         assert_eq!(v["customProvider"]["overrides"]["m1"]["reasoning"], false);
         assert_eq!(v["customProvider"]["overrides"]["m1"]["context"], 32768);
-        assert!(v["customProvider"]["overrides"]["m1"].get("maxTokens").is_none());
+        assert!(v["customProvider"]["overrides"]["m1"]
+            .get("maxTokens")
+            .is_none());
         // Round-trips, and the key value appears nowhere in the payload.
         let back: ModelSpec = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(back.custom_provider, Some(spec));
         assert!(!v.to_string().contains("apiKey\""));
 
         // Absent custom_provider is omitted entirely (pre-custom payloads).
-        let bare = ModelSpec { custom_provider: None, ..model.clone() };
+        let bare = ModelSpec {
+            custom_provider: None,
+            ..model.clone()
+        };
         let v = serde_json::to_value(&bare).unwrap();
         assert!(v.get("customProvider").is_none());
-        let legacy: ModelSpec =
-            serde_json::from_str(r#"{"provider":"custom","id":"m1"}"#).unwrap();
+        let legacy: ModelSpec = serde_json::from_str(r#"{"provider":"custom","id":"m1"}"#).unwrap();
         assert_eq!(legacy.custom_provider, None);
 
         // models.list sync flag: omitted when false, present when true.
@@ -615,7 +695,11 @@ mod tests {
         let v = serde_json::to_value(&p).unwrap();
         assert!(v.get("customProviderSynced").is_none());
         assert!(v.get("customProvider").is_none());
-        let p = ModelsListParams { provider: None, custom_provider: None, custom_provider_synced: true };
+        let p = ModelsListParams {
+            provider: None,
+            custom_provider: None,
+            custom_provider_synced: true,
+        };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["customProviderSynced"], true);
         assert!(v.get("customProvider").is_none());

@@ -285,6 +285,8 @@ impl Summarize for PiSummarizer {
             hooks: Hooks {
                 finish_turn: false,
                 prepare_arguments: false,
+                context_updates: false,
+                validate_context: false,
             },
             tool_execution: None,
             session_id: Some(new_id("run")),

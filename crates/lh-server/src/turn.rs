@@ -37,12 +37,14 @@ use crate::app::{App, AppError, AppEvent, ChatRuntime};
 pub(crate) enum TurnInput {
     /// New messages (already saved write-ahead) to prompt with.
     Prompt(Vec<Value>),
-    /// Continue from saved history (after answers, or retry).
-    Continue,
     /// Wake-pipeline steer markers (already saved write-ahead by
     /// `start_wake_turn`). TS `SteerInput` (`input-events.ts`):
     /// `steers {steers}` is the server-originated composition.
     Steers(Vec<Value>),
+    /// Continue from saved history. `retry` marks the
+    /// failed-tail-omission path (TS `retry` input), which the
+    /// side-budget law treats specially (side_chat::side_budget_retry_drops).
+    Continue { retry: bool },
 }
 
 pub(crate) async fn create_chat(
@@ -119,12 +121,16 @@ pub(crate) async fn send_message_with_images(
     } else {
         user_message_with_images(new_id("msg"), &text, &prepared_images, now_ms())
     };
-    let projected: Vec<Value> = peek
-        .messages()
-        .iter()
-        .cloned()
-        .chain(std::iter::once(msg.clone()))
-        .collect();
+    // Prospective side delivery rides the compaction projection (TS
+    // chat-handler.ts:598-601: non-answer inputs order entries BEFORE
+    // the appends). Delivery itself joins the SDK request at its
+    // preparation boundary in `run_turn`, never here.
+    let mut after_input = peek.messages().to_vec();
+    after_input.push(msg.clone());
+    let side_entries = crate::side_chat::prospective_side_entries(app, &peek, &after_input);
+    let mut projected: Vec<Value> = peek.messages().to_vec();
+    projected.extend(side_entries);
+    projected.push(msg.clone());
     if let Some(deps) = crate::compaction::build_compaction_deps(app, chat_id, Some(projected)) {
         app.ensure_compacted(deps, chat_id).await;
     }
@@ -222,6 +228,10 @@ pub(crate) async fn answer_question_with_images(
         apply_answer_images(&mut result, &prepared_channels);
         let mut projected = peek.messages().to_vec();
         projected.push(result);
+        // Answer-family inputs order prospective side entries AFTER
+        // the native appends (chat-handler.ts:601).
+        let entries = crate::side_chat::prospective_side_entries(app, &peek, &projected);
+        projected.extend(entries);
         if let Some(deps) = crate::compaction::build_compaction_deps(app, chat_id, Some(projected))
         {
             app.ensure_compacted(deps, chat_id).await;
@@ -271,7 +281,11 @@ pub(crate) async fn answer_question_with_images(
         release(app, chat_id, None);
         return Err(e);
     }
-    spawn_turn(app.clone(), chat_id.to_string(), TurnInput::Continue);
+    spawn_turn(
+        app.clone(),
+        chat_id.to_string(),
+        TurnInput::Continue { retry: false },
+    );
     Ok(())
 }
 
@@ -283,6 +297,7 @@ pub(crate) async fn retry(app: &App, chat_id: &str) -> Result<(), AppError> {
     // they stay on disk either way).
     let peek = app.load_chat(chat_id)?;
     resolve_model(app, Some(&peek))?;
+    let before_compaction = peek.messages().to_vec();
     let mut projected = peek.messages().to_vec();
     while projected.last().is_some_and(|m| {
         messages::role(m) == "assistant"
@@ -290,8 +305,26 @@ pub(crate) async fn retry(app: &App, chat_id: &str) -> Result<(), AppError> {
     }) {
         projected.pop();
     }
+    // Prospective side entries ride the gate projection over the
+    // retry-filtered history (chat-handler.ts:436-438).
+    let side_entries = crate::side_chat::prospective_side_entries(app, &peek, &projected);
+    projected.extend(side_entries);
     if let Some(deps) = crate::compaction::build_compaction_deps(app, chat_id, Some(projected)) {
         app.ensure_compacted(deps, chat_id).await;
+    }
+    // Revalidation (TS steps 5/12): ordinary `retryDrops` recomputed
+    // on post-gate truth — unless this is a local side-budget failure
+    // crossing ONLY compaction this gate just performed
+    // (`sideBudgetRetryDrops`, side-context-budget.ts:33-41).
+    {
+        let current = app.load_chat(chat_id)?;
+        if crate::side_chat::side_budget_retry_drops(&before_compaction, current.messages())
+            .is_none()
+        {
+            if let Err(message) = crate::side_chat::retry_drops(current.messages()) {
+                return Err(AppError::Invalid(message));
+            }
+        }
     }
     let lock = app.chat_lock(chat_id);
     let _g = lock.lock().await;
@@ -301,7 +334,11 @@ pub(crate) async fn retry(app: &App, chat_id: &str) -> Result<(), AppError> {
         release(app, chat_id, None);
         return Err(e);
     }
-    spawn_turn(app.clone(), chat_id.to_string(), TurnInput::Continue);
+    spawn_turn(
+        app.clone(),
+        chat_id.to_string(),
+        TurnInput::Continue { retry: true },
+    );
     Ok(())
 }
 
@@ -903,6 +940,21 @@ struct TurnHandler {
     /// Per-call usage collected from `message_end` events this run
     /// (TS `collectUsage`, chat-handler.ts:642-652).
     steps: Mutex<Vec<CallUsage>>,
+    /// Side-delivery ledger for this run (TS `tentativeSideIds` /
+    /// `admittedSideIds` / `pendingSideBudgetError`, chat-handler.ts:
+    /// 344-347,691): entries returned by `context_updates` are
+    /// tentative until a `validate_context` pass admits the prepared
+    /// set; settlement persists only admitted ids.
+    tentative_side: Mutex<HashSet<String>>,
+    admitted_side: Mutex<HashSet<String>>,
+    pending_side_budget_error: Mutex<bool>,
+    /// Entries injected transiently before the first request (the
+    /// TS `beforeCycle` steering analogue — see `run_turn`); the
+    /// admitted subset is inserted at settlement in run order.
+    initial_side_entries: Vec<Value>,
+    /// Whether this run is a `retry` input (the fits law's CLI-window
+    /// filtering keys on it, chat-handler.ts:398).
+    retry: bool,
 }
 
 #[async_trait]
@@ -972,6 +1024,119 @@ impl RunHandler for TurnHandler {
 
     async fn convert_to_llm(&self, messages: Vec<Value>) -> Vec<Value> {
         lh_agent::to_llm_messages(&messages)
+    }
+
+    /// TS `contextUpdates` (chat-handler.ts:714-735): recompute
+    /// delivery from the FRESH record + live snapshots, defer while a
+    /// question is unresolved, budget-check the combined live list,
+    /// and return only new entries (marked tentative). Oversized
+    /// updates return `[]` and arm the pending budget error — the
+    /// following `validate_context` refuses the request.
+    async fn context_updates(&self, messages: Vec<Value>) -> Vec<Value> {
+        *self.pending_side_budget_error.lock().unwrap() = false;
+        let Ok(record) = self.app.load_chat(&self.chat_id) else {
+            return Vec::new();
+        };
+        let saved_ids: HashSet<String> = record
+            .messages()
+            .iter()
+            .filter_map(|m| messages::id(m))
+            .map(str::to_string)
+            .collect();
+        // Only unsaved null-detail SDK acknowledgements are placeholders.
+        let live: Vec<Value> = messages
+            .into_iter()
+            .filter(|m| {
+                if messages::role(m) != "toolResult" {
+                    return true;
+                }
+                if m.get("isError").and_then(Value::as_bool) == Some(true) {
+                    return true;
+                }
+                if m.get("details").is_some_and(|d| !d.is_null()) {
+                    return true;
+                }
+                if messages::id(m).is_some_and(|id| saved_ids.contains(id)) {
+                    return true;
+                }
+                !m.get("toolName")
+                    .and_then(Value::as_str)
+                    .is_some_and(lh_agent::is_question_tool)
+            })
+            .collect();
+        if crate::side_chat::has_unresolved_question(&live) {
+            return Vec::new();
+        }
+        // Include already-injected pending entries in the ledger
+        // history, but never fold saved suffixes twice.
+        let mut history = record.messages().to_vec();
+        history.extend(
+            live.iter()
+                .filter(|m| {
+                    messages::role(m) == "custom"
+                        && m.get("customType").and_then(Value::as_str) == Some("side-question")
+                        && !messages::id(m).is_some_and(|id| saved_ids.contains(id))
+                })
+                .cloned(),
+        );
+        let threads = crate::side_chat::snapshot_side_chats(&self.app, &self.chat_id);
+        let updates =
+            lh_core::side_chat::side_conversation_entries(&history, &threads, &history, &now_iso());
+        if !updates.is_empty() {
+            let mut combined = live.clone();
+            combined.extend(updates.iter().cloned());
+            if !crate::side_chat::fits_side_context(
+                &self.app,
+                &record,
+                &self.model,
+                &combined,
+                self.retry,
+            ) {
+                *self.pending_side_budget_error.lock().unwrap() = true;
+                return Vec::new();
+            }
+            let mut tentative = self.tentative_side.lock().unwrap();
+            for update in &updates {
+                if let Some(id) = messages::id(update) {
+                    tentative.insert(id.to_string());
+                }
+            }
+        }
+        updates
+    }
+
+    /// TS `validateContext` (chat-handler.ts:698-713): the SDK's
+    /// actual assembled request, after prepared references joined.
+    /// Refusal throws `SIDE_CONTEXT_BUDGET_ERROR` (the sidecar turns
+    /// our `Err` into Pi's synthesized failed assistant); a pass
+    /// admits the prepared tentative set (BYOK branch — Rust has no
+    /// subscription request cycle yet).
+    async fn validate_context(&self, messages: Vec<Value>) -> Result<(), String> {
+        let tentative = self.tentative_side.lock().unwrap().clone();
+        let prepared: HashSet<String> = messages
+            .iter()
+            .filter_map(|m| messages::id(m))
+            .filter(|id| tentative.contains(*id))
+            .map(str::to_string)
+            .collect();
+        let pending = *self.pending_side_budget_error.lock().unwrap();
+        let refuse = pending
+            || (!prepared.is_empty()
+                && self.app.load_chat(&self.chat_id).is_ok_and(|record| {
+                    !crate::side_chat::fits_side_context(
+                        &self.app,
+                        &record,
+                        &self.model,
+                        &messages,
+                        self.retry,
+                    )
+                }));
+        if refuse {
+            *self.pending_side_budget_error.lock().unwrap() = true;
+            return Err(crate::side_chat::SIDE_CONTEXT_BUDGET_ERROR.to_string());
+        }
+        self.admitted_side.lock().unwrap().extend(prepared);
+        Ok(())
     }
 
     fn on_event(&self, event: Value) {
@@ -1340,7 +1505,7 @@ fn append_turn_usage_entry(
 /// `agent.prompts` bool entries from the settings record (absent
 /// key = off). TS: `promptSwitches: effective.agent.prompts`
 /// (chat-handler.ts:744), consumed by `composePromptSegments`.
-fn prompt_switches_of(settings: &lh_core::settings::Settings) -> HashMap<String, bool> {
+pub(crate) fn prompt_switches_of(settings: &lh_core::settings::Settings) -> HashMap<String, bool> {
     let mut switches = HashMap::new();
     if let Some(prompts) = settings
         .0
@@ -1374,6 +1539,7 @@ pub(crate) fn spawn_turn(app: App, chat_id: String, input: TurnInput) {
                 probe_done: false,
                 run_error: Some(e.to_string()),
                 settle_failed: true,
+                pending_side_budget_error: false,
             },
         };
         // TS `onFinish` tail order (chat-handler.ts:921-965, spec 03
@@ -1405,9 +1571,14 @@ pub(crate) fn spawn_turn(app: App, chat_id: String, input: TurnInput) {
         // the projection is over threshold the summary starts NOW in
         // the background. Never awaited; deps are built fresh
         // (record + settings re-read) inside the builder.
-        app.kick_compaction(&chat_id, |app, chat_id| {
-            crate::compaction::build_compaction_deps(app, chat_id, None)
-        });
+        // The kick is skipped on a local side-budget refusal (TS
+        // `!pendingSideBudgetError`, chat-handler.ts:942) — Retry may
+        // cross only compaction its own preflight gate performs.
+        if !outcome.pending_side_budget_error {
+            app.kick_compaction(&chat_id, |app, chat_id| {
+                crate::compaction::build_compaction_deps(app, chat_id, None)
+            });
+        }
         app.emit(AppEvent::TurnSettled {
             chat_id: chat_id.clone(),
             error,
@@ -1465,11 +1636,40 @@ pub(crate) async fn start_wake_turn(
     if !crate::jobs::provider_key_present(app, &spec.provider) {
         return WakeStatus::Failed;
     }
-    // Compaction gate over the prospective list (saved + steers).
+    // Compaction gate over the prospective list (saved + prospective
+    // side entries + steers; chat-handler.ts:598-601,412-438).
+    let mut after_input = peek.messages().to_vec();
+    after_input.extend(pending.iter().cloned());
+    let side_entries = crate::side_chat::prospective_side_entries(app, &peek, &after_input);
     let mut projected = peek.messages().to_vec();
+    projected.extend(side_entries.iter().cloned());
     projected.extend(pending.iter().cloned());
     if let Some(deps) = crate::compaction::build_compaction_deps(app, chat_id, Some(projected)) {
         app.ensure_compacted(deps, chat_id).await;
+    }
+    // Hard side-context admission for the automatic batch (TS step 11,
+    // chat-handler.ts:602-609): oversized prospective exchanges refuse
+    // BEFORE claim/append — nothing is persisted, the pump keeps the
+    // steers pending. (TS scopes the refusal to subscription steers;
+    // Rust has no subscription cycle yet, so the wake seam refuses
+    // uniformly — delegated S2 law.)
+    {
+        let fresh = match app.load_chat(chat_id) {
+            Ok(record) => record,
+            Err(_) => return WakeStatus::Failed,
+        };
+        let pending_now = undelivered(fresh.messages(), &pending);
+        let mut after_now = fresh.messages().to_vec();
+        after_now.extend(pending_now.iter().cloned());
+        let entries_now = crate::side_chat::prospective_side_entries(app, &fresh, &after_now);
+        if !entries_now.is_empty() {
+            let mut live = fresh.messages().to_vec();
+            live.extend(entries_now.iter().cloned());
+            live.extend(pending_now.iter().cloned());
+            if !crate::side_chat::fits_side_context(app, &fresh, &spec, &live, false) {
+                return WakeStatus::Failed;
+            }
+        }
     }
     let lock = app.chat_lock(chat_id);
     let _g = lock.lock().await;
@@ -1521,13 +1721,16 @@ struct RunOutcome {
     probe_done: bool,
     run_error: Option<String>,
     settle_failed: bool,
+    /// The run refused on the side-context budget (TS
+    /// `pendingSideBudgetError`): settle-kick compaction is skipped.
+    pending_side_budget_error: bool,
 }
 
 async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutcome, AppError> {
     // Live-registration shape (TS chat-handler.ts:826-827):
     // allowDeferred is false for steers/continue; a steers wake marks
     // its cargo's wake agent by steer id.
-    let allow_deferred = !matches!(input, TurnInput::Steers(_) | TurnInput::Continue);
+    let allow_deferred = !matches!(input, TurnInput::Steers(_) | TurnInput::Continue { .. });
     let wake_steer_ids: Option<HashSet<String>> = match &input {
         TurnInput::Steers(msgs) => Some(
             msgs.iter()
@@ -1546,13 +1749,14 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
     let practice = record.kind() == ChatKind::Practice;
     let all = record.messages().to_vec();
 
+    let is_retry = matches!(&input, TurnInput::Continue { retry: true });
     // History handed to Pi, and the input messages (already saved write-ahead).
     let (mut history, prompt) = match input {
         TurnInput::Prompt(msgs) | TurnInput::Steers(msgs) => {
             let n = all.len().saturating_sub(msgs.len());
             (all[..n].to_vec(), Some(msgs))
         }
-        TurnInput::Continue => (all.clone(), None),
+        TurnInput::Continue { .. } => (all.clone(), None),
     };
     // Retry: omit a failed assistant tail from the model context (it stays on disk).
     if prompt.is_none() {
@@ -1563,6 +1767,48 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
             history.pop();
         }
     }
+    // Initial side delivery (TS `beforeCycle` steering analogue,
+    // chat-handler.ts:828-834): Pi's `prepareNextTurnWithContext`
+    // never fires before the FIRST request, so the host computes the
+    // prospective entries here and rides them transiently on the
+    // prompt (never in the write-ahead save). Budget law mirrors the
+    // TS `contextUpdates` check: oversized -> entries withheld, the
+    // pending budget error armed, and the first `validate_context`
+    // refuses through Pi's failed-response lifecycle.
+    let after_prefix: Vec<Value> = history
+        .iter()
+        .cloned()
+        .chain(prompt.clone().unwrap_or_default())
+        .collect();
+    let prospective = crate::side_chat::prospective_side_entries(app, &record, &after_prefix);
+    let initial_fits = prospective.is_empty() || {
+        let mut combined = after_prefix.clone();
+        combined.extend(prospective.iter().cloned());
+        crate::side_chat::fits_side_context(app, &record, &model, &combined, is_retry)
+    };
+    let initial_entries: Vec<Value> = if initial_fits {
+        prospective.clone()
+    } else {
+        Vec::new()
+    };
+    let initial_tentative: HashSet<String> = if initial_fits {
+        prospective
+            .iter()
+            .filter_map(|m| messages::id(m))
+            .map(str::to_string)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let initial_pending = !prospective.is_empty() && !initial_fits;
+    let prompt: Option<Vec<Value>> = match prompt {
+        Some(mut msgs) => {
+            msgs.extend(initial_entries.iter().cloned());
+            Some(msgs)
+        }
+        None if !initial_entries.is_empty() => Some(initial_entries.clone()),
+        None => None,
+    };
     let kind = lh_agent::agent_kind_for(practice, &all);
     let settings = app.inner.settings.load().unwrap_or_default();
     let tool_settings = ToolSettings {
@@ -1622,6 +1868,11 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         ctx: Mutex::new(ctx),
         posed: Mutex::new(vec![]),
         steps: Mutex::new(vec![]),
+        tentative_side: Mutex::new(initial_tentative),
+        admitted_side: Mutex::new(HashSet::new()),
+        pending_side_budget_error: Mutex::new(initial_pending),
+        initial_side_entries: initial_entries.clone(),
+        retry: is_retry,
     });
     let passed_len = history.len() + prompt.as_ref().map(Vec::len).unwrap_or(0);
     let live_run_id = run_id.clone();
@@ -1635,6 +1886,8 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         hooks: Hooks {
             finish_turn: true,
             prepare_arguments: true,
+            context_updates: true,
+            validate_context: true,
         },
         tool_execution: Some("parallel".into()),
         session_id: Some(chat_id.to_string()),
@@ -1685,6 +1938,30 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         }
         Err(e) => (vec![], Some(AppError::Pi(e.to_string()).to_string()), true),
     };
+    // Settlement side filter (TS chat-handler.ts:883): only ADMITTED
+    // tentative entries publish as delivery watermarks. Initial-call
+    // entries rode within `passed_len`, so their admitted subset is
+    // inserted explicitly before the new messages (run order); a
+    // sidecar-level throw (no transcript) admits none of them.
+    let tentative_side_ids = handler.tentative_side.lock().unwrap().clone();
+    let admitted_side_ids = handler.admitted_side.lock().unwrap().clone();
+    let new_messages: Vec<Value> = new_messages
+        .into_iter()
+        .filter(|m| match messages::id(m) {
+            Some(id) => !tentative_side_ids.contains(id) || admitted_side_ids.contains(id),
+            None => true,
+        })
+        .collect();
+    let admitted_initial: Vec<Value> = if pi_threw {
+        Vec::new()
+    } else {
+        handler
+            .initial_side_entries
+            .iter()
+            .filter(|m| messages::id(m).is_some_and(|id| admitted_side_ids.contains(id)))
+            .cloned()
+            .collect()
+    };
     let posed = handler.posed.lock().unwrap().clone();
     let mut first_assistant_id: Option<String> = None;
     let mut stamped: Vec<Value> = Vec::new();
@@ -1721,6 +1998,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         let tree = plan.clone().or_else(|| record.tree());
         plan_blocks_for(&pre, &stamped, tree.as_ref())
     };
+    record.messages_mut().extend(admitted_initial);
     record.messages_mut().extend(stamped);
     record.messages_mut().extend(blocks);
     if plan_changed {
@@ -1784,11 +2062,13 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         crate::extraction::trigger_extraction(app, chat_id);
     }
     let handoff = run_error.is_none() && !settle_failed && probe_done && kind == AgentKind::Prober;
+    let pending_side_budget_error = *handler.pending_side_budget_error.lock().unwrap();
     Ok(RunOutcome {
         persisted,
         probe_done: handoff,
         run_error,
         settle_failed,
+        pending_side_budget_error,
     })
 }
 
@@ -2106,7 +2386,9 @@ mod tests {
         assert_eq!(result.details, Value::Null);
         assert_eq!(
             result.content,
-            vec![json!({"type": "text", "text": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]"})]
+            vec![
+                json!({"type": "text", "text": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]"})
+            ]
         );
     }
 
@@ -2121,7 +2403,9 @@ mod tests {
         assert!(!result.is_error);
         assert_eq!(
             result.content,
-            vec![json!({"type": "text", "text": "Read image file [image/png]\n[Current model does not support images. The image will be omitted from this request.]"})]
+            vec![
+                json!({"type": "text", "text": "Read image file [image/png]\n[Current model does not support images. The image will be omitted from this request.]"})
+            ]
         );
         // Corrupt + non-vision: omission line first, note appended last
         // (TS pushes the note onto whichever base note was built).
@@ -2129,7 +2413,9 @@ mod tests {
         let result = read_image_tool_result(&corrupt, "image/png", &policy);
         assert_eq!(
             result.content,
-            vec![json!({"type": "text", "text": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]\n[Current model does not support images. The image will be omitted from this request.]"})]
+            vec![
+                json!({"type": "text", "text": "Read image file [image/png]\n[Image omitted: could not be resized below the inline image size limit.]\n[Current model does not support images. The image will be omitted from this request.]"})
+            ]
         );
     }
 

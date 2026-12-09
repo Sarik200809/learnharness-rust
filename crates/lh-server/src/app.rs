@@ -24,6 +24,21 @@ pub enum AppError {
     /// No model configured for the needed slot (TS: `models_not_configured`, 503).
     #[error("no model is configured; choose one in Settings → Models")]
     ModelsNotConfigured,
+    /// The side conversation already has a live answer (TS: side-chat
+    /// ask 409, `{"error":"This side conversation is still being answered"}`).
+    #[error("This side conversation is still being answered")]
+    SideBusy,
+    /// The resolved provider has no key (TS: `provider_key_missing`,
+    /// 503; settings.ts:172-180 envelope wording via the jobs helper).
+    #[error("{}", crate::jobs::provider_key_missing_error(provider))]
+    ProviderKeyMissing {
+        provider: String,
+        slots: Vec<String>,
+    },
+    /// No such side thread on the chat (TS ask/watch 404,
+    /// `{"error":"Unknown side conversation"}`).
+    #[error("Unknown side conversation")]
+    SideThreadNotFound,
     #[error("{0}")]
     Invalid(String),
     #[error("storage: {0}")]
@@ -138,6 +153,12 @@ pub enum AppEvent {
     JobsChanged {
         chat_id: String,
     },
+    /// Side-chat threads or a live side run changed for a chat. TS:
+    /// `side-chats-changed {chatId}` (src/core/events.ts; emitted by
+    /// the side-chat service on ask/settle/setOpen).
+    SideChatsChanged {
+        chat_id: String,
+    },
     /// An extraction run for a chat changed phase (`running: true`) or
     /// finished (`false`). TS: `activity-changed` emissions from the
     /// extraction registry (`extraction.ts:1022,1030,1364`).
@@ -232,6 +253,20 @@ pub(crate) struct Inner {
     /// replaces it (tests inject blocking doubles to pin the
     /// audit-gate serialization, abort, and deletion-guard laws).
     pub extraction_auditor: Mutex<Option<Arc<dyn crate::extraction::Auditor>>>,
+    /// Deepgram grant slot (STT1). `None` = the production
+    /// `ReqwestDeepgramGrant`; `set_deepgram_grant` injects a stub in
+    /// tests (mirrors the `search_provider` slot above — an Inner
+    /// slot, not an `AppConfig` field, so config literals are stable).
+    pub deepgram_grant: Mutex<Option<Arc<dyn crate::stt::DeepgramGrant>>>,
+    /// Live side-answer registry: (chat_id, thread_id) → run (TS
+    /// `__lhSideChatService` runs map, side-chat.ts:64). The mutex is
+    /// held across dedupe-check + persist + insert in `ask` (brief
+    /// synchronous store IO, no awaits inside).
+    pub side_runs: Mutex<HashMap<(String, String), Arc<crate::side_chat::SideRun>>>,
+    /// Side answerer slot. `App::start` wires the production
+    /// `PiSideAnswerer`; `set_side_answerer` replaces it (tests inject
+    /// blocking/immediate doubles — TS's `engineFor` seam).
+    pub side_answerer: Mutex<Option<Arc<dyn crate::side_chat::SideAnswerer>>>,
     /// Source organization (`<data>/graph/source-organization.json`):
     /// folders + placements, sharing the graph store (one format
     /// stamp). Written by the notes import door's admission
@@ -297,6 +332,12 @@ impl App {
                 pi.clone(),
                 config.faux_scripts.clone(),
             ));
+        // Production side answerer (TS `streamSideAnswer` over the
+        // sidecar): slot-initialized like the summarizer so an
+        // injected override simply replaces it.
+        let production_side_answerer: Arc<dyn crate::side_chat::SideAnswerer> = Arc::new(
+            crate::side_chat::PiSideAnswerer::new(pi.clone(), config.faux_scripts.clone()),
+        );
         let jobs = lh_store::JobStore::new(&config.data_dir);
         let graph = lh_store::GraphStore::new(&config.data_dir);
         let source_organization =
@@ -325,6 +366,9 @@ impl App {
                 graph,
                 extraction: Arc::new(crate::extraction::ExtractionRuntime::new()),
                 extraction_auditor: Mutex::new(None),
+                deepgram_grant: Mutex::new(None),
+                side_runs: Mutex::new(HashMap::new()),
+                side_answerer: Mutex::new(Some(production_side_answerer)),
                 source_organization,
                 demo_verifier: Mutex::new(None),
             }),
@@ -395,6 +439,92 @@ impl App {
     /// `None` restores the production reqwest fetcher.
     pub fn set_web_fetch(&self, fetcher: Option<Arc<dyn crate::search::WebFetch>>) {
         *self.inner.web_fetch.lock().unwrap() = fetcher;
+    }
+
+    /// Inject the Deepgram token-grant seam (tests stub the wire call;
+    /// no network). `None` restores the production reqwest grant.
+    /// Mirrors `set_search_provider`. TS: the token route's `fetch`
+    /// (`app/api/stt/token/route.ts:39`).
+    pub fn set_deepgram_grant(&self, grant: Option<Arc<dyn crate::stt::DeepgramGrant>>) {
+        *self.inner.deepgram_grant.lock().unwrap() = grant;
+    }
+
+    /// Mint a short-lived Deepgram dictation token (TS
+    /// `GET /api/stt/token`): the real key stays server-side; failures
+    /// carry the TS status + exact message in [`crate::stt::SttError`].
+    pub async fn mint_deepgram_token(&self) -> Result<String, crate::stt::SttError> {
+        let injected = self.inner.deepgram_grant.lock().unwrap().clone();
+        match injected {
+            Some(grant) => crate::stt::mint_deepgram_token(self, grant.as_ref()).await,
+            None => {
+                let prod = crate::stt::ReqwestDeepgramGrant::new();
+                crate::stt::mint_deepgram_token(self, &prod).await
+            }
+        }
+    }
+
+    /// The runtime dictation engine selection for the settings
+    /// summary (TS `dictationEngine`, `app/api/settings/route.ts:30-32`),
+    /// including the malformed-record snapshot gate.
+    pub fn dictation_engine(&self) -> Option<lh_core::dictation::DictationEngine> {
+        crate::stt::dictation_engine(self)
+    }
+
+    /// Whether a custom-STT credential is bound to the currently
+    /// saved custom transcription URL. TS: `customSttKeyGet`
+    /// (`src/server/custom-stt-key.ts:23-27`).
+    pub fn custom_stt_key_present(&self) -> bool {
+        crate::stt::custom_stt_key_present(self)
+    }
+
+    /// Set (`Some(key)`) or clear (`None`) the credential bound to
+    /// `base_url`, which must normalize to the saved dictation URL
+    /// (else the TS 409). TS: `customSttKeyMutation`
+    /// (`src/server/custom-stt-key.ts:29-55`).
+    pub fn set_custom_stt_key(
+        &self,
+        base_url: &str,
+        key: Option<&str>,
+    ) -> Result<(), crate::stt::SttError> {
+        crate::stt::set_custom_stt_key(self, base_url, key)
+    }
+
+    /// Replace the dictation settings section from a JSON body:
+    /// strict parse, then clear-on-rebind (the previous custom-STT
+    /// credential is cleared BEFORE the settings write when the URL
+    /// changes; a failed clear aborts the write). TS:
+    /// `parseDictationSettingsBody` + the section route's rebind hook
+    /// (`src/server/settings-body.ts:480-489`,
+    /// `app/api/settings/[section]/route.ts:148-156`).
+    pub fn set_dictation_settings(
+        &self,
+        body: &Value,
+    ) -> Result<lh_core::settings::DictationSettings, crate::stt::SttError> {
+        crate::stt::set_dictation_settings(self, body)
+    }
+
+    /// Inject the side answerer (the tool-less side call), replacing
+    /// the production `PiSideAnswerer` wired at `App::start`. Tests
+    /// inject immediate/blocking doubles; production never calls this.
+    /// TS: the `engineFor` seam (side-chat.ts:32-37).
+    pub fn set_side_answerer(&self, answerer: Arc<dyn crate::side_chat::SideAnswerer>) {
+        *self.inner.side_answerer.lock().unwrap() = Some(answerer);
+    }
+
+    /// The side answerer for one ask: the injected override when set,
+    /// else the production Pi-backed one from the slot.
+    pub(crate) fn side_answerer_seam(&self) -> Arc<dyn crate::side_chat::SideAnswerer> {
+        self.inner
+            .side_answerer
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                Arc::new(crate::side_chat::PiSideAnswerer::new(
+                    self.inner.pi.clone(),
+                    self.inner.config.faux_scripts.clone(),
+                ))
+            })
     }
 
     /// Inject the extraction auditor, replacing the production Pi

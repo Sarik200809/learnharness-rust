@@ -19,9 +19,14 @@ pub mod compaction;
 pub mod extraction;
 pub mod pricing;
 pub mod search;
+pub mod side_chat;
 pub mod stt;
 pub mod view;
 
+pub use side_chat::{
+    PiSideAnswerer, SideAnswerOutcome, SideAnswerOutcomeKind, SideAnswerRequest, SideAnswerer,
+    SideAskAttach, SideStreamEvent, SIDE_CONTEXT_BUDGET_ERROR,
+};
 pub use search::{FetchedPage, SearchHit, SearchProvider, WebFetch};
 pub use stt::{DeepgramGrant, ReqwestDeepgramGrant, SttError};
 

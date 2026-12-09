@@ -1199,6 +1199,8 @@ async fn run_subagent_loop(
         hooks: Hooks {
             finish_turn: false,
             prepare_arguments: true,
+            context_updates: false,
+            validate_context: false,
         },
         tool_execution: Some("parallel".into()),
         session_id: Some(new_id("run")),
@@ -1911,6 +1913,8 @@ async fn run_pdf_reader_driver(
             hooks: Hooks {
                 finish_turn: true,
                 prepare_arguments: true,
+                context_updates: false,
+                validate_context: false,
             },
             tool_execution: Some("parallel".into()),
             session_id: Some(session_id.clone()),
@@ -4003,6 +4007,7 @@ mod tests {
         );
         assert_eq!(feed[0].context_limit, None);
         app.inner.job_runs.lock().unwrap().remove(job.id());
+        app.job_update(job.id(), &patch(vec![("status", json!("done"))]));
         app.delete_chat("chat_live").unwrap();
         assert!(app.inner.jobs.list_jobs("chat_live").is_empty());
         assert!(app.load_chat("chat_live").is_err());

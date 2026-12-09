@@ -257,6 +257,35 @@ async function agentRun(p) {
 					return r?.action ? { action: r.action } : undefined;
 				}
 			: undefined,
+		// Side-chat delivery (faithful Q1=a): Pi's prepareNextTurnWithContext
+		// seam fires after a completed turn, before the next request; the
+		// AgentLoopTurnUpdate return shape is {messages} (append-only) or
+		// undefined — see @earendil-works/pi-agent-core types.d.ts
+		// AgentLoopTurnUpdate. Mirrors TS teacher-agent.ts:403-407.
+		prepareNextTurnWithContext: p.hooks?.contextUpdates
+			? async (turn) => {
+					const r = await callHost("hook.contextUpdates", {
+						runId: p.runId,
+						messages: turn.context.messages,
+					});
+					return r?.messages?.length ? { messages: r.messages } : undefined;
+				}
+			: undefined,
+		// Final request validation (TS validateContext via prepareRequest,
+		// teacher-agent.ts:410-429): runs before EVERY request incl. the
+		// first, after prepared/queued messages joined. A host {error}
+		// throws here; Pi's runWithLifecycle synthesizes the zero-usage
+		// error assistant (handleRunFailure) — verified empirically.
+		prepareRequest: p.hooks?.validateContext
+			? async (request) => {
+					const r = await callHost("hook.validateContext", {
+						runId: p.runId,
+						messages: request.context.messages,
+					});
+					if (r?.error) throw new Error(r.error);
+					return undefined;
+				}
+			: undefined,
 	});
 	runs.set(p.runId, { agent, controller: runAbort });
 

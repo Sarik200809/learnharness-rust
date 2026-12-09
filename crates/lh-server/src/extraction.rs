@@ -9,9 +9,11 @@
 //! Seams:
 //! - The AUDITOR is the agentic identity loop ([`PiAuditor`]) behind
 //!   the [`Auditor`] trait; [`StubAuditor`] remains as a test double.
-//!   [`NoopLayoutSettler`], called inside the audit lock after the
-//!   merge, where TS runs `settleGraphLayout`). Deviation: graph layout
-//!   does not settle until the d3 port lands in its own batch.
+//!   [`GraphLayoutSettler`], called inside the audit lock after the
+//!   merge, where TS runs `settleGraphLayout` — the real d3-force port
+//!   settle since S4 (wired in `App::start`); [`NoopLayoutSettler`]
+//!   remains the `ExtractionRuntime::new` default for direct
+//!   construction.
 //! - Admission checks configuration + provider keys only; engine
 //!   resolution (TS's third leg) surfaces at the first stage call
 //!   (delegated F2 default). Both front doors run here: the chat door
@@ -29,12 +31,14 @@ use async_trait::async_trait;
 use lh_core::chat::{ChatKind, ExtractionRunUsage, ExtractionStageUsage, ExtractionStages};
 use lh_core::coverage::{batch_runs, coverage_of, CoverageEntry, CoverageOf, CoverageSlot};
 use lh_core::graph::{
-    chunk_notes, create_proposition_candidate_search, get_graph, merge_findings_plan,
+    chunk_notes, create_proposition_candidate_search, derive_view, get_graph, merge_findings_plan,
     mint_prefixed_id, proposition_candidate_batch, source_digest, CandidateProposition,
-    CandidateRequest, EmissionStats, GraphNode, IdentityLink, LedgerOp, NotesSource,
+    CandidateRequest, EmissionStats, GraphNode, IdentityLink, LedgerOp, NotesSource, Position,
     PropositionCandidateSearch, SessionFindings,
 };
 use lh_core::ids::{new_id, now_iso, now_ms, uuid_v4};
+use lh_core::layout::incremental_layout;
+use lh_core::session_clusters::{attach_imp_to_communities, birth_session_partition};
 use lh_pi_client::RunHandler;
 use lh_pi_protocol::{
     AgentRunParams, FinishTurnParams, FinishTurnResult, Hooks, ModelSpec, ToolExecuteParams,
@@ -44,7 +48,7 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::app::{App, AppEvent};
+use crate::app::{App, AppError, AppEvent};
 
 /// The preparation-abort sentinel for the `prepareStages` seam: the
 /// future resolves `Err(Aborted)` (or the row's cancel token fires) to
@@ -239,15 +243,18 @@ fn effective_auditor(app: &App) -> Arc<dyn Auditor> {
 }
 
 /// The post-merge layout settle seam, called INSIDE the audit lock
-/// after the merge appends (TS `settleGraphLayout`, `extraction.ts:1323`).
-/// Deviation (delegated F2 default): the production default is a no-op
-/// until the d3 layout port lands in its own batch.
+/// after the merge appends (TS `settleGraphLayout`, `extraction.ts:1323`,
+/// `core/layout-settle.ts:26-54`). Production is [`GraphLayoutSettler`]
+/// (wired in `App::start` since S4); [`NoopLayoutSettler`] remains the
+/// `ExtractionRuntime::new` default for direct-construction tests.
 #[async_trait]
 pub trait LayoutSettler: Send + Sync {
     async fn settle(&self) -> Result<(), String>;
 }
 
-/// The no-op production settler (see the trait doc deviation).
+/// The no-op settler: the `ExtractionRuntime::new` default (tests that
+/// construct a runtime directly; production goes through `App::start`,
+/// which wires [`GraphLayoutSettler`]).
 pub struct NoopLayoutSettler;
 
 #[async_trait]
@@ -255,6 +262,56 @@ impl LayoutSettler for NoopLayoutSettler {
     async fn settle(&self) -> Result<(), String> {
         Ok(())
     }
+}
+
+/// The production settler: TS `settleGraphLayout`
+/// (`core/layout-settle.ts:26-54`) over the typed graph store. The
+/// settle is pure sequential compute (the d3-force port is
+/// deterministic and single-threaded by design), so it runs on a
+/// blocking thread via `spawn_blocking` — no parallelism, no async
+/// store IO inside.
+pub struct GraphLayoutSettler {
+    pub graph: lh_store::GraphStore,
+}
+
+#[async_trait]
+impl LayoutSettler for GraphLayoutSettler {
+    async fn settle(&self) -> Result<(), String> {
+        let graph = self.graph.clone();
+        tokio::task::spawn_blocking(move || settle_blocking(&graph))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+}
+
+/// The settle body, synchronously: read the ledgers, derive the view,
+/// partition birth sessions over the stored propositions with imp
+/// nodes attached, run the incremental layout warm-started from the
+/// positions ledger, and replace the ledger wholesale. An empty graph
+/// (no stored nodes) returns without writing — TS parity
+/// (`layout-settle.ts:32-33`). The TS pass-through of
+/// `logicalEdges`/`impLinks` has no effect here: the settle passes no
+/// depth anchor, and in off mode those lists feed only the depth
+/// pass (`layout.ts:319,344` are both under `mode !== "off"`), so
+/// `incremental_layout`'s off-mode signature is exact for this call.
+fn settle_blocking(graph: &lh_store::GraphStore) -> Result<(), String> {
+    let node_lines = graph.read_nodes().map_err(|e| e.to_string())?;
+    let chain_lines = graph.read_chains().map_err(|e| e.to_string())?;
+    let derived = get_graph(&node_lines, &chain_lines);
+    if derived.nodes.is_empty() {
+        return Ok(());
+    }
+    let view = derive_view(&derived);
+    let previous: HashMap<String, Position> = graph.read_positions_typed().into_iter().collect();
+    let mut communities = birth_session_partition(&derived.nodes);
+    attach_imp_to_communities(&mut communities, &derived.nodes, &derived.chains);
+    let node_ids: Vec<String> = view.nodes.iter().map(|n| n.id.clone()).collect();
+    let out = incremental_layout(&node_ids, &view.edges, &previous, &communities)
+        .map_err(|e| e.to_string())?;
+    graph
+        .write_positions_typed(&out, &now_iso())
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Live per-stage usage accumulation on a registry row.
@@ -308,6 +365,15 @@ impl ExtractionRuntime {
             auditor: Arc::new(PiAuditor),
             settler: Arc::new(NoopLayoutSettler),
         }
+    }
+
+    /// A runtime with an explicit layout settler (production:
+    /// `GraphLayoutSettler`, wired in `App::start`). Additive over
+    /// [`ExtractionRuntime::new`], which keeps the no-op default.
+    pub fn with_settler(settler: Arc<dyn LayoutSettler>) -> Self {
+        let mut runtime = Self::new();
+        runtime.settler = settler;
+        runtime
     }
 
     pub(crate) fn auditor(&self) -> Arc<dyn Auditor> {
@@ -527,7 +593,7 @@ fn set_extraction_error(app: &App, chat_id: &str, message: String) {
     lru_insert(&mut errors, chat_id, message);
 }
 
-fn clear_extraction_error(app: &App, chat_id: &str) {
+pub(crate) fn clear_extraction_error(app: &App, chat_id: &str) {
     app.inner
         .extraction
         .errors
@@ -980,6 +1046,8 @@ async fn extract_stage(
         hooks: Hooks {
             finish_turn: true,
             prepare_arguments: true,
+            context_updates: false,
+            validate_context: false,
         },
         tool_execution: Some("parallel".into()),
         session_id: Some(new_id("run")),
@@ -1505,6 +1573,8 @@ impl Auditor for PiAuditor {
             hooks: Hooks {
                 finish_turn: true,
                 prepare_arguments: true,
+                context_updates: false,
+                validate_context: false,
             },
             tool_execution: Some("parallel".into()),
             session_id: Some(new_id("run")),
@@ -1845,9 +1915,9 @@ async fn execute_one_batch(
         };
         applied.map_err(|e| soft_failure(e.to_string()))?;
     }
-    // Layout settle, still inside the audit lock (no-op production
-    // default this wave — see the trait doc). A settle failure after
-    // the checkpoint still fails the batch (TS chat-door asymmetry).
+    // Layout settle, still inside the audit lock (see the trait doc).
+    // A settle failure after the checkpoint still fails the batch
+    // (TS chat-door asymmetry).
     rt.settler().settle().await.map_err(soft_failure)?;
     Ok(plan.stats)
 }
@@ -2181,7 +2251,93 @@ impl App {
         }
         true
     }
+
+    /// Commit a live-physics rest state (TS `commitPositions`,
+    /// `src/server/commit-positions.ts:34-72`; route
+    /// `PUT /api/graph/positions`). Sanitizes the payload against the
+    /// derived view's ids (propositions + `arg_` implication nodes):
+    /// unknown ids and non-object or non-finite coordinates drop,
+    /// finite coordinates clamp to ±`MAX_COORD`. A non-object payload
+    /// is invalid at this typed seam ([`AppError::Invalid`] carrying
+    /// the TS route's `invalid JSON body` line; the route's JSON-parse
+    /// 400 itself belongs to lh-http). An empty sanitized result
+    /// writes nothing and returns the empty map. Otherwise the
+    /// sanitized subset REPLACES the whole positions ledger — and if
+    /// any known id is missing from it (the graph grew mid-drag), one
+    /// settle runs with the client's positions as the warm-start
+    /// anchors. Returns the PRE-settle sanitized map (TS return
+    /// parity: `commitPositions` returns `positions` as written,
+    /// before the absorbing settle replaces the file).
+    pub async fn commit_positions(
+        &self,
+        payload: &Value,
+    ) -> Result<serde_json::Map<String, Value>, AppError> {
+        let Some(raw) = payload.as_object() else {
+            return Err(AppError::Invalid("invalid JSON body".into()));
+        };
+        let store = &self.inner.graph;
+        let node_lines = store
+            .read_nodes()
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        let chain_lines = store
+            .read_chains()
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        let view = derive_view(&get_graph(&node_lines, &chain_lines));
+        let known: HashSet<&str> = view.nodes.iter().map(|n| n.id.as_str()).collect();
+
+        let mut sanitized: Vec<(String, Position)> = Vec::new();
+        let mut out = serde_json::Map::new();
+        for (id, value) in raw {
+            if !known.contains(id.as_str()) {
+                continue;
+            }
+            let Some(point) = value.as_object() else {
+                continue;
+            };
+            let (Some(x), Some(y)) = (
+                point.get("x").and_then(Value::as_f64),
+                point.get("y").and_then(Value::as_f64),
+            ) else {
+                continue;
+            };
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
+            let clamped_x = x.clamp(-MAX_COORD, MAX_COORD);
+            let clamped_y = y.clamp(-MAX_COORD, MAX_COORD);
+            sanitized.push((
+                id.clone(),
+                Position {
+                    x: clamped_x,
+                    y: clamped_y,
+                },
+            ));
+            let mut entry = serde_json::Map::new();
+            entry.insert("x".to_string(), json!(clamped_x));
+            entry.insert("y".to_string(), json!(clamped_y));
+            out.insert(id.clone(), Value::Object(entry));
+        }
+        if sanitized.is_empty() {
+            return Ok(out);
+        }
+        store
+            .write_positions_typed(&sanitized, &now_iso())
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        if view.nodes.iter().any(|n| !out.contains_key(&n.id)) {
+            GraphLayoutSettler {
+                graph: store.clone(),
+            }
+            .settle()
+            .await
+            .map_err(AppError::Store)?;
+        }
+        Ok(out)
+    }
 }
+
+/// Max |x| or |y| accepted by the positions commit — TS `MAX_COORD`
+/// (`commit-positions.ts:27`).
+const MAX_COORD: f64 = 1e6;
 
 // ─── the notes import door (F2d) ────────────────────────────────────────────
 

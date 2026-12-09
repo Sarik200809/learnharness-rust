@@ -43,6 +43,19 @@ pub trait RunHandler: Send + Sync {
     }
     /// Map stored messages to model-facing messages (strip app metadata).
     async fn convert_to_llm(&self, messages: Vec<Value>) -> Vec<Value>;
+    /// Fresh entries to append before the next internal model call
+    /// (Pi `prepareNextTurnWithContext`; TS `contextUpdates`,
+    /// chat-handler.ts:714-735). Default: append nothing.
+    async fn context_updates(&self, _messages: Vec<Value>) -> Vec<Value> {
+        Vec::new()
+    }
+    /// Validate the assembled request context before dispatch (Pi
+    /// `prepareRequest`; TS `validateContext`, chat-handler.ts:698-713).
+    /// `Err(message)` refuses the request: the sidecar throws it through
+    /// Pi's failed-response lifecycle. Default: admit.
+    async fn validate_context(&self, _messages: Vec<Value>) -> Result<(), String> {
+        Ok(())
+    }
     /// A streamed Pi `AgentEvent` for this run.
     fn on_event(&self, _event: Value) {}
 }
@@ -62,19 +75,31 @@ impl SidecarConfig {
     /// otherwise `node` on PATH and the script relative to the workspace or
     /// the executable.
     pub fn discover() -> Self {
-        let node = std::env::var_os("LH_NODE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("node"));
-        let script = std::env::var_os("LH_PI_HOST").map(PathBuf::from).unwrap_or_else(|| {
-            let candidates = [
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sidecar/pi-host/src/main.mjs"),
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("pi-host/src/main.mjs")))
-                    .unwrap_or_default(),
-                PathBuf::from("sidecar/pi-host/src/main.mjs"),
-            ];
-            candidates.into_iter().find(|p| p.exists()).unwrap_or_else(|| PathBuf::from("sidecar/pi-host/src/main.mjs"))
-        });
-        Self { node, script, env: vec![] }
+        let node = std::env::var_os("LH_NODE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("node"));
+        let script = std::env::var_os("LH_PI_HOST")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let candidates = [
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                        .join("../../sidecar/pi-host/src/main.mjs"),
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.join("pi-host/src/main.mjs")))
+                        .unwrap_or_default(),
+                    PathBuf::from("sidecar/pi-host/src/main.mjs"),
+                ];
+                candidates
+                    .into_iter()
+                    .find(|p| p.exists())
+                    .unwrap_or_else(|| PathBuf::from("sidecar/pi-host/src/main.mjs"))
+            });
+        Self {
+            node,
+            script,
+            env: vec![],
+        }
     }
 }
 
@@ -134,15 +159,25 @@ impl PiClient {
                 match (env.id, env.method.as_deref()) {
                     // a callback request from the sidecar
                     (Some(id), Some(method)) => {
-                        let Some(inner) = reader_inner.upgrade() else { break };
+                        let Some(inner) = reader_inner.upgrade() else {
+                            break;
+                        };
                         let runs = runs.clone();
                         let method = method.to_string();
                         let params = env.params.unwrap_or(Value::Null);
                         tokio::spawn(async move {
                             let reply = handle_callback(&runs, &method, params).await;
                             let env = match reply {
-                                Ok(result) => Envelope { id: Some(id), result: Some(result), ..Default::default() },
-                                Err(message) => Envelope { id: Some(id), error: Some(RpcError { message }), ..Default::default() },
+                                Ok(result) => Envelope {
+                                    id: Some(id),
+                                    result: Some(result),
+                                    ..Default::default()
+                                },
+                                Err(message) => Envelope {
+                                    id: Some(id),
+                                    error: Some(RpcError { message }),
+                                    ..Default::default()
+                                },
                             };
                             let _ = write_line(&inner.stdin, &env).await;
                         });
@@ -150,7 +185,10 @@ impl PiClient {
                     // a notification
                     (None, Some(method)) => {
                         if method == method::AGENT_EVENT {
-                            if let Some(p) = env.params.and_then(|p| serde_json::from_value::<AgentEventParams>(p).ok()) {
+                            if let Some(p) = env
+                                .params
+                                .and_then(|p| serde_json::from_value::<AgentEventParams>(p).ok())
+                            {
                                 if let Some(h) = runs.lock().await.get(&p.run_id).cloned() {
                                     h.on_event(p.event);
                                 }
@@ -189,14 +227,20 @@ impl PiClient {
     }
 
     /// Send a request and await the typed result.
-    pub async fn call<P: Serialize, R: DeserializeOwned>(&self, method: &str, params: &P) -> Result<R, PiError> {
+    pub async fn call<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, PiError> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.inner.pending.lock().await.insert(id, tx);
         let env = Envelope {
             id: Some(id),
             method: Some(method.to_string()),
-            params: Some(serde_json::to_value(params).map_err(|e| PiError::Protocol(e.to_string()))?),
+            params: Some(
+                serde_json::to_value(params).map_err(|e| PiError::Protocol(e.to_string()))?,
+            ),
             ..Default::default()
         };
         write_line(&self.inner.stdin, &env).await?;
@@ -205,7 +249,11 @@ impl PiClient {
     }
 
     /// Run a Pi agent to completion. Callbacks and events go to `handler`.
-    pub async fn run_agent(&self, params: AgentRunParams, handler: Arc<dyn RunHandler>) -> Result<AgentRunResult, PiError> {
+    pub async fn run_agent(
+        &self,
+        params: AgentRunParams,
+        handler: Arc<dyn RunHandler>,
+    ) -> Result<AgentRunResult, PiError> {
         let run_id = params.run_id.clone();
         self.inner.runs.lock().await.insert(run_id.clone(), handler);
         let result = self.call(method::AGENT_RUN, &params).await;
@@ -214,19 +262,35 @@ impl PiClient {
     }
 
     pub async fn abort(&self, run_id: &str) -> Result<(), PiError> {
-        let _: Value = self.call(method::AGENT_ABORT, &serde_json::json!({ "runId": run_id })).await?;
+        let _: Value = self
+            .call(method::AGENT_ABORT, &serde_json::json!({ "runId": run_id }))
+            .await?;
         Ok(())
     }
 
     pub async fn steer(&self, run_id: &str, message: Value) -> Result<bool, PiError> {
-        let v: Value = self.call(method::AGENT_STEER, &serde_json::json!({ "runId": run_id, "message": message })).await?;
+        let v: Value = self
+            .call(
+                method::AGENT_STEER,
+                &serde_json::json!({ "runId": run_id, "message": message }),
+            )
+            .await?;
         Ok(v.get("ok").and_then(Value::as_bool).unwrap_or(false))
     }
 
     pub async fn set_env(&self, vars: &[(String, Option<String>)]) -> Result<(), PiError> {
-        let map: serde_json::Map<String, Value> =
-            vars.iter().map(|(k, v)| (k.clone(), v.clone().map(Value::String).unwrap_or(Value::Null))).collect();
-        let _: Value = self.call(method::ENV_SET, &serde_json::json!({ "vars": map })).await?;
+        let map: serde_json::Map<String, Value> = vars
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.clone().map(Value::String).unwrap_or(Value::Null),
+                )
+            })
+            .collect();
+        let _: Value = self
+            .call(method::ENV_SET, &serde_json::json!({ "vars": map }))
+            .await?;
         Ok(())
     }
 
@@ -258,13 +322,24 @@ async fn write_line(stdin: &Mutex<ChildStdin>, env: &Envelope) -> Result<(), PiE
     let mut line = serde_json::to_string(env).map_err(|e| PiError::Protocol(e.to_string()))?;
     line.push('\n');
     let mut w = stdin.lock().await;
-    w.write_all(line.as_bytes()).await.map_err(|_| PiError::Closed)?;
+    w.write_all(line.as_bytes())
+        .await
+        .map_err(|_| PiError::Closed)?;
     w.flush().await.map_err(|_| PiError::Closed)
 }
 
 async fn handle_callback(runs: &Runs, method: &str, params: Value) -> Result<Value, String> {
-    let run_id = params.get("runId").and_then(Value::as_str).unwrap_or_default().to_string();
-    let handler = runs.lock().await.get(&run_id).cloned().ok_or_else(|| format!("unknown run {run_id}"))?;
+    let run_id = params
+        .get("runId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let handler = runs
+        .lock()
+        .await
+        .get(&run_id)
+        .cloned()
+        .ok_or_else(|| format!("unknown run {run_id}"))?;
     let to_val = |v: Result<Value, serde_json::Error>| v.map_err(|e| e.to_string());
     match method {
         method::TOOL_EXECUTE => {
@@ -276,9 +351,24 @@ async fn handle_callback(runs: &Runs, method: &str, params: Value) -> Result<Val
             to_val(serde_json::to_value(handler.finish_turn(p).await))
         }
         method::HOOK_CONVERT_TO_LLM => {
-            let p: ConvertToLlmParams = serde_json::from_value(params).map_err(|e| e.to_string())?;
+            let p: ConvertToLlmParams =
+                serde_json::from_value(params).map_err(|e| e.to_string())?;
             let messages = handler.convert_to_llm(p.messages).await;
             to_val(serde_json::to_value(ConvertToLlmResult { messages }))
+        }
+        method::HOOK_CONTEXT_UPDATES => {
+            let p: ContextUpdatesParams =
+                serde_json::from_value(params).map_err(|e| e.to_string())?;
+            let messages = handler.context_updates(p.messages).await;
+            to_val(serde_json::to_value(ContextUpdatesResult { messages }))
+        }
+        method::HOOK_VALIDATE_CONTEXT => {
+            let p: ValidateContextParams =
+                serde_json::from_value(params).map_err(|e| e.to_string())?;
+            let result = ValidateContextResult {
+                error: handler.validate_context(p.messages).await.err(),
+            };
+            to_val(serde_json::to_value(result))
         }
         other => Err(format!("unknown callback {other}")),
     }
