@@ -2159,7 +2159,9 @@ fn canonical_or_parent(p: &Path) -> PathBuf {
 /// TS `resolveSourcePath` (fs-shared.ts:182-188) narrowed to D2:
 /// home-relative expansion, sensitive guard, and the settings
 /// file-access policy (`agent.fileAccess`, read fresh) containment.
-fn resolve_source_path(app: &App, raw: &str) -> Result<PathBuf, String> {
+/// Shared with the `show_image` intercept in `turn.rs` (same policy
+/// law as the job admission checks above).
+pub(crate) fn resolve_source_path(app: &App, raw: &str) -> Result<PathBuf, String> {
     let home = dirs_home();
     let lexical = if raw.is_empty() || raw == "~" {
         home.clone()

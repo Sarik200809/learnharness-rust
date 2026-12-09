@@ -24,10 +24,11 @@ lh-pi-protocol = { path = "crates/lh-pi-protocol" }
 lh-pi-client = { path = "crates/lh-pi-client" }
 lh-agent = { path = "crates/lh-agent" }
 lh-server = { path = "crates/lh-server" }
+lh-media = { path = "crates/lh-media" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time", "fs", "net"] }
 tokio-util = "0.7"
 thiserror = "2"
 anyhow = "1"
@@ -41,6 +42,8 @@ async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 sha2 = "0.10"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 
 [profile.dev]

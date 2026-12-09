@@ -17,7 +17,6 @@ const NOT_YET_EXECUTABLE: &[&str] = &[
     "pdf",
     "demo",
     "visual",
-    "show_image",
     "list_sessions",
     "list_propositions",
 ];
@@ -55,7 +54,7 @@ fn registry(kind: AgentKind, s: &ToolSettings) -> Vec<ToolDecl> {
         }
         AgentKind::Teacher => {
             let mut out = vec![if s.explain { explain() } else { quiz() }, ask()];
-            out.extend([read(), ls(), find(), grep(), show_image(), plan_init()]);
+            out.extend([read(), ls(), find(), grep(), show_image(true), plan_init()]);
             if s.research {
                 out.push(research());
             }
@@ -74,6 +73,7 @@ fn registry(kind: AgentKind, s: &ToolSettings) -> Vec<ToolDecl> {
             out
         }
         // Practice uses ordinary final prose: no `send_to_user`.
+        // `show_image` last, after the graph tools (practice.ts:220-222).
         AgentKind::Practice => vec![
             problem(),
             conclude(),
@@ -85,6 +85,7 @@ fn registry(kind: AgentKind, s: &ToolSettings) -> Vec<ToolDecl> {
             pdf(),
             list_sessions(),
             list_propositions(),
+            show_image(false),
         ],
     }
 }
@@ -838,11 +839,19 @@ fn pdf() -> ToolDecl {
     )
 }
 
-/// `src/agent/tools/show-image.ts`.
-fn show_image() -> ToolDecl {
+/// `src/agent/tools/show-image.ts` (`createShowImageTool`, :29-35): the
+/// visual-annotation sentence joins only when `can_annotate` (teacher);
+/// practice carries `canAnnotate: false` and omits it (practice.ts:221).
+fn show_image(can_annotate: bool) -> ToolDecl {
+    let mut description =
+        "Show one of the learner's image files (jpg, png, gif, webp, bmp) in the lesson as-is, with an optional caption. Instant. The result only confirms what was shown — the image is not sent back to you; use read to look at it. ".to_string();
+    if can_annotate {
+        description.push_str("To draw marks on the image, call visual with its path instead. Visual results display automatically: do not repeat a newly delivered result. ");
+    }
+    description.push_str("Show a picture again only when resurfacing it meaningfully helps the current explanation. Local paths follow File access settings; use ls to discover allowed folders.");
     decl(
         "show_image",
-        "Show one of the learner's image files (jpg, png, gif, webp, bmp) in the lesson as-is, with an optional caption. Instant. The result only confirms what was shown — the image is not sent back to you; use read to look at it. To draw marks on the image, call visual with its path instead. Visual results display automatically: do not repeat a newly delivered result. Show a picture again only when resurfacing it meaningfully helps the current explanation. Local paths follow File access settings; use ls to discover allowed folders.",
+        description,
         object([
             (
                 "path",
@@ -907,10 +916,17 @@ mod tests {
             let names: Vec<&str> = actual.iter().map(|d| d.name.as_str()).collect();
             assert_eq!(json!(names), case["tools"], "{case}");
             for d in &actual {
+                // The practice `show_image` carries the canAnnotate=false
+                // description, pinned under its own fixture key.
+                let def_key = if kind == AgentKind::Practice && d.name == "show_image" {
+                    "show_image_practice"
+                } else {
+                    d.name.as_str()
+                };
                 // String comparison: key order is part of the wire format.
                 assert_eq!(
                     serde_json::to_string(d).unwrap(),
-                    fixture["defs"][&d.name].to_string(),
+                    fixture["defs"][def_key].to_string(),
                     "{}",
                     d.name
                 );

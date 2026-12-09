@@ -4,8 +4,27 @@ use std::collections::HashSet;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lh_core::chat::{CallUsage, ChatRecord, TurnUsage};
+use base64::Engine as _;
+use lh_core::chat::{CallUsage, ChatRecord, ImageSnapshot, TurnUsage};
 use lh_store::{ChatStore, StoreError};
+use sha2::Digest as _;
+
+fn snapshot_for(bytes: &[u8], width: u32, height: u32) -> (String, ImageSnapshot) {
+    let digest = sha2::Sha256::digest(bytes);
+    let mut id = String::new();
+    for byte in digest {
+        id.push_str(&format!("{byte:02x}"));
+    }
+    (
+        id,
+        ImageSnapshot {
+            mime_type: "image/png".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            width,
+            height,
+        },
+    )
+}
 
 fn record(id: &str, updated: &str) -> ChatRecord {
     let mut r = ChatRecord::new(id.into(), "title".into(), "2026-01-01T00:00:00.000Z".into());
@@ -309,4 +328,144 @@ fn concurrent_appends_of_one_id_land_exactly_once() {
 
     assert_eq!(wins.load(Ordering::SeqCst), 1, "exactly one append wins");
     assert_eq!(turns_of(&store, "chat_c").len(), 1);
+}
+
+// parity: learnharness/src/store/chats.ts:143-154 (saveImageSnapshot),
+// learnharness/tests/learner-image-snapshots.test.ts:38-55 — spec 01/04
+#[test]
+fn save_image_snapshot_verifies_identity_dedupes_and_keeps_key_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ChatStore::new(tmp.path());
+    store
+        .save(&record("chat_a", "2026-01-01T00:00:00.000Z"))
+        .unwrap();
+    let file = tmp.path().join("chats/chat_a.json");
+
+    let (id1, snap1) = snapshot_for(b"first-image-bytes", 40, 30);
+    assert!(store.save_image_snapshot("chat_a", &id1, &snap1).unwrap());
+
+    // Byte-exact: imageSnapshots is a new last key (version keeps its
+    // place), snapshot keys are mimeType,data,width,height (TS order),
+    // and updatedAt is untouched (TS snapshot writes do not reorder
+    // the sidebar).
+    let text = fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "{{\n\t\"id\": \"chat_a\",\n\t\"title\": \"title\",\n\t\"createdAt\": \"2026-01-01T00:00:00.000Z\",\n\t\"updatedAt\": \"2026-01-01T00:00:00.000Z\",\n\t\"messages\": [],\n\t\"version\": 2,\n\t\"imageSnapshots\": {{\n\t\t\"{id1}\": {{\n\t\t\t\"mimeType\": \"image/png\",\n\t\t\t\"data\": \"{}\",\n\t\t\t\"width\": 40,\n\t\t\t\"height\": 30\n\t\t}}\n\t}}\n}}",
+            snap1.data
+        )
+    );
+
+    // Dedupe: same identity again writes nothing.
+    let before = fs::read_to_string(&file).unwrap();
+    assert!(!store.save_image_snapshot("chat_a", &id1, &snap1).unwrap());
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
+    // A second distinct snapshot merges after the first, order kept.
+    let (id2, snap2) = snapshot_for(b"second-image-bytes!", 41, 30);
+    assert!(store.save_image_snapshot("chat_a", &id2, &snap2).unwrap());
+    let loaded = store.load("chat_a").unwrap().unwrap();
+    assert_eq!(loaded.updated_at(), "2026-01-01T00:00:00.000Z");
+    let snaps = loaded.0["imageSnapshots"].as_object().unwrap();
+    let keys: Vec<&str> = snaps.keys().map(String::as_str).collect();
+    assert_eq!(keys, [id1.as_str(), id2.as_str()]);
+    let entry_keys: Vec<&str> = snaps[&id1]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(entry_keys, ["mimeType", "data", "width", "height"]);
+    // The summaries never carry snapshots (TS listChats strips them);
+    // our list records are the full records, so assert the field lives
+    // only on the loaded record shape the store wrote.
+    assert!(loaded.0.contains_key("imageSnapshots"));
+}
+
+#[test]
+fn save_image_snapshot_rejects_bad_identity_missing_chat_and_bad_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ChatStore::new(tmp.path());
+    store
+        .save(&record("chat_a", "2026-01-01T00:00:00.000Z"))
+        .unwrap();
+    let (id, snap) = snapshot_for(b"some-image-bytes", 10, 10);
+
+    // Wrong hash for the data.
+    let (other_id, _) = snapshot_for(b"different-bytes!", 10, 10);
+    assert!(matches!(
+        store.save_image_snapshot("chat_a", &other_id, &snap),
+        Err(StoreError::InvalidSnapshot)
+    ));
+    // Non-hex / short / uppercase ids.
+    for bad in ["xyz", &"a".repeat(63), &"A".repeat(64), &id.to_uppercase()] {
+        assert!(
+            matches!(
+                store.save_image_snapshot("chat_a", bad, &snap),
+                Err(StoreError::InvalidSnapshot)
+            ),
+            "{bad}"
+        );
+    }
+    // Malformed base64 payload cannot verify.
+    let garbage = ImageSnapshot {
+        data: "!!!not-base64!!!".into(),
+        ..snap.clone()
+    };
+    assert!(matches!(
+        store.save_image_snapshot("chat_a", &id, &garbage),
+        Err(StoreError::InvalidSnapshot)
+    ));
+    // Nothing was written by any failed call.
+    let loaded = store.load("chat_a").unwrap().unwrap();
+    assert!(!loaded.0.contains_key("imageSnapshots"));
+
+    // Valid identity, unknown chat → NotFound; malformed chat id →
+    // InvalidChatId (identity is still verified first, as in TS).
+    assert!(matches!(
+        store.save_image_snapshot("chat_gone", &id, &snap),
+        Err(StoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.save_image_snapshot("../x", &id, &snap),
+        Err(StoreError::InvalidChatId(_))
+    ));
+}
+
+#[test]
+fn save_image_snapshot_preserves_existing_ts_written_snapshots() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ChatStore::new(tmp.path());
+    let dir = tmp.path().join("chats");
+    fs::create_dir_all(&dir).unwrap();
+    let (existing_id, existing) = snapshot_for(b"ts-written-image", 8, 8);
+    fs::write(
+        dir.join("chat_ts.json"),
+        format!(
+            "{{\n\t\"id\": \"chat_ts\",\n\t\"title\": \"t\",\n\t\"createdAt\": \"2026-01-01T00:00:00.000Z\",\n\t\"updatedAt\": \"2026-01-01T00:00:00.000Z\",\n\t\"messages\": [],\n\t\"imageSnapshots\": {{\n\t\t\"{existing_id}\": {{\n\t\t\t\"mimeType\": \"image/png\",\n\t\t\t\"data\": \"{}\",\n\t\t\t\"width\": 8,\n\t\t\t\"height\": 8\n\t\t}}\n\t}},\n\t\"version\": 2\n}}",
+            existing.data
+        ),
+    )
+    .unwrap();
+
+    let (new_id, new_snap) = snapshot_for(b"rust-added-image!", 9, 9);
+    assert!(store
+        .save_image_snapshot("chat_ts", &new_id, &new_snap)
+        .unwrap());
+    // Re-saving the TS-written snapshot dedupes without a rewrite.
+    let before = fs::read_to_string(dir.join("chat_ts.json")).unwrap();
+    assert!(!store
+        .save_image_snapshot("chat_ts", &existing_id, &existing)
+        .unwrap());
+    assert_eq!(
+        fs::read_to_string(dir.join("chat_ts.json")).unwrap(),
+        before
+    );
+
+    let loaded = store.load("chat_ts").unwrap().unwrap();
+    let snaps = loaded.0["imageSnapshots"].as_object().unwrap();
+    let keys: Vec<&str> = snaps.keys().map(String::as_str).collect();
+    assert_eq!(keys, [existing_id.as_str(), new_id.as_str()]);
+    assert_eq!(loaded.updated_at(), "2026-01-01T00:00:00.000Z");
 }

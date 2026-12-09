@@ -14,8 +14,9 @@
 //! the 200-char usefulness floor, Jina fallback) but not Readability's
 //! candidate scoring — see the D3 deviation note in spec upkeep.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use lh_pi_protocol::ToolResult;
@@ -476,20 +477,354 @@ pub trait WebFetch: Send + Sync {
     async fn get(&self, url: &str, accept: &str) -> Result<FetchedPage, String>;
 }
 
-/// Production fetch: redirects followed (reqwest default, as TS
-/// `fetch`), 30s timeout, the TS browser headers (web.ts:85-89).
-/// DEVIATION (D3): TS routes through `safeFetch` (public-address-only
-/// SSRF guard, src/agent/tools/safe-fetch.ts); reqwest has no
-/// per-connection address hook in this build, so the guard is not
-/// enforced here yet — recorded for spec upkeep.
+// ─── SSRF guard (safe-fetch.ts; deviation D22 interim fix) ────────────────
+//
+// TS parity (safe-fetch.ts): the public-address ranges below are the
+// `NON_PUBLIC` BlockList verbatim (safe-fetch.ts:15-44), including
+// IPv4-mapped IPv6 judged as the embedded IPv4 (:46-56). TS checks the
+// *actual peer* after connect, per connection (:70-84); this guard is
+// stricter in two recorded ways: (a) a hostname resolving to ANY
+// non-public address is refused outright, and (b) the connection is
+// pinned to the validated addresses (`resolve_to_addrs`), so there is
+// no second resolution to race. TLS SNI/cert verification still runs
+// against the original host: reqwest's DNS override only changes the
+// addresses a host resolves to (its `DnsResolverWithOverrides`).
+// Timeouts mirror web.ts: a single 30s budget for the whole fetch
+// (`FETCH_TIMEOUT_MS`, web.ts:41, applied as one `AbortSignal.timeout`
+// at web.ts:90). Redirects: TS sets no `redirect` option (web.ts:84-91,
+// safe-fetch.ts:100), so undici follows the Fetch-spec default —
+// 301/302/303/307/308, at most 20 hops, https→http downgrade allowed;
+// each hop re-enters this loop and is re-validated.
+
+/// web.ts:41 `FETCH_TIMEOUT_MS = 30_000` — one budget across resolution,
+/// every redirect hop, and the body read (TS's single abort signal).
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fetch-spec redirect cap undici applies by default (TS sets none).
+const MAX_REDIRECTS: usize = 20;
+/// The `AbortSignal.timeout` rejection undici surfaces (web.ts:90).
+const TIMEOUT_MESSAGE: &str = "The operation was aborted due to timeout";
+
+/// TS `NON_PUBLIC` IPv4 subnets (safe-fetch.ts:16-32), verbatim.
+const NON_PUBLIC_V4: [(Ipv4Addr, u8); 15] = [
+    (Ipv4Addr::new(0, 0, 0, 0), 8),       // "this network"
+    (Ipv4Addr::new(10, 0, 0, 0), 8),      // private
+    (Ipv4Addr::new(100, 64, 0, 0), 10),   // carrier-grade NAT
+    (Ipv4Addr::new(127, 0, 0, 0), 8),     // loopback
+    (Ipv4Addr::new(169, 254, 0, 0), 16),  // link-local, cloud metadata
+    (Ipv4Addr::new(172, 16, 0, 0), 12),   // private
+    (Ipv4Addr::new(192, 0, 0, 0), 24),    // IETF protocol assignments
+    (Ipv4Addr::new(192, 0, 2, 0), 24),    // documentation
+    (Ipv4Addr::new(192, 88, 99, 0), 24),  // 6to4 relay anycast
+    (Ipv4Addr::new(192, 168, 0, 0), 16),  // private
+    (Ipv4Addr::new(198, 18, 0, 0), 15),   // benchmarking
+    (Ipv4Addr::new(198, 51, 100, 0), 24), // documentation
+    (Ipv4Addr::new(203, 0, 113, 0), 24),  // documentation
+    (Ipv4Addr::new(224, 0, 0, 0), 4),     // multicast
+    (Ipv4Addr::new(240, 0, 0, 0), 4),     // reserved, broadcast
+];
+
+/// TS `NON_PUBLIC` IPv6 subnets (safe-fetch.ts:33-44), verbatim.
+const NON_PUBLIC_V6: [(Ipv6Addr, u8); 10] = [
+    (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 128), // unspecified
+    (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1), 128), // loopback
+    (Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96), // NAT64
+    (Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48), // local-use NAT64
+    (Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0), 64), // discard-only
+    (Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32), // documentation
+    (Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0), 16), // 6to4
+    (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7), // unique local
+    (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10), // link-local
+    (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8), // multicast
+];
+
+fn v4_in_subnet(ip: u32, network: u32, prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    };
+    ip & mask == network & mask
+}
+
+fn v6_in_subnet(ip: u128, network: u128, prefix: u8) -> bool {
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix))
+    };
+    ip & mask == network & mask
+}
+
+/// True when `ip` is on the public internet — TS `isPublicAddress`
+/// (safe-fetch.ts:48-56) over a parsed address: non-public iff it falls
+/// in any `NON_PUBLIC` subnet above; IPv4-mapped IPv6 (`::ffff:a.b.c.d`)
+/// is judged as the IPv4 it carries.
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => !NON_PUBLIC_V4
+            .iter()
+            .any(|(net, p)| v4_in_subnet(u32::from(v4), u32::from(*net), *p)),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(mapped));
+            }
+            !NON_PUBLIC_V6
+                .iter()
+                .any(|(net, p)| v6_in_subnet(u128::from(v6), u128::from(*net), *p))
+        }
+    }
+}
+
+/// TS `BlockedAddressError` message (safe-fetch.ts:79), rethrown as a
+/// plain `Error` by `safeFetch` (:103) and surfaced through the
+/// `web_fetch failed for {url}: …` envelope (web.ts:184).
+fn blocked_message(host: &str) -> String {
+    format!("refusing to connect to a private or local address ({host})")
+}
+
+/// Statuses the Fetch-spec redirect algorithm follows (undici default;
+/// TS sets no `redirect` option, web.ts:84-91).
+fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// The host key for resolution/override/errors: the URL's host with any
+/// IPv6 brackets removed (reqwest matches DNS overrides against the
+/// bracket-less URI host).
+fn url_host_key(url: &reqwest::Url) -> Option<String> {
+    let host = url.host_str()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    Some(host.to_string())
+}
+
+/// Host resolution seam (production: tokio's `lookup_host`).
+#[async_trait]
+pub(crate) trait HostAddrResolver: Send + Sync {
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String>;
+}
+
+struct TokioHostResolver;
+
+#[async_trait]
+impl HostAddrResolver for TokioHostResolver {
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map(|addrs| addrs.collect())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// One validated hop handed to the transport: the connection may only
+/// reach `addrs` (already classified public by the guard loop).
+pub(crate) struct TransportRequest {
+    url: reqwest::Url,
+    addrs: Vec<SocketAddr>,
+    accept: String,
+    timeout: Duration,
+}
+
+/// A transport-level response. `chunks` streams the body in production
+/// (collected under the same cap there — see `ReqwestTransport`); the
+/// guard loop re-applies the cap over whatever arrives.
+#[derive(Debug, Clone)]
+pub(crate) struct TransportResponse {
+    status: u16,
+    status_text: String,
+    content_type: String,
+    content_length: Option<u64>,
+    location: Option<String>,
+    chunks: Vec<Result<Vec<u8>, String>>,
+}
+
+/// The network seam (production: a per-hop pinned reqwest client).
+#[async_trait]
+pub(crate) trait GuardedTransport: Send + Sync {
+    async fn fetch(&self, req: &TransportRequest) -> Result<TransportResponse, String>;
+}
+
+struct ReqwestTransport;
+
+#[async_trait]
+impl GuardedTransport for ReqwestTransport {
+    async fn fetch(&self, req: &TransportRequest) -> Result<TransportResponse, String> {
+        // Pinning: the client resolves this host ONLY to the validated
+        // addresses, follows no redirects itself (the guard loop does,
+        // re-validating each hop), and ignores proxy env — a proxy
+        // would resolve/connect remotely and defeat the address check,
+        // and TS's undici fetch sets no proxy dispatcher (web.ts:84-91).
+        // SNI/cert verification still uses the URL host.
+        let domain = url_host_key(&req.url).ok_or_else(|| req.url.to_string())?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(req.timeout)
+            .connect_timeout(req.timeout)
+            .resolve_to_addrs(&domain, &req.addrs)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut builder = client
+            .get(req.url.clone())
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", &req.accept)
+            .header("Accept-Language", "en-US,en;q=0.9");
+        if req.url.as_str().starts_with("https://r.jina.ai/") {
+            // TS fetchViaJina's headers (web.ts:57-60).
+            builder = builder.header("X-No-Cache", "true");
+        }
+        let mut resp = builder.send().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let header = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        };
+        let location = header("location");
+        let content_type = header("content-type").unwrap_or_default();
+        let content_length = header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
+        // A redirect's body is never consumed (the guard follows the
+        // `Location` or returns the response when there is none).
+        let mut chunks = Vec::new();
+        if !(is_redirect_status(status.as_u16()) && location.is_some()) {
+            // Stream with a running total: a server lying about
+            // `content-length` is aborted at the cap here, before the
+            // bytes accumulate unboundedly (TS checks the header only,
+            // web.ts:108-109 — see the fetched-page note below).
+            let mut total: u64 = 0;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                total += chunk.len() as u64;
+                if total > MAX_RESPONSE_BYTES {
+                    return Err("Response too large".to_string());
+                }
+                chunks.push(Ok(chunk.to_vec()));
+            }
+        }
+        Ok(TransportResponse {
+            status: status.as_u16(),
+            status_text: status.canonical_reason().unwrap_or_default().to_string(),
+            content_type,
+            content_length,
+            location,
+            chunks,
+        })
+    }
+}
+
+/// The guarded fetch: resolve → classify every address → pinned
+/// transport → manual redirect loop (re-validating scheme, host, and
+/// resolution per hop) → streamed body under the 5 MiB cap. One 30s
+/// budget spans the whole operation (TS's single abort signal).
+async fn guarded_fetch(
+    resolver: &dyn HostAddrResolver,
+    transport: &dyn GuardedTransport,
+    url: &str,
+    accept: &str,
+) -> Result<FetchedPage, String> {
+    let mut current = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + FETCH_TIMEOUT;
+    let mut followed = 0usize;
+    loop {
+        // web.ts:176-177's scheme gate, re-applied per hop (a redirect
+        // to a non-http(s) scheme is not followed — no such fetch exists
+        // in the Fetch algorithm either).
+        if current.scheme() != "http" && current.scheme() != "https" {
+            return Err("Only http(s) URLs are supported".to_string());
+        }
+        let host = url_host_key(&current)
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| format!("invalid URL \"{url}\""))?;
+        let port = current.port_or_known_default().unwrap_or(0);
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| TIMEOUT_MESSAGE.to_string())?;
+        let addrs = tokio::time::timeout(remaining, resolver.resolve(&host, port))
+            .await
+            .map_err(|_| TIMEOUT_MESSAGE.to_string())??;
+        if addrs.is_empty() {
+            return Err(format!("failed to lookup address information: {host}"));
+        }
+        // ANY non-public address refuses the hop before any request
+        // bytes are sent (stricter than TS's chosen-peer check — see
+        // the section doc).
+        if addrs.iter().any(|a| !is_public_ip(a.ip())) {
+            return Err(blocked_message(&host));
+        }
+        let resp = transport
+            .fetch(&TransportRequest {
+                url: current.clone(),
+                addrs,
+                accept: accept.to_string(),
+                timeout: remaining,
+            })
+            .await?;
+        let TransportResponse {
+            status,
+            status_text,
+            content_type,
+            content_length,
+            location,
+            chunks,
+        } = resp;
+        if is_redirect_status(status) {
+            if let Some(location) = location {
+                if followed >= MAX_REDIRECTS {
+                    return Err("too many redirects".to_string());
+                }
+                // Relative Locations resolve against the current URL
+                // (the `url` crate's RFC 3986 join, as WHATWG URL does).
+                current = current.join(&location).map_err(|e| e.to_string())?;
+                followed += 1;
+                continue;
+            }
+            // No Location: the redirect response itself is final.
+        }
+        // Streamed cap: abort the moment the running total passes the
+        // TS cap (web.ts:42,109), even when the `content-length`
+        // header under-reports or is absent. Deliberately stricter
+        // than TS (which checks the header only, after the status /
+        // PDF / content-type gates in fetch_and_extract): a >5 MiB
+        // body reports "Response too large" here before those gates.
+        let mut body: Vec<u8> = Vec::new();
+        for chunk in chunks {
+            let chunk = chunk?;
+            if body.len() as u64 + chunk.len() as u64 > MAX_RESPONSE_BYTES {
+                return Err("Response too large".to_string());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        return Ok(FetchedPage {
+            status,
+            status_text,
+            // TS `resp.url` (web.ts:97): the URL after redirects,
+            // which is `current` in this loop.
+            final_url: current.to_string(),
+            content_type,
+            content_length,
+            // UTF-8 lossy matches the previous `resp.text()` under
+            // this build (reqwest's `charset` feature is off, so it
+            // decodes lossy UTF-8 too).
+            body: String::from_utf8_lossy(&body).into_owned(),
+        });
+    }
+}
+
+/// Production fetch: the SSRF-guarded pipeline above (safe-fetch.ts
+/// parity, deviation D22 interim fix) with the TS browser headers
+/// (web.ts:85-89) applied per hop by the transport.
 pub struct ReqwestWebFetch {
-    client: reqwest::Client,
+    resolver: Arc<dyn HostAddrResolver>,
+    transport: Arc<dyn GuardedTransport>,
 }
 
 impl ReqwestWebFetch {
     pub fn new() -> Self {
         Self {
-            client: shared_client(),
+            resolver: Arc::new(TokioHostResolver),
+            transport: Arc::new(ReqwestTransport),
         }
     }
 }
@@ -503,40 +838,7 @@ impl Default for ReqwestWebFetch {
 #[async_trait]
 impl WebFetch for ReqwestWebFetch {
     async fn get(&self, url: &str, accept: &str) -> Result<FetchedPage, String> {
-        let mut req = self
-            .client
-            .get(url)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", accept)
-            .header("Accept-Language", "en-US,en;q=0.9");
-        if url.starts_with("https://r.jina.ai/") {
-            // TS fetchViaJina's headers (web.ts:57-60).
-            req = req.header("X-No-Cache", "true");
-        }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        let status = resp.status();
-        let status_text = status.canonical_reason().unwrap_or_default().to_string();
-        let final_url = resp.url().to_string();
-        let content_type = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string();
-        let content_length = resp
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
-        let body = resp.text().await.map_err(|e| e.to_string())?;
-        Ok(FetchedPage {
-            status: status.as_u16(),
-            status_text,
-            final_url,
-            content_type,
-            content_length,
-            body,
-        })
+        guarded_fetch(&*self.resolver, &*self.transport, url, accept).await
     }
 }
 
@@ -1503,5 +1805,400 @@ mod tests {
         let (_, md4) = html_to_markdown(&body4).unwrap();
         assert!(md4.contains("Hi"), "{md4}");
         assert!(md4.contains("![A diagram](https://x.test/d.png)"), "{md4}");
+    }
+
+    // ─── SSRF guard (safe-fetch.ts; D22 interim fix) ─────────────────────
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    // parity: safe-fetch.ts:16-32 NON_PUBLIC v4 ranges (each range's
+    // edges + just-outside neighbors); safe-fetch.test.ts:40-54.
+    #[test]
+    fn public_ip_v4_table() {
+        let blocked = [
+            "0.0.0.0",
+            "0.255.255.255", // 0.0.0.0/8 "this network"
+            "10.0.0.0",
+            "10.255.255.255", // private
+            "100.64.0.0",
+            "100.127.255.255", // CGNAT
+            "127.0.0.0",
+            "127.0.0.1",
+            "127.255.255.254", // loopback
+            "169.254.0.0",
+            "169.254.169.254",
+            "169.254.255.255", // link-local/metadata
+            "172.16.0.0",
+            "172.31.255.255", // private
+            "192.0.0.0",
+            "192.0.0.255", // IETF protocol assignments
+            "192.0.2.0",
+            "192.0.2.255", // documentation
+            "192.88.99.0",
+            "192.88.99.255", // 6to4 relay anycast
+            "192.168.0.0",
+            "192.168.1.1",
+            "192.168.255.255", // private
+            "198.18.0.0",
+            "198.19.255.255", // benchmarking
+            "198.51.100.0",
+            "198.51.100.255", // documentation
+            "203.0.113.0",
+            "203.0.113.255", // documentation
+            "224.0.0.0",
+            "224.0.0.1",
+            "239.255.255.255", // multicast
+            "240.0.0.0",
+            "255.255.255.255", // reserved, broadcast
+        ];
+        for s in blocked {
+            assert!(!is_public_ip(ip(s)), "v4 must be blocked: {s}");
+        }
+        let public = [
+            "1.0.0.0",
+            "9.255.255.255",
+            "11.0.0.0",
+            "100.63.255.255",
+            "100.128.0.0",
+            "126.255.255.255",
+            "128.0.0.0",
+            "169.253.255.255",
+            "169.255.0.0",
+            "172.15.255.255",
+            "172.32.0.1",
+            "191.255.255.255",
+            "192.0.1.0",
+            "192.0.3.0",
+            "192.88.98.255",
+            "192.88.100.0",
+            "192.167.255.255",
+            "192.169.0.0",
+            "198.17.255.255",
+            "198.20.0.0",
+            "198.51.99.255",
+            "198.51.101.0",
+            "203.0.112.255",
+            "203.0.114.0",
+            "223.255.255.255", // just outside every range
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.215.14", // public controls
+        ];
+        for s in public {
+            assert!(is_public_ip(ip(s)), "v4 must be public: {s}");
+        }
+    }
+
+    // parity: safe-fetch.ts:33-44 NON_PUBLIC v6 ranges (edges +
+    // neighbors) + the ::ffff: mapping at :49-53; safe-fetch.test.ts:43-53.
+    #[test]
+    fn public_ip_v6_table() {
+        let blocked = [
+            "::",  // unspecified /128 exactly
+            "::1", // loopback /128 exactly
+            "64:ff9b::",
+            "64:ff9b::a00:1",
+            "64:ff9b::ffff:ffff", // NAT64 /96
+            "64:ff9b:1::",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff", // local-use NAT64 /48
+            "100::",
+            "100:0:0:0:ffff:ffff:ffff:ffff", // discard-only /64
+            "2001:db8::",
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff", // documentation /32
+            "2002::",
+            "2002:a00:1::",
+            "2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff", // 6to4 /16
+            "fc00::",
+            "fc00::1",
+            "fd00::1",
+            "fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", // ULA /7
+            "fe80::",
+            "fe80::1",
+            "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff", // link-local /10
+            "ff00::",
+            "ff02::1",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", // multicast /8
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:192.168.0.1", // mapped: judged as the embedded v4
+        ];
+        for s in blocked {
+            assert!(!is_public_ip(ip(s)), "v6 must be blocked: {s}");
+        }
+        let public = [
+            "::2",                                // only :: and ::1 themselves are listed
+            "64:ff9b:0:ffff:ffff:ffff:ffff:ffff", // outside the /96 (4th seg != 0)
+            "64:ff9b:2::",
+            "64:ff9c::", // outside /48 and /96
+            "100:0:0:1::",
+            "101::",
+            "ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:db9::",
+            "2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2003::",
+            "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fe00::",
+            "fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "fec0::",
+            "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2606:4700:4700::1111",
+            "2a00:1450:4001:80b::200e", // public controls
+            "::ffff:8.8.8.8",
+            "::ffff:93.184.215.14", // mapped public v4
+        ];
+        for s in public {
+            assert!(is_public_ip(ip(s)), "v6 must be public: {s}");
+        }
+    }
+
+    struct StubResolver {
+        by_host: HashMap<String, Vec<IpAddr>>,
+    }
+
+    #[async_trait]
+    impl HostAddrResolver for StubResolver {
+        async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+            self.by_host
+                .get(host)
+                .map(|ips| ips.iter().map(|i| SocketAddr::new(*i, port)).collect())
+                .ok_or_else(|| format!("no stub resolution for {host}"))
+        }
+    }
+
+    fn transport_resp(status: u16, ct: &str, chunks: Vec<Vec<u8>>) -> TransportResponse {
+        TransportResponse {
+            status,
+            status_text: if status == 302 {
+                "Found".into()
+            } else {
+                "OK".into()
+            },
+            content_type: ct.into(),
+            content_length: None,
+            location: None,
+            chunks: chunks.into_iter().map(Ok).collect(),
+        }
+    }
+
+    fn redirect_resp(location: &str) -> TransportResponse {
+        TransportResponse {
+            location: Some(location.to_string()),
+            ..transport_resp(302, "text/html", vec![])
+        }
+    }
+
+    struct StubTransport {
+        responses: HashMap<String, TransportResponse>,
+        calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl GuardedTransport for StubTransport {
+        async fn fetch(&self, req: &TransportRequest) -> Result<TransportResponse, String> {
+            self.calls.lock().unwrap().push(req.url.to_string());
+            self.responses
+                .get(req.url.as_str())
+                .cloned()
+                .ok_or_else(|| format!("no stub response for {}", req.url))
+        }
+    }
+
+    fn stubbed_fetch(
+        resolutions: Vec<(&str, Vec<&str>)>,
+        responses: Vec<(&str, TransportResponse)>,
+    ) -> (ReqwestWebFetch, Arc<std::sync::Mutex<Vec<String>>>) {
+        let transport = StubTransport {
+            responses: responses
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let calls = transport.calls.clone();
+        let resolver = StubResolver {
+            by_host: resolutions
+                .into_iter()
+                .map(|(h, ips)| (h.to_string(), ips.iter().map(|s| ip(s)).collect()))
+                .collect(),
+        };
+        (
+            ReqwestWebFetch {
+                resolver: Arc::new(resolver),
+                transport: Arc::new(transport),
+            },
+            calls,
+        )
+    }
+
+    // parity: safe-fetch.ts:77-80 — a refused address stops the fetch
+    // before any request; here ANY non-public resolved address refuses
+    // (stricter than TS's chosen-peer check), even beside a public one.
+    #[tokio::test]
+    async fn guard_rejects_any_non_public_resolution() {
+        let (f, calls) = stubbed_fetch(vec![("a.test", vec!["93.184.215.14", "10.0.0.1"])], vec![]);
+        assert_eq!(
+            f.get("https://a.test/x", "text/html").await.unwrap_err(),
+            "refusing to connect to a private or local address (a.test)"
+        );
+        assert!(calls.lock().unwrap().is_empty(), "no request was sent");
+
+        let (f, calls) = stubbed_fetch(vec![("127.0.0.1", vec!["127.0.0.1"])], vec![]);
+        assert_eq!(
+            f.get("http://127.0.0.1:8080/x", "text/html")
+                .await
+                .unwrap_err(),
+            "refusing to connect to a private or local address (127.0.0.1)"
+        );
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    // parity: safe-fetch.test.ts:91-109 — redirects checked at every
+    // hop; the second request never reaches the refused address.
+    #[tokio::test]
+    async fn guard_redirect_to_private_rejected_on_hop_2() {
+        let (f, calls) = stubbed_fetch(
+            vec![
+                ("a.test", vec!["93.184.215.14"]),
+                ("b.test", vec!["127.0.0.1"]),
+            ],
+            vec![(
+                "https://a.test/start",
+                redirect_resp("https://b.test/secret"),
+            )],
+        );
+        assert_eq!(
+            f.get("https://a.test/start", "text/html")
+                .await
+                .unwrap_err(),
+            "refusing to connect to a private or local address (b.test)"
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["https://a.test/start".to_string()]
+        );
+    }
+
+    // Fetch-spec redirect default (TS sets none, web.ts:84-91): relative
+    // Location resolves against the current URL; https→http is followed.
+    #[tokio::test]
+    async fn guard_relative_redirect_and_downgrade_followed() {
+        let (f, calls) = stubbed_fetch(
+            vec![("a.test", vec!["93.184.215.14"])],
+            vec![
+                ("https://a.test/start", redirect_resp("/next")),
+                (
+                    "https://a.test/next",
+                    transport_resp(200, "text/plain", vec![b"hello relative".to_vec()]),
+                ),
+            ],
+        );
+        let page = f.get("https://a.test/start", "text/html").await.unwrap();
+        assert_eq!(page.final_url, "https://a.test/next");
+        assert_eq!(page.body, "hello relative");
+        assert_eq!(calls.lock().unwrap().len(), 2);
+
+        let (f, _) = stubbed_fetch(
+            vec![("a.test", vec!["93.184.215.14"])],
+            vec![
+                ("https://a.test/start", redirect_resp("http://a.test/down")),
+                (
+                    "http://a.test/down",
+                    transport_resp(200, "text/plain", vec![b"downgraded".to_vec()]),
+                ),
+            ],
+        );
+        let page = f.get("https://a.test/start", "text/html").await.unwrap();
+        assert_eq!(page.final_url, "http://a.test/down");
+        assert_eq!(page.body, "downgraded");
+    }
+
+    #[tokio::test]
+    async fn guard_redirect_limit_and_scheme_gate() {
+        let (f, calls) = stubbed_fetch(
+            vec![("a.test", vec!["93.184.215.14"])],
+            vec![("https://a.test/loop", redirect_resp("https://a.test/loop"))],
+        );
+        assert_eq!(
+            f.get("https://a.test/loop", "text/html").await.unwrap_err(),
+            "too many redirects"
+        );
+        // Initial request + 20 followed redirects; the 21st is refused.
+        assert_eq!(calls.lock().unwrap().len(), 21);
+
+        let (f, calls) = stubbed_fetch(
+            vec![("a.test", vec!["93.184.215.14"])],
+            vec![("https://a.test/start", redirect_resp("ftp://a.test/file"))],
+        );
+        assert_eq!(
+            f.get("https://a.test/start", "text/html")
+                .await
+                .unwrap_err(),
+            "Only http(s) URLs are supported"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    // parity: web.ts:42,108-109 cap (5 MiB) — the streamed total is
+    // enforced even when no content-length header reports it.
+    #[tokio::test]
+    async fn guard_oversize_stream_aborted() {
+        let big = vec![vec![b'x'; MAX_RESPONSE_BYTES as usize], b"y".to_vec()];
+        let (f, _) = stubbed_fetch(
+            vec![("a.test", vec!["93.184.215.14"])],
+            vec![("https://a.test/big", transport_resp(200, "text/plain", big))],
+        );
+        assert_eq!(
+            f.get("https://a.test/big", "text/html").await.unwrap_err(),
+            "Response too large"
+        );
+
+        // The exact envelope (web.ts:184) over the guarded fetcher.
+        let (f, _) = stubbed_fetch(
+            vec![("a.test", vec!["93.184.215.14"])],
+            vec![(
+                "https://a.test/big",
+                transport_resp(
+                    200,
+                    "text/plain",
+                    vec![vec![b'x'; MAX_RESPONSE_BYTES as usize + 1]],
+                ),
+            )],
+        );
+        let out = execute_web_fetch(&f, "https://a.test/big").await;
+        assert_eq!(
+            out.content[0]["text"],
+            "web_fetch failed for https://a.test/big: Response too large"
+        );
+    }
+
+    // Happy path through the guard + the unchanged execute_web_fetch
+    // envelope (web.ts:83-123,169-186).
+    #[tokio::test]
+    async fn guard_happy_path_passes_envelope_unchanged() {
+        let html = article_html("Sigma.js docs", LONG);
+        let (f, calls) = stubbed_fetch(
+            vec![("a.test", vec!["93.184.215.14"])],
+            vec![(
+                "https://a.test/page",
+                transport_resp(200, "text/html; charset=utf-8", vec![html.into_bytes()]),
+            )],
+        );
+        let out = execute_web_fetch(&f, "https://a.test/page").await;
+        assert!(!out.is_error);
+        let text = out.content[0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(
+                "# Sigma.js docs\n\nSource: https://a.test/page (HTTP 200)\n\n---\n\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["https://a.test/page".to_string()]
+        );
     }
 }

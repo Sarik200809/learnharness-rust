@@ -171,6 +171,19 @@ pub struct TurnUsage {
     pub extra: Map<String, Value>,
 }
 
+/// One upright, metadata-free picture, stored once per session.
+/// TS: `ImageSnapshot` in `src/core/contracts/chat.ts:328-333`.
+/// Field order (`mimeType`, `data`, `width`, `height`) is the stored
+/// key order the TS writer emits (chats.ts:150-152).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageSnapshot {
+    pub mime_type: String,
+    pub data: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -245,5 +258,23 @@ mod tests {
         assert_eq!(back["futureTurn"], json!({"keep": 1}));
         assert_eq!(back["steps"][0]["futureCall"], json!(true));
         assert_eq!(back["steps"][0]["reasoningTokens"].as_f64(), Some(333.0));
+    }
+
+    // parity: learnharness/src/core/contracts/chat.ts:328-333 — spec 04
+    #[test]
+    fn image_snapshot_serializes_in_ts_key_order() {
+        let snap = ImageSnapshot {
+            mime_type: "image/png".into(),
+            data: "AAAA".into(),
+            width: 40,
+            height: 30,
+        };
+        let text = serde_json::to_string(&snap).unwrap();
+        assert_eq!(
+            text,
+            r#"{"mimeType":"image/png","data":"AAAA","width":40,"height":30}"#
+        );
+        let back: ImageSnapshot = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, snap);
     }
 }

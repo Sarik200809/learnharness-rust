@@ -1527,13 +1527,23 @@ mod tests {
                 "ls",
                 "find",
                 "grep",
+                "show_image",
                 "plan_init",
                 "research"
             ]
         );
         assert_eq!(
             names(AgentKind::Practice),
-            vec!["problem", "conclude", "read", "ls", "find", "grep", "research"]
+            vec![
+                "problem",
+                "conclude",
+                "read",
+                "ls",
+                "find",
+                "grep",
+                "research",
+                "show_image"
+            ]
         );
         assert!(
             tool_decls(

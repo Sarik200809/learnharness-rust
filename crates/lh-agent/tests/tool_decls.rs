@@ -17,7 +17,6 @@ const MISSING: &[&str] = &[
     "pdf",
     "demo",
     "visual",
-    "show_image",
     "list_sessions",
     "list_propositions",
 ];
@@ -46,7 +45,16 @@ fn tool_decls_match_the_ts_app() {
             .iter()
             .map(|n| n.as_str().unwrap())
             .filter(|n| !MISSING.contains(n))
-            .map(|n| fixture["defs"][n].to_string())
+            .map(|n| {
+                // Practice show_image carries the canAnnotate=false
+                // description (practice.ts:221), pinned separately.
+                let key = if kind == AgentKind::Practice && n == "show_image" {
+                    "show_image_practice"
+                } else {
+                    n
+                };
+                fixture["defs"][key].to_string()
+            })
             .collect();
         // Strings, not values: JSON key order is part of the wire format.
         let actual: Vec<String> = tool_decls(kind, &settings)
@@ -55,6 +63,41 @@ fn tool_decls_match_the_ts_app() {
             .collect();
         assert_eq!(actual, expected, "{case}");
     }
+}
+
+// parity: learnharness/tests/practice-show-image.test.ts:110-130 +
+// show-image.ts:32-34 — teacher keeps the visual sentence, practice omits it.
+#[test]
+fn show_image_description_differs_by_can_annotate() {
+    let settings = ToolSettings::default();
+    let teacher = tool_decls(AgentKind::Teacher, &settings)
+        .into_iter()
+        .find(|d| d.name == "show_image")
+        .expect("teacher carries show_image");
+    assert!(teacher
+        .description
+        .contains("To draw marks on the image, call visual with its path instead."));
+    assert!(teacher
+        .description
+        .contains("Visual results display automatically"));
+
+    let practice = tool_decls(AgentKind::Practice, &settings)
+        .into_iter()
+        .find(|d| d.name == "show_image")
+        .expect("practice carries show_image");
+    assert_eq!(
+        tool_decls(AgentKind::Practice, &settings)
+            .last()
+            .unwrap()
+            .name,
+        "show_image"
+    );
+    assert!(!practice.description.to_lowercase().contains("visual"));
+    assert!(!practice.description.contains("To draw marks on the image"));
+    assert!(practice
+        .description
+        .contains("Show one of the learner's image files"));
+    assert!(practice.description.contains("use read to look at it"));
 }
 
 fn names(kind: AgentKind, settings: &ToolSettings) -> Vec<String> {

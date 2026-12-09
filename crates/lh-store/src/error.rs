@@ -29,6 +29,9 @@ pub enum StoreError {
     /// file contents, location or filesystem message.
     #[error("Authorization storage unavailable")]
     AuthStorage { kind: Option<io::ErrorKind> },
+    /// TS: `saveImageSnapshot` identity check (`src/store/chats.ts:144-146`).
+    #[error("Invalid image snapshot identity")]
+    InvalidSnapshot,
     /// TS: `assertOrdinaryVar` (`src/store/auth.ts`).
     #[error("Use the custom endpoint editor")]
     ReservedAuthVar,

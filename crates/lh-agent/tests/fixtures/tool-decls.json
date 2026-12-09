@@ -166,7 +166,8 @@
 				"research",
 				"pdf",
 				"list_sessions",
-				"list_propositions"
+				"list_propositions",
+				"show_image"
 			]
 		},
 		{
@@ -183,7 +184,8 @@
 				"research",
 				"pdf",
 				"list_sessions",
-				"list_propositions"
+				"list_propositions",
+				"show_image"
 			]
 		},
 		{
@@ -200,7 +202,8 @@
 				"research",
 				"pdf",
 				"list_sessions",
-				"list_propositions"
+				"list_propositions",
+				"show_image"
 			]
 		},
 		{
@@ -217,7 +220,8 @@
 				"research",
 				"pdf",
 				"list_sessions",
-				"list_propositions"
+				"list_propositions",
+				"show_image"
 			]
 		}
 	],
@@ -715,6 +719,28 @@
 			"name": "show_image",
 			"label": "show_image",
 			"description": "Show one of the learner's image files (jpg, png, gif, webp, bmp) in the lesson as-is, with an optional caption. Instant. The result only confirms what was shown — the image is not sent back to you; use read to look at it. To draw marks on the image, call visual with its path instead. Visual results display automatically: do not repeat a newly delivered result. Show a picture again only when resurfacing it meaningfully helps the current explanation. Local paths follow File access settings; use ls to discover allowed folders.",
+			"parameters": {
+				"type": "object",
+				"required": [
+					"path"
+				],
+				"properties": {
+					"path": {
+						"type": "string",
+						"minLength": 1,
+						"description": "Path to the learner's image file (relative or absolute)"
+					},
+					"caption": {
+						"type": "string",
+						"description": "One short line shown under the image"
+					}
+				}
+			}
+		},
+		"show_image_practice": {
+			"name": "show_image",
+			"label": "show_image",
+			"description": "Show one of the learner's image files (jpg, png, gif, webp, bmp) in the lesson as-is, with an optional caption. Instant. The result only confirms what was shown — the image is not sent back to you; use read to look at it. Show a picture again only when resurfacing it meaningfully helps the current explanation. Local paths follow File access settings; use ls to discover allowed folders.",
 			"parameters": {
 				"type": "object",
 				"required": [

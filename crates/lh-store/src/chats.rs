@@ -5,8 +5,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use lh_core::chat::{ChatRecord, TurnUsage, CURRENT_CHAT_VERSION};
+use base64::Engine as _;
+use lh_core::chat::{ChatRecord, ImageSnapshot, TurnUsage, CURRENT_CHAT_VERSION};
 use serde_json::Value;
+use sha2::Digest as _;
 
 use crate::atomic::{create_parent, remove_leftover_temps, write_text_atomic};
 use crate::error::StoreError;
@@ -187,6 +189,81 @@ impl ChatStore {
         if let Some(turns) = turns.as_array_mut() {
             turns.push(value);
         }
+        self.save(&record)?;
+        Ok(true)
+    }
+
+    /// Store one learner-image snapshot by content identity.
+    /// TS: `saveImageSnapshot` (`src/store/chats.ts:143-154`).
+    ///
+    /// The id must be lowercase hex SHA-256 of the base64-decoded data,
+    /// verified before the record is even loaded. A repeat save is a
+    /// no-op (`Ok(false)`, nothing written); a new snapshot merges into
+    /// the `imageSnapshots` map with TS key order and persists through
+    /// the atomic [`Self::save`] — which stamps the version but never
+    /// bumps `updatedAt`, exactly as TS `writeChat` leaves it alone.
+    /// The read-modify-write runs under the process-wide write lock.
+    pub fn save_image_snapshot(
+        &self,
+        chat_id: &str,
+        snapshot_id: &str,
+        snapshot: &ImageSnapshot,
+    ) -> Result<bool, StoreError> {
+        // parity: chats.ts:144-146 — identity verified first.
+        let valid_id = snapshot_id.len() == 64
+            && snapshot_id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        // Node's base64 decoder ignores whitespace; mirror that much.
+        let compact: Vec<u8> = snapshot
+            .data
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(compact)
+            .ok();
+        let identity_ok = valid_id
+            && decoded.as_ref().is_some_and(|bytes| {
+                let digest = sha2::Sha256::digest(bytes);
+                let mut hex = String::with_capacity(64);
+                for byte in digest {
+                    hex.push_str(&format!("{byte:02x}"));
+                }
+                hex == snapshot_id
+            });
+        if !identity_ok {
+            return Err(StoreError::InvalidSnapshot);
+        }
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        self.file(chat_id)?;
+        let mut record = self
+            .read(chat_id)
+            .ok_or_else(|| StoreError::NotFound(chat_id.to_string()))?;
+        if record
+            .0
+            .get("imageSnapshots")
+            .and_then(Value::as_object)
+            .is_some_and(|map| map.contains_key(snapshot_id))
+        {
+            return Ok(false);
+        }
+        let mut merged = record
+            .0
+            .get("imageSnapshots")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        // parity: chats.ts:150-152 — snapshot key order mimeType,data,width,height.
+        let mut entry = serde_json::Map::new();
+        entry.insert("mimeType".into(), Value::String(snapshot.mime_type.clone()));
+        entry.insert("data".into(), Value::String(snapshot.data.clone()));
+        entry.insert("width".into(), Value::from(snapshot.width));
+        entry.insert("height".into(), Value::from(snapshot.height));
+        merged.insert(snapshot_id.to_string(), Value::Object(entry));
+        record
+            .0
+            .insert("imageSnapshots".into(), Value::Object(merged));
         self.save(&record)?;
         Ok(true)
     }

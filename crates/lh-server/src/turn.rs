@@ -464,6 +464,17 @@ impl RunHandler for TurnHandler {
             });
             return result;
         }
+        // show_image intercept (E1): the TS tool executes server-side
+        // over the snapshot port (show-image.ts:37-50) — resolve under
+        // the shared file-access policy, normalize, persist the
+        // snapshot, and answer with the one-line confirmation.
+        if p.tool_name == "show_image" {
+            let result = execute_show_image(&self.app, &self.chat_id, &p.args).await;
+            self.app.emit(AppEvent::Updated {
+                chat_id: self.chat_id.clone(),
+            });
+            return result;
+        }
         let result = {
             let mut ctx = self.ctx.lock().unwrap();
             let r = lh_agent::execute_tool(&p.tool_name, &p.tool_call_id, &p.args, &mut ctx);
@@ -527,6 +538,142 @@ impl RunHandler for TurnHandler {
             _ => {}
         }
     }
+}
+
+/// TS `checkLearnerImage` (`learner-image.ts:16-29`): stat the resolved
+/// path (regular file, ≤25 MiB) and magic-byte sniff its prefix; every
+/// failure rides the `Cannot open image {path}: {reason}` envelope.
+/// (Path resolution/policy errors from `resolve_source_path` propagate
+/// unwrapped, as in TS where the resolve sits outside the try.)
+fn check_show_image_file(absolute: &std::path::Path) -> Result<(), String> {
+    let reason: Option<String> = match std::fs::metadata(absolute) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("no such file".to_string()),
+        Err(e) => Some(e.to_string()),
+        Ok(meta) if !meta.is_file() => Some("it is not a regular file".to_string()),
+        Ok(meta) if meta.len() > lh_media::MAX_LEARNER_IMAGE_BYTES => {
+            Some("image exceeds 25 MiB; provide a smaller image".to_string())
+        }
+        Ok(_) => match lh_media::sniff_file_prefix(absolute) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some("not a supported image (jpg, png, gif, webp, or bmp)".to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("no such file".to_string()),
+            Err(e) => Some(e.to_string()),
+        },
+    };
+    match reason {
+        Some(reason) => Err(format!(
+            "Cannot open image {}: {reason}",
+            absolute.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// TS `readBounded` (`learner-image.ts:31-48`): re-stat the opened
+/// handle, then read in 64 KiB chunks with a hard 25 MiB stop. Errors
+/// here are NOT wrapped in the `Cannot open image` envelope.
+fn read_bounded_image(absolute: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(absolute).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Image is not a regular file".to_string());
+    }
+    let max = lh_media::MAX_LEARNER_IMAGE_BYTES as usize;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let want = (64 * 1024).min(max + 1 - out.len());
+        let mut chunk = vec![0u8; want];
+        let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+        if out.len() > max {
+            return Err("Image exceeds 25 MiB; provide a smaller image".to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// The `show_image` tool execution. TS: `createShowImageTool` execute
+/// (`show-image.ts:37-50`) over `loadLearnerImage`
+/// (`learner-image.ts:71-89`): resolve → check → bounded read →
+/// dimension caps → normalize (off-blocking) → snapshot save →
+/// one-line text result with ordered `ShowImageDetails`. Failures are
+/// error tool results with empty-object details (the jobs admission
+/// pattern, `tool-execute.ts` serverExecute).
+async fn execute_show_image(app: &App, chat_id: &str, args: &Value) -> ToolResult {
+    let error = |message: String| ToolResult::error(message, json!({}));
+    let raw_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let absolute = match crate::jobs::resolve_source_path(app, &raw_path) {
+        Ok(p) => p,
+        Err(e) => return error(e),
+    };
+    if let Err(e) = check_show_image_file(&absolute) {
+        return error(e);
+    }
+    let bytes = match read_bounded_image(&absolute) {
+        Ok(b) => b,
+        Err(e) => return error(e),
+    };
+    let mime = match lh_media::sniff_mime(&bytes) {
+        Some(m) => m,
+        None => return error(format!("Not a supported image: {}", absolute.display())),
+    };
+    if let Err(e) = lh_media::check_image_dimensions(&bytes, mime) {
+        return error(e);
+    }
+    let normalized =
+        tokio::task::spawn_blocking(move || lh_media::normalize_snapshot(&bytes, mime)).await;
+    let snapshot = match normalized {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return error(e),
+        Err(e) => return error(e.to_string()),
+    };
+    let snapshot_id = lh_media::sha256_hex(&snapshot.bytes);
+    let image = lh_core::chat::ImageSnapshot {
+        mime_type: snapshot.mime.clone(),
+        data: snapshot.data_base64.clone(),
+        width: snapshot.width,
+        height: snapshot.height,
+    };
+    if let Err(e) = app
+        .inner
+        .chats
+        .save_image_snapshot(chat_id, &snapshot_id, &image)
+    {
+        return error(e.to_string());
+    }
+    // parity: show-image.ts:41-49 — details key order path,caption?,
+    // mimeType,snapshotId,width,height; caption trimmed, omitted empty.
+    let mut details = serde_json::Map::new();
+    details.insert("path".into(), json!(absolute.display().to_string()));
+    if let Some(caption) = args
+        .get("caption")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        details.insert("caption".into(), json!(caption));
+    }
+    details.insert("mimeType".into(), json!(snapshot.mime));
+    details.insert("snapshotId".into(), json!(snapshot_id));
+    details.insert("width".into(), json!(snapshot.width));
+    details.insert("height".into(), json!(snapshot.height));
+    let text = format!(
+        "Shown to the learner: {} ({}×{}).",
+        absolute.display(),
+        snapshot.width,
+        snapshot.height
+    );
+    let mut result = ToolResult::text(text);
+    result.details = Value::Object(details);
+    result
 }
 
 /// Map one Pi `message_end` event to a persisted usage step, or

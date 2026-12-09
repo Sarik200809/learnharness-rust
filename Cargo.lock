@@ -3964,6 +3964,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lh-media"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "lh-pi-client"
 version = "0.1.0"
 dependencies = [
@@ -3989,8 +3999,10 @@ name = "lh-server"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "image",
  "lh-agent",
  "lh-core",
+ "lh-media",
  "lh-pi-client",
  "lh-pi-protocol",
  "lh-store",
@@ -4008,11 +4020,13 @@ dependencies = [
 name = "lh-store"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "dirs 6.0.0",
  "lh-core",
  "rand 0.9.5",
  "ryu-js",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
