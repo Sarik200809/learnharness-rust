@@ -18,12 +18,14 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use lh_core::chat::ExtractionRunUsage;
 use lh_core::coverage::CoverageEntry;
 use lh_core::graph::{
     GraphChain, GraphNode, NotesSource, Position, SessionCheckpoint, CURRENT_GRAPH_FORMAT_VERSION,
 };
+use lh_core::graph_deletion::LedgerRewritePlan;
 use serde_json::{json, Map, Value};
 
 use crate::atomic::{create_parent, remove_leftover_temps, write_text_atomic};
@@ -303,6 +305,68 @@ impl GraphStore {
         self.rewrite_ledgers(&[(LedgerKind::Chains, &values)])
     }
 
+    /// Apply one deletion plan's ledger rewrite as a SINGLE
+    /// `rewrite_ledgers` call, in TS order nodes → chains → coverage →
+    /// checkpoints, for exactly the `Some` ledgers (an absent ledger's
+    /// file is not touched; `Some([])` rewrites it empty). TS:
+    /// `rewriteLedgers` at the `graph-deletion.ts` call sites
+    /// (`:120,138,215-220,307,326-329`) — spec 04 §2.15.
+    ///
+    /// Positions are deliberately NOT applied here: TS writes them
+    /// after the ledger rewrite (`graph-deletion.ts:239-241,338-340`),
+    /// so the caller follows up with [`Self::write_positions_typed`]
+    /// when the plan carries a positions write. This executor stays
+    /// ledger-only, mirroring the port seam.
+    pub fn apply_rewrite_plan(&self, plan: &LedgerRewritePlan) -> Result<(), StoreError> {
+        let mut owned: Vec<(LedgerKind, Vec<Value>)> = Vec::new();
+        if let Some(nodes) = &plan.nodes {
+            owned.push((LedgerKind::Nodes, ledger_values(nodes)?));
+        }
+        if let Some(chains) = &plan.chains {
+            owned.push((LedgerKind::Chains, ledger_values(chains)?));
+        }
+        if let Some(coverage) = &plan.coverage {
+            owned.push((LedgerKind::Coverage, ledger_values(coverage)?));
+        }
+        if let Some(checkpoints) = &plan.checkpoints {
+            owned.push((LedgerKind::Sessions, ledger_values(checkpoints)?));
+        }
+        let refs: Vec<(LedgerKind, &[Value])> = owned
+            .iter()
+            .map(|(kind, values)| (*kind, values.as_slice()))
+            .collect();
+        self.rewrite_ledgers(&refs)
+    }
+
+    /// The graph's version stamp: the max mtime (ms since the epoch)
+    /// across `nodes.jsonl`, `chains.jsonl`, `sessions.jsonl`,
+    /// `coverage.jsonl`, and `positions.json`; absent files are
+    /// skipped and an all-absent graph reads `0.0`. Moves on ANY graph
+    /// write, never on reads — the fs IS the counter. TS:
+    /// `graphRevision` (`server/graph.ts:57-73`) — spec 04 §2.13.
+    pub fn revision(&self) -> f64 {
+        let mut revision = 0.0f64;
+        for file in [
+            self.file(LedgerKind::Nodes),
+            self.file(LedgerKind::Chains),
+            self.file(LedgerKind::Sessions),
+            self.file(LedgerKind::Coverage),
+            self.positions_file(),
+        ] {
+            let Ok(metadata) = fs::metadata(&file) else {
+                continue;
+            };
+            let Ok(modified) = metadata.modified() else {
+                continue;
+            };
+            let Ok(duration) = modified.duration_since(UNIX_EPOCH) else {
+                continue;
+            };
+            revision = revision.max(duration.as_millis() as f64);
+        }
+        revision
+    }
+
     // ─── sources.json ──────────────────────────────────────────────────────
 
     /// The guarded raw sources map (asserts the format stamp first).
@@ -548,6 +612,16 @@ fn file_needs_newline(file: &Path) -> bool {
         Ok(()) => byte[0] != b'\n',
         Err(_) => false,
     }
+}
+
+/// Convert typed ledger lines to the raw values `rewrite_ledgers`
+/// takes (one `serde_json::to_value` per line; field order and extras
+/// are the typed values' own serialization).
+fn ledger_values<T: serde::Serialize>(items: &[T]) -> Result<Vec<Value>, StoreError> {
+    items
+        .iter()
+        .map(|item| serde_json::to_value(item).map_err(|e| StoreError::Serialize(e.to_string())))
+        .collect()
 }
 
 fn started_at_matches(value: &Value, started_at: i64) -> bool {

@@ -847,3 +847,575 @@ fn merge_plan_applies_through_the_store_in_ts_write_order() {
         "chat door writes no checkpoint"
     );
 }
+
+// ─── graph deletion (DEL1): pure plans applied through the store ─────────────
+// parity: learnharness/tests/graph.test.ts:774-1151 (deletion sections),
+// learnharness/src/core/graph-deletion.ts — spec 04 §2.15.
+
+use std::collections::HashSet;
+use std::time::UNIX_EPOCH;
+
+use lh_core::graph::SessionCheckpoint;
+use lh_core::graph_deletion::{
+    plan_delete_node_traces, plan_delete_sources_traces, ChatDeleteMode, ChatDeletionStats,
+    LedgerRewritePlan,
+};
+
+const SEED_NODES: &str = concat!(
+    "{\"id\":\"n_x\",\"name\":\"Shared core\",\"statement\":\"Shared core statement\",\"aliases\":[\"shared feel\"],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_a\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"n_y\",\"name\":\"Solo fact\",\"statement\":\"Solo fact statement\",\"aliases\":[\"solo feel\"],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_a\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"n_x\",\"name\":\"Shared again\",\"statement\":\"Shared core, rephrased\",\"aliases\":[\"B phrasing\"],\"createdAt\":\"2026-09-23T00:01:00.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"n_z\",\"name\":\"B extra\",\"statement\":\"B extra statement\",\"aliases\":[\"b extra feel\"],\"createdAt\":\"2026-09-23T00:01:00.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"n_w\",\"name\":\"Surviving third\",\"statement\":\"Surviving third statement\",\"aliases\":[],\"createdAt\":\"2026-09-23T00:01:30.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"n_legacy\",\"name\":\"Legacy\",\"statement\":\"Legacy statement\",\"aliases\":[\"legacy feel\"],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[]}\n",
+    "{\"id\":\"n_foreign\",\"name\":\"Foreign\",\"statement\":\"Foreign statement\",\"aliases\":[\"foreign feel\"],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_foreign\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"n_mixed\",\"name\":\"Mixed\",\"statement\":\"Mixed statement\",\"aliases\":[\"mixed feel\"],\"createdAt\":\"2026-09-23T00:00:30.000Z\",\"provenance\":[{\"chatId\":\"chat_a\",\"messageId\":\"m1\"},{\"chatId\":\"chat_b\",\"messageId\":\"m2\"}]}\n",
+);
+
+/// After deleting chat_a in delete-nodes mode: the shared node's create
+/// line keeps identity with aliases+provenance stripped, the orphan
+/// dies, session B's link and all foreign/legacy lines ride verbatim,
+/// the mixed line keeps only chat_b's point.
+const EXPECTED_NODES_AFTER_DELETE_NODES: &str = concat!(
+    "{\"id\":\"n_x\",\"name\":\"Shared core\",\"statement\":\"Shared core statement\",\"aliases\":[],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[]}\n",
+    "{\"id\":\"n_x\",\"name\":\"Shared again\",\"statement\":\"Shared core, rephrased\",\"aliases\":[\"B phrasing\"],\"createdAt\":\"2026-09-23T00:01:00.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"n_z\",\"name\":\"B extra\",\"statement\":\"B extra statement\",\"aliases\":[\"b extra feel\"],\"createdAt\":\"2026-09-23T00:01:00.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"n_w\",\"name\":\"Surviving third\",\"statement\":\"Surviving third statement\",\"aliases\":[],\"createdAt\":\"2026-09-23T00:01:30.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"n_legacy\",\"name\":\"Legacy\",\"statement\":\"Legacy statement\",\"aliases\":[\"legacy feel\"],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[]}\n",
+    "{\"id\":\"n_foreign\",\"name\":\"Foreign\",\"statement\":\"Foreign statement\",\"aliases\":[\"foreign feel\"],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_foreign\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"n_mixed\",\"name\":\"Mixed\",\"statement\":\"Mixed statement\",\"aliases\":[\"mixed feel\"],\"createdAt\":\"2026-09-23T00:00:30.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"m2\"}]}\n",
+);
+
+const SEED_CHAINS: &str = concat!(
+    "{\"id\":\"arg_xy\",\"premises\":[\"n_x\"],\"conclusion\":\"n_y\",\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_a\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_xz\",\"premises\":[\"n_x\"],\"conclusion\":\"n_z\",\"createdAt\":\"2026-09-23T00:01:00.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_shared\",\"premises\":[\"n_x\",\"n_z\"],\"conclusion\":\"n_w\",\"createdAt\":\"2026-09-23T00:02:00.000Z\",\"provenance\":[{\"chatId\":\"chat_a\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_shared\",\"premises\":[\"n_x\",\"n_z\"],\"conclusion\":\"n_w\",\"createdAt\":\"2026-09-23T00:02:05.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_mixed\",\"premises\":[\"n_x\",\"n_w\"],\"conclusion\":\"n_z\",\"createdAt\":\"2026-09-23T00:02:10.000Z\",\"provenance\":[{\"chatId\":\"chat_a\",\"messageId\":\"\"},{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_dead\",\"premises\":[\"n_z\",\"n_w\"],\"conclusion\":\"n_x\",\"createdAt\":\"2026-09-23T00:02:15.000Z\",\"provenance\":[{\"chatId\":\"chat_a\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_foreign_empty\",\"premises\":[\"n_w\"],\"conclusion\":\"n_legacy\",\"createdAt\":\"2026-09-23T00:02:20.000Z\",\"provenance\":[]}\n",
+    "{\"id\":\"arg_unknown_mixed\",\"premises\":[\"n_ghost\"],\"conclusion\":\"n_z\",\"createdAt\":\"2026-09-23T00:02:25.000Z\",\"provenance\":[{\"chatId\":\"chat_a\",\"messageId\":\"\"},{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_unknown_foreign\",\"premises\":[\"n_ghost2\"],\"conclusion\":\"n_z\",\"createdAt\":\"2026-09-23T00:02:30.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+);
+
+const EXPECTED_CHAINS_AFTER_DELETE_NODES: &str = concat!(
+    "{\"id\":\"arg_xz\",\"premises\":[\"n_x\"],\"conclusion\":\"n_z\",\"createdAt\":\"2026-09-23T00:01:00.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_shared\",\"premises\":[\"n_x\",\"n_z\"],\"conclusion\":\"n_w\",\"createdAt\":\"2026-09-23T00:02:05.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_mixed\",\"premises\":[\"n_x\",\"n_w\"],\"conclusion\":\"n_z\",\"createdAt\":\"2026-09-23T00:02:10.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_foreign_empty\",\"premises\":[\"n_w\"],\"conclusion\":\"n_legacy\",\"createdAt\":\"2026-09-23T00:02:20.000Z\",\"provenance\":[]}\n",
+    "{\"id\":\"arg_unknown_mixed\",\"premises\":[\"n_ghost\"],\"conclusion\":\"n_z\",\"createdAt\":\"2026-09-23T00:02:25.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+    "{\"id\":\"arg_unknown_foreign\",\"premises\":[\"n_ghost2\"],\"conclusion\":\"n_z\",\"createdAt\":\"2026-09-23T00:02:30.000Z\",\"provenance\":[{\"chatId\":\"chat_b\",\"messageId\":\"\"}]}\n",
+);
+
+const SEED_COVERAGE: &str = concat!(
+    "{\"chatId\":\"chat_a\",\"fp\":\"chat_a-0\",\"tokens\":10,\"foldedAt\":\"2026-09-23T00:02:00.000Z\"}\n",
+    "{\"chatId\":\"chat_a\",\"fp\":\"chat_a-1\",\"tokens\":10,\"foldedAt\":\"2026-09-23T00:02:00.000Z\"}\n",
+    "{\"chatId\":\"chat_b\",\"fp\":\"chat_b-0\",\"tokens\":10,\"foldedAt\":\"2026-09-23T00:02:00.000Z\"}\n",
+    "{\"chatId\":\"chat_b\",\"fp\":\"chat_b-1\",\"tokens\":10,\"foldedAt\":\"2026-09-23T00:02:00.000Z\"}\n",
+);
+
+const EXPECTED_COVERAGE_AFTER: &str = concat!(
+    "{\"chatId\":\"chat_b\",\"fp\":\"chat_b-0\",\"tokens\":10,\"foldedAt\":\"2026-09-23T00:02:00.000Z\"}\n",
+    "{\"chatId\":\"chat_b\",\"fp\":\"chat_b-1\",\"tokens\":10,\"foldedAt\":\"2026-09-23T00:02:00.000Z\"}\n",
+);
+
+const SEED_SESSIONS: &str = concat!(
+    "{\"chatId\":\"chat_a\",\"foldedAt\":\"2026-09-23T00:02:00.000Z\"}\n",
+    "{\"chatId\":\"chat_b\",\"foldedAt\":\"2026-09-23T00:02:00.000Z\"}\n",
+);
+
+const EXPECTED_SESSIONS_AFTER: &str =
+    "{\"chatId\":\"chat_b\",\"foldedAt\":\"2026-09-23T00:02:00.000Z\"}\n";
+
+fn seed_positions() -> Vec<(String, Position)> {
+    [
+        ("n_x", 1.0, 1.0),
+        ("n_y", 2.0, 2.0),
+        ("n_z", 3.0, 3.0),
+        ("n_w", 4.0, 4.0),
+        ("n_legacy", 5.0, 5.0),
+        ("arg_foreign_empty", 7.0, 7.0),
+        ("n_ghost_pos", 9.0, 9.0),
+        ("arg_shared", 10.0, 20.0),
+        ("arg_mixed", 30.0, 40.0),
+        ("arg_dead", 50.0, 60.0),
+    ]
+    .into_iter()
+    .map(|(id, x, y)| (id.to_string(), Position { x, y }))
+    .collect()
+}
+
+fn seed_two_session_graph(tmp: &Path) -> GraphStore {
+    let graph_dir = tmp.join("graph");
+    fs::create_dir_all(&graph_dir).unwrap();
+    fs::write(graph_dir.join("nodes.jsonl"), SEED_NODES).unwrap();
+    fs::write(graph_dir.join("chains.jsonl"), SEED_CHAINS).unwrap();
+    fs::write(graph_dir.join("coverage.jsonl"), SEED_COVERAGE).unwrap();
+    fs::write(graph_dir.join("sessions.jsonl"), SEED_SESSIONS).unwrap();
+    let store = GraphStore::new(tmp);
+    store
+        .write_positions_typed(&seed_positions(), "2026-09-23T00:03:00.000Z")
+        .unwrap();
+    store
+}
+
+fn mtimes(tmp: &Path) -> Vec<Option<std::time::SystemTime>> {
+    [
+        "nodes.jsonl",
+        "chains.jsonl",
+        "coverage.jsonl",
+        "sessions.jsonl",
+        "positions.json",
+    ]
+    .into_iter()
+    .map(|name| {
+        fs::metadata(tmp.join("graph").join(name))
+            .and_then(|m| m.modified())
+            .ok()
+    })
+    .collect()
+}
+
+fn graph_bytes(tmp: &Path) -> Vec<String> {
+    [
+        "nodes.jsonl",
+        "chains.jsonl",
+        "coverage.jsonl",
+        "sessions.jsonl",
+        "positions.json",
+    ]
+    .into_iter()
+    .map(|name| graph_file(tmp, name))
+    .collect()
+}
+
+/// parity: graph.test.ts:831-943 — delete-nodes over two sessions,
+/// applied through the store executor; byte-exact ledgers, id-set
+/// positions law, idempotent second plan.
+#[test]
+fn delete_nodes_plan_applies_byte_exact_and_idempotently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = seed_two_session_graph(tmp.path());
+    let deleted: HashSet<String> = HashSet::from(["chat_a".to_string()]);
+
+    let plan = plan_delete_sources_traces(
+        &store.read_nodes().unwrap(),
+        &store.read_chains().unwrap(),
+        &store.read_coverage().unwrap(),
+        &store.read_checkpoints().unwrap(),
+        &store.read_positions_typed(),
+        &deleted,
+        ChatDeleteMode::DeleteNodes,
+    );
+    assert_eq!(
+        plan.stats,
+        ChatDeletionStats {
+            nodes_removed: 1,
+            chains_removed: 3,
+            coverage_removed: 2,
+            checkpoints_removed: 1,
+        }
+    );
+
+    // TS order: the one rewriteLedgers call, then the positions write.
+    store.apply_rewrite_plan(&plan.rewrite).unwrap();
+    if let Some(positions) = &plan.positions {
+        store
+            .write_positions_typed(positions, "2026-09-23T00:04:00.000Z")
+            .unwrap();
+    }
+
+    assert_eq!(
+        graph_file(tmp.path(), "nodes.jsonl"),
+        EXPECTED_NODES_AFTER_DELETE_NODES
+    );
+    assert_eq!(
+        graph_file(tmp.path(), "chains.jsonl"),
+        EXPECTED_CHAINS_AFTER_DELETE_NODES
+    );
+    assert_eq!(
+        graph_file(tmp.path(), "coverage.jsonl"),
+        EXPECTED_COVERAGE_AFTER
+    );
+    assert_eq!(
+        graph_file(tmp.path(), "sessions.jsonl"),
+        EXPECTED_SESSIONS_AFTER
+    );
+    // Id-set law: n_y and arg_dead pruned; the surviving shared-id and
+    // stripped-mixed chains keep their positions (graph.test.ts:882-943).
+    assert_eq!(
+        store.read_positions_typed(),
+        vec![
+            ("n_x".to_string(), Position { x: 1.0, y: 1.0 }),
+            ("n_z".to_string(), Position { x: 3.0, y: 3.0 }),
+            ("n_w".to_string(), Position { x: 4.0, y: 4.0 }),
+            ("n_legacy".to_string(), Position { x: 5.0, y: 5.0 }),
+            ("arg_foreign_empty".to_string(), Position { x: 7.0, y: 7.0 }),
+            ("n_ghost_pos".to_string(), Position { x: 9.0, y: 9.0 }),
+            ("arg_shared".to_string(), Position { x: 10.0, y: 20.0 }),
+            ("arg_mixed".to_string(), Position { x: 30.0, y: 40.0 }),
+        ]
+    );
+    // No temp leftovers after the atomic rewrites.
+    let leftovers: Vec<_> = fs::read_dir(tmp.path().join("graph"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+    assert!(store.revision() > 0.0);
+
+    // Idempotent: the second plan is empty and applying it changes
+    // neither bytes nor mtimes.
+    let bytes_before = graph_bytes(tmp.path());
+    let mtimes_before = mtimes(tmp.path());
+    let again = plan_delete_sources_traces(
+        &store.read_nodes().unwrap(),
+        &store.read_chains().unwrap(),
+        &store.read_coverage().unwrap(),
+        &store.read_checkpoints().unwrap(),
+        &store.read_positions_typed(),
+        &deleted,
+        ChatDeleteMode::DeleteNodes,
+    );
+    assert_eq!(again.stats, ChatDeletionStats::default());
+    assert_eq!(again.rewrite, LedgerRewritePlan::default());
+    assert_eq!(again.positions, None);
+    store.apply_rewrite_plan(&again.rewrite).unwrap();
+    assert_eq!(graph_bytes(tmp.path()), bytes_before);
+    assert_eq!(mtimes(tmp.path()), mtimes_before);
+}
+
+/// parity: graph.test.ts:945-965 — preserve-graph: nodes/chains (and
+/// positions) files are NOT rewritten; only the bookkeeping ledgers move.
+#[test]
+fn preserve_graph_plan_leaves_graph_ledgers_untouched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = seed_two_session_graph(tmp.path());
+    let deleted: HashSet<String> = HashSet::from(["chat_a".to_string()]);
+    let mtimes_before = mtimes(tmp.path());
+
+    let plan = plan_delete_sources_traces(
+        &store.read_nodes().unwrap(),
+        &store.read_chains().unwrap(),
+        &store.read_coverage().unwrap(),
+        &store.read_checkpoints().unwrap(),
+        &store.read_positions_typed(),
+        &deleted,
+        ChatDeleteMode::PreserveGraph,
+    );
+    assert_eq!(
+        plan.stats,
+        ChatDeletionStats {
+            nodes_removed: 0,
+            chains_removed: 0,
+            coverage_removed: 2,
+            checkpoints_removed: 1,
+        }
+    );
+    assert_eq!(plan.rewrite.nodes, None);
+    assert_eq!(plan.rewrite.chains, None);
+    assert_eq!(plan.positions, None);
+
+    store.apply_rewrite_plan(&plan.rewrite).unwrap();
+
+    // Byte-identical graph ledgers and positions; mtimes unmoved.
+    assert_eq!(graph_file(tmp.path(), "nodes.jsonl"), SEED_NODES);
+    assert_eq!(graph_file(tmp.path(), "chains.jsonl"), SEED_CHAINS);
+    assert_eq!(
+        graph_file(tmp.path(), "coverage.jsonl"),
+        EXPECTED_COVERAGE_AFTER
+    );
+    assert_eq!(
+        graph_file(tmp.path(), "sessions.jsonl"),
+        EXPECTED_SESSIONS_AFTER
+    );
+    let after = mtimes(tmp.path());
+    assert_eq!(after[0], mtimes_before[0], "nodes.jsonl mtime unmoved");
+    assert_eq!(after[1], mtimes_before[1], "chains.jsonl mtime unmoved");
+    assert_eq!(after[4], mtimes_before[4], "positions.json mtime unmoved");
+    assert_eq!(store.read_positions_typed(), seed_positions());
+}
+
+/// parity: graph.test.ts:1053-1097 — node full death and the arg_
+/// branch, applied through the executor.
+#[test]
+fn node_plan_applies_full_death_solo_and_arg_branches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let graph_dir = tmp.path().join("graph");
+    fs::create_dir_all(&graph_dir).unwrap();
+    const NODES: &str = concat!(
+        "{\"id\":\"n_dead\",\"name\":\"Doomed\",\"statement\":\"Doomed statement\",\"aliases\":[],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[]}\n",
+        "{\"id\":\"n_dead\",\"name\":\"Doomed\",\"statement\":\"Doomed statement\",\"aliases\":[\"doomed, rephrased\"],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_node_a\",\"messageId\":\"m1\"}]}\n",
+        "{\"id\":\"n_keep\",\"name\":\"Keeper\",\"statement\":\"Keeper statement\",\"aliases\":[],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_node_a\",\"messageId\":\"m2\"}]}\n",
+        "{\"id\":\"n_solo\",\"name\":\"Solo\",\"statement\":\"Solo statement\",\"aliases\":[],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_node_solo\",\"messageId\":\"m1\"}]}\n",
+    );
+    const CHAINS: &str = concat!(
+        "{\"id\":\"arg_dead_keep\",\"premises\":[\"n_dead\"],\"conclusion\":\"n_keep\",\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_node_a\",\"messageId\":\"m1\"}]}\n",
+        "{\"id\":\"arg_keep_dead\",\"premises\":[\"n_keep\"],\"conclusion\":\"n_dead\",\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_node_b\",\"messageId\":\"m3\"}]}\n",
+        "{\"id\":\"arg_keep_other\",\"premises\":[\"n_keep\"],\"conclusion\":\"n_other\",\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_node_b\",\"messageId\":\"m3\"}]}\n",
+    );
+    fs::write(graph_dir.join("nodes.jsonl"), NODES).unwrap();
+    fs::write(graph_dir.join("chains.jsonl"), CHAINS).unwrap();
+    let store = GraphStore::new(tmp.path());
+    let pos = |id: &str, x: f64, y: f64| (id.to_string(), Position { x, y });
+    store
+        .write_positions_typed(
+            &[
+                pos("n_dead", 1.0, 1.0),
+                pos("n_keep", 2.0, 2.0),
+                pos("arg_dead_keep", 1.5, 1.5),
+                pos("arg_keep_dead", 2.5, 2.5),
+                pos("arg_keep_other", 3.5, 3.5),
+                pos("n_solo", 6.0, 6.0),
+            ],
+            "2026-09-23T00:03:00.000Z",
+        )
+        .unwrap();
+
+    let apply = |store: &GraphStore, plan: &lh_core::graph_deletion::NodePlan| {
+        store.apply_rewrite_plan(&plan.rewrite).unwrap();
+        if let Some(positions) = &plan.positions {
+            store
+                .write_positions_typed(positions, "2026-09-23T00:04:00.000Z")
+                .unwrap();
+        }
+    };
+
+    // FULL DEATH: the node and both chains naming it die; the foreign
+    // chain and the neighbor ride verbatim.
+    let plan = plan_delete_node_traces(
+        &store.read_nodes().unwrap(),
+        &store.read_chains().unwrap(),
+        &store.read_positions_typed(),
+        "n_dead",
+    )
+    .unwrap();
+    assert_eq!(plan.stats.chains_removed, 2);
+    apply(&store, &plan);
+    assert_eq!(
+        graph_file(tmp.path(), "nodes.jsonl"),
+        concat!(
+            "{\"id\":\"n_keep\",\"name\":\"Keeper\",\"statement\":\"Keeper statement\",\"aliases\":[],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_node_a\",\"messageId\":\"m2\"}]}\n",
+            "{\"id\":\"n_solo\",\"name\":\"Solo\",\"statement\":\"Solo statement\",\"aliases\":[],\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_node_solo\",\"messageId\":\"m1\"}]}\n",
+        )
+    );
+    assert_eq!(
+        graph_file(tmp.path(), "chains.jsonl"),
+        "{\"id\":\"arg_keep_other\",\"premises\":[\"n_keep\"],\"conclusion\":\"n_other\",\"createdAt\":\"2026-09-23T00:00:00.000Z\",\"provenance\":[{\"chatId\":\"chat_node_b\",\"messageId\":\"m3\"}]}\n"
+    );
+    assert_eq!(
+        store.read_positions_typed(),
+        vec![
+            pos("n_keep", 2.0, 2.0),
+            pos("arg_keep_other", 3.5, 3.5),
+            pos("n_solo", 6.0, 6.0),
+        ]
+    );
+
+    // Solo node: dies alone; the chains ledger is absent from the plan
+    // and its file does not move.
+    let chains_before = graph_file(tmp.path(), "chains.jsonl");
+    let chains_mtime = fs::metadata(graph_dir.join("chains.jsonl"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let plan = plan_delete_node_traces(
+        &store.read_nodes().unwrap(),
+        &store.read_chains().unwrap(),
+        &store.read_positions_typed(),
+        "n_solo",
+    )
+    .unwrap();
+    assert_eq!(plan.stats.chains_removed, 0);
+    assert_eq!(plan.rewrite.chains, None);
+    apply(&store, &plan);
+    assert_eq!(graph_file(tmp.path(), "chains.jsonl"), chains_before);
+    assert_eq!(
+        fs::metadata(graph_dir.join("chains.jsonl"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        chains_mtime
+    );
+    assert_eq!(
+        store.read_positions_typed(),
+        vec![pos("n_keep", 2.0, 2.0), pos("arg_keep_other", 3.5, 3.5)]
+    );
+
+    // arg_ death: members survive — the nodes ledger is absent from the
+    // plan and does not move; the chains file empties.
+    let nodes_before = graph_file(tmp.path(), "nodes.jsonl");
+    let plan = plan_delete_node_traces(
+        &store.read_nodes().unwrap(),
+        &store.read_chains().unwrap(),
+        &store.read_positions_typed(),
+        "arg_keep_other",
+    )
+    .unwrap();
+    assert_eq!(plan.stats.chains_removed, 1);
+    assert_eq!(plan.rewrite.nodes, None);
+    apply(&store, &plan);
+    assert_eq!(graph_file(tmp.path(), "nodes.jsonl"), nodes_before);
+    assert_eq!(graph_file(tmp.path(), "chains.jsonl"), "");
+    assert_eq!(store.read_positions_typed(), vec![pos("n_keep", 2.0, 2.0)]);
+
+    // Unknown ids (either branch, and a repeat death) plan nothing.
+    assert_eq!(
+        plan_delete_node_traces(
+            &store.read_nodes().unwrap(),
+            &store.read_chains().unwrap(),
+            &store.read_positions_typed(),
+            "n_dead",
+        ),
+        None
+    );
+    assert_eq!(
+        plan_delete_node_traces(
+            &store.read_nodes().unwrap(),
+            &store.read_chains().unwrap(),
+            &store.read_positions_typed(),
+            "arg_missing",
+        ),
+        None
+    );
+}
+
+/// parity: server/graph.ts:57-73 graphRevision — max mtime-ms over
+/// nodes/chains/sessions/coverage/positions; absent files skipped.
+#[test]
+fn revision_is_max_mtime_over_present_graph_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = GraphStore::new(tmp.path());
+    assert_eq!(store.revision(), 0.0, "an all-absent graph stamps 0");
+
+    let graph_dir = tmp.path().join("graph");
+    fs::create_dir_all(&graph_dir).unwrap();
+    fs::write(graph_dir.join("nodes.jsonl"), "{}\n").unwrap();
+    let millis = |path: &Path| {
+        fs::metadata(path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as f64
+    };
+    assert_eq!(store.revision(), millis(&graph_dir.join("nodes.jsonl")));
+
+    store
+        .write_positions_typed(
+            &[("n_1".to_string(), Position { x: 1.0, y: 2.0 })],
+            "2026-09-23T00:03:00.000Z",
+        )
+        .unwrap();
+    let expected =
+        millis(&graph_dir.join("nodes.jsonl")).max(millis(&graph_dir.join("positions.json")));
+    assert_eq!(store.revision(), expected);
+    assert!(store.revision() > 0.0);
+
+    // Positions alone still stamp the graph.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let store2 = GraphStore::new(tmp2.path());
+    store2
+        .write_positions_typed(&[], "2026-09-23T00:03:00.000Z")
+        .unwrap();
+    assert_eq!(
+        store2.revision(),
+        millis(&tmp2.path().join("graph").join("positions.json"))
+    );
+}
+
+/// parity: store/graph.ts:212-233 — the executor rewrites exactly the
+/// `Some` ledgers in one call (per-file temp cleanup proves which
+/// files rode the call); an empty plan and an empty id set move nothing.
+#[test]
+fn apply_rewrite_plan_touches_only_some_ledgers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let graph_dir = tmp.path().join("graph");
+    fs::create_dir_all(&graph_dir).unwrap();
+    fs::write(graph_dir.join("nodes.jsonl"), "stale-node\n").unwrap();
+    fs::write(graph_dir.join("chains.jsonl"), "stale-chain\n").unwrap();
+    for stale in ["nodes.jsonl.tmp-dead", "chains.jsonl.tmp-dead"] {
+        fs::write(graph_dir.join(stale), "stale").unwrap();
+    }
+    let store = GraphStore::new(tmp.path());
+
+    let chain = GraphChain {
+        id: "arg_1".into(),
+        premises: vec!["n_a".into()],
+        conclusion: "n_b".into(),
+        created_at: "t".into(),
+        provenance: vec![point("c", "")],
+        extra: Map::new(),
+    };
+    let plan = LedgerRewritePlan {
+        chains: Some(vec![chain]),
+        ..LedgerRewritePlan::default()
+    };
+    store.apply_rewrite_plan(&plan).unwrap();
+    assert_eq!(
+        graph_file(tmp.path(), "chains.jsonl"),
+        "{\"id\":\"arg_1\",\"premises\":[\"n_a\"],\"conclusion\":\"n_b\",\"createdAt\":\"t\",\"provenance\":[{\"chatId\":\"c\",\"messageId\":\"\"}]}\n"
+    );
+    assert!(
+        !graph_dir.join("chains.jsonl.tmp-dead").exists(),
+        "rewritten file cleans its temps"
+    );
+    assert_eq!(
+        graph_file(tmp.path(), "nodes.jsonl"),
+        "stale-node\n",
+        "absent ledger untouched"
+    );
+    assert!(
+        graph_dir.join("nodes.jsonl.tmp-dead").exists(),
+        "absent ledger keeps its temps"
+    );
+    assert!(!graph_dir.join("coverage.jsonl").exists());
+
+    // An all-None plan writes nothing at all.
+    store
+        .apply_rewrite_plan(&LedgerRewritePlan::default())
+        .unwrap();
+    assert_eq!(graph_file(tmp.path(), "nodes.jsonl"), "stale-node\n");
+    assert!(graph_dir.join("nodes.jsonl.tmp-dead").exists());
+
+    // Empty id set (graph-deletion.ts:109): zero stats, no rewrite.
+    let plan = plan_delete_sources_traces(
+        &store.read_nodes().unwrap(),
+        &store.read_chains().unwrap(),
+        &store.read_coverage().unwrap(),
+        &store.read_checkpoints().unwrap(),
+        &store.read_positions_typed(),
+        &HashSet::new(),
+        ChatDeleteMode::DeleteNodes,
+    );
+    assert_eq!(plan.stats, ChatDeletionStats::default());
+    assert_eq!(plan.rewrite, LedgerRewritePlan::default());
+    assert_eq!(plan.positions, None);
+    store.apply_rewrite_plan(&plan.rewrite).unwrap();
+    assert_eq!(graph_file(tmp.path(), "nodes.jsonl"), "stale-node\n");
+
+    // A typed checkpoint round-trips through the executor (Sessions).
+    let plan = LedgerRewritePlan {
+        checkpoints: Some(vec![SessionCheckpoint {
+            chat_id: "chat_a".into(),
+            folded_at: "t".into(),
+            extra: Map::new(),
+        }]),
+        ..LedgerRewritePlan::default()
+    };
+    store.apply_rewrite_plan(&plan).unwrap();
+    assert_eq!(
+        graph_file(tmp.path(), "sessions.jsonl"),
+        "{\"chatId\":\"chat_a\",\"foldedAt\":\"t\"}\n"
+    );
+    assert_eq!(
+        store.read_checkpoints().unwrap(),
+        vec![SessionCheckpoint {
+            chat_id: "chat_a".into(),
+            folded_at: "t".into(),
+            extra: Map::new(),
+        }]
+    );
+}
