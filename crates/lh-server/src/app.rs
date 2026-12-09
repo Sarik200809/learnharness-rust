@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use lh_core::chat::ChatRecord;
+use lh_core::chat::{ChatRecord, SideChatThread};
 use lh_core::question::QuestionAnswer;
 use lh_pi_client::{PiClient, SidecarConfig};
 use lh_pi_protocol::{FauxScript, ModelInfo};
@@ -153,18 +153,18 @@ pub enum AppEvent {
     JobsChanged {
         chat_id: String,
     },
-    /// Side-chat threads or a live side run changed for a chat. TS:
-    /// `side-chats-changed {chatId}` (src/core/events.ts; emitted by
-    /// the side-chat service on ask/settle/setOpen).
-    SideChatsChanged {
-        chat_id: String,
-    },
     /// An extraction run for a chat changed phase (`running: true`) or
     /// finished (`false`). TS: `activity-changed` emissions from the
     /// extraction registry (`extraction.ts:1022,1030,1364`).
     ExtractionChanged {
         chat_id: String,
         running: bool,
+    },
+    /// Side-chat threads or a live side run changed for a chat. TS:
+    /// `side-chats-changed {chatId}` (src/core/events.ts; emitted by
+    /// the side-chat service on ask/settle/setOpen).
+    SideChatsChanged {
+        chat_id: String,
     },
 }
 
@@ -253,20 +253,6 @@ pub(crate) struct Inner {
     /// replaces it (tests inject blocking doubles to pin the
     /// audit-gate serialization, abort, and deletion-guard laws).
     pub extraction_auditor: Mutex<Option<Arc<dyn crate::extraction::Auditor>>>,
-    /// Deepgram grant slot (STT1). `None` = the production
-    /// `ReqwestDeepgramGrant`; `set_deepgram_grant` injects a stub in
-    /// tests (mirrors the `search_provider` slot above — an Inner
-    /// slot, not an `AppConfig` field, so config literals are stable).
-    pub deepgram_grant: Mutex<Option<Arc<dyn crate::stt::DeepgramGrant>>>,
-    /// Live side-answer registry: (chat_id, thread_id) → run (TS
-    /// `__lhSideChatService` runs map, side-chat.ts:64). The mutex is
-    /// held across dedupe-check + persist + insert in `ask` (brief
-    /// synchronous store IO, no awaits inside).
-    pub side_runs: Mutex<HashMap<(String, String), Arc<crate::side_chat::SideRun>>>,
-    /// Side answerer slot. `App::start` wires the production
-    /// `PiSideAnswerer`; `set_side_answerer` replaces it (tests inject
-    /// blocking/immediate doubles — TS's `engineFor` seam).
-    pub side_answerer: Mutex<Option<Arc<dyn crate::side_chat::SideAnswerer>>>,
     /// Source organization (`<data>/graph/source-organization.json`):
     /// folders + placements, sharing the graph store (one format
     /// stamp). Written by the notes import door's admission
@@ -281,6 +267,26 @@ pub(crate) struct Inner {
     /// `lh_browser::fake::FakeVerifier` — the `headlessOverride`
     /// seam, headless.ts:89-90).
     pub demo_verifier: Mutex<Option<Arc<dyn lh_browser::DemoVerifier>>>,
+    /// Deepgram grant slot (STT1). `None` = the production
+    /// `ReqwestDeepgramGrant`; `set_deepgram_grant` injects a stub in
+    /// tests (mirrors the `search_provider` slot above — an Inner
+    /// slot, not an `AppConfig` field, so config literals are stable).
+    pub deepgram_grant: Mutex<Option<Arc<dyn crate::stt::DeepgramGrant>>>,
+    /// Live side-answer registry: (chat_id, thread_id) → run (TS
+    /// `__lhSideChatService` runs map, side-chat.ts:64). The mutex is
+    /// held across dedupe-check + persist + insert in `ask` (brief
+    /// synchronous store IO, no awaits inside).
+    pub side_runs: Mutex<HashMap<(String, String), Arc<crate::side_chat::SideRun>>>,
+    /// Side answerer slot. `App::start` wires the production
+    /// `PiSideAnswerer`; `set_side_answerer` replaces it (tests inject
+    /// blocking/immediate doubles — TS's `engineFor` seam).
+    pub side_answerer: Mutex<Option<Arc<dyn crate::side_chat::SideAnswerer>>>,
+    /// Side-chat stopper slot (DEL2): `Main` session deletion calls it
+    /// after the chat record dies (TS `sideChats.stopAll`). `None`
+    /// until the side-chat service registers its implementation;
+    /// deletion falls back to the synchronous side-run cancellation
+    /// while the slot is empty (see `crate::deletion`).
+    pub side_stopper: Mutex<Option<Arc<dyn crate::deletion::SideChatStopper>>>,
 }
 
 /// The LearnHarness service. Clone freely.
@@ -342,6 +348,13 @@ impl App {
         let graph = lh_store::GraphStore::new(&config.data_dir);
         let source_organization =
             lh_store::SourceOrganizationStore::with_graph_store(graph.clone());
+        // Production layout settler (S4): the real `settleGraphLayout`
+        // inside the audit lock, replacing the no-op default.
+        let extraction = Arc::new(crate::extraction::ExtractionRuntime::with_settler(
+            Arc::new(crate::extraction::GraphLayoutSettler {
+                graph: graph.clone(),
+            }),
+        ));
         Ok(App {
             inner: Arc::new(Inner {
                 config,
@@ -364,13 +377,14 @@ impl App {
                 search_provider_injected: Mutex::new(false),
                 web_fetch: Mutex::new(None),
                 graph,
-                extraction: Arc::new(crate::extraction::ExtractionRuntime::new()),
+                extraction,
                 extraction_auditor: Mutex::new(None),
+                source_organization,
+                demo_verifier: Mutex::new(None),
                 deepgram_grant: Mutex::new(None),
                 side_runs: Mutex::new(HashMap::new()),
                 side_answerer: Mutex::new(Some(production_side_answerer)),
-                source_organization,
-                demo_verifier: Mutex::new(None),
+                side_stopper: Mutex::new(None),
             }),
         })
     }
@@ -503,30 +517,6 @@ impl App {
         crate::stt::set_dictation_settings(self, body)
     }
 
-    /// Inject the side answerer (the tool-less side call), replacing
-    /// the production `PiSideAnswerer` wired at `App::start`. Tests
-    /// inject immediate/blocking doubles; production never calls this.
-    /// TS: the `engineFor` seam (side-chat.ts:32-37).
-    pub fn set_side_answerer(&self, answerer: Arc<dyn crate::side_chat::SideAnswerer>) {
-        *self.inner.side_answerer.lock().unwrap() = Some(answerer);
-    }
-
-    /// The side answerer for one ask: the injected override when set,
-    /// else the production Pi-backed one from the slot.
-    pub(crate) fn side_answerer_seam(&self) -> Arc<dyn crate::side_chat::SideAnswerer> {
-        self.inner
-            .side_answerer
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| {
-                Arc::new(crate::side_chat::PiSideAnswerer::new(
-                    self.inner.pi.clone(),
-                    self.inner.config.faux_scripts.clone(),
-                ))
-            })
-    }
-
     /// Inject the extraction auditor, replacing the production Pi
     /// identity loop (`crate::extraction::PiAuditor`). Tests inject
     /// blocking doubles; production never calls this. The runtime's
@@ -569,6 +559,94 @@ impl App {
             .unwrap()
             .clone()
             .unwrap_or_else(|| Arc::new(crate::search::ReqwestWebFetch::new()))
+    }
+
+    /// Inject the side answerer (the tool-less side call), replacing
+    /// the production `PiSideAnswerer` wired at `App::start`. Tests
+    /// inject immediate/blocking doubles; production never calls this.
+    /// TS: the `engineFor` seam (side-chat.ts:32-37).
+    pub fn set_side_answerer(&self, answerer: Arc<dyn crate::side_chat::SideAnswerer>) {
+        *self.inner.side_answerer.lock().unwrap() = Some(answerer);
+    }
+
+    /// Register the side-chat stopper invoked by session deletion once
+    /// the chat record is gone (TS `sideChats.stopAll`,
+    /// `chats.ts:187`). Mirrors `set_auditor`; production wiring (the
+    /// side-chat service's own stop-all) lands with that service —
+    /// until then deletion uses the synchronous cancellation fallback.
+    pub fn set_side_stopper(&self, stopper: Arc<dyn crate::deletion::SideChatStopper>) {
+        *self.inner.side_stopper.lock().unwrap() = Some(stopper);
+    }
+
+    /// The side answerer for one ask: the injected override when set,
+    /// else the production Pi-backed one from the slot.
+    pub(crate) fn side_answerer_seam(&self) -> Arc<dyn crate::side_chat::SideAnswerer> {
+        self.inner
+            .side_answerer
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| {
+                Arc::new(crate::side_chat::PiSideAnswerer::new(
+                    self.inner.pi.clone(),
+                    self.inner.config.faux_scripts.clone(),
+                ))
+            })
+    }
+
+    /// Side threads + live-streaming texts by thread id (TS service
+    /// `list`, side-chat.ts:67-76).
+    pub fn list_side_chats(
+        &self,
+        chat_id: &str,
+    ) -> Result<(Vec<SideChatThread>, HashMap<String, String>), AppError> {
+        crate::side_chat::list_side_chats(self, chat_id)
+    }
+
+    /// Ask (or retry) a side question and attach to the run (TS
+    /// service `ask`). Awaits any in-flight compaction first.
+    pub async fn ask_side_chat(
+        &self,
+        chat_id: &str,
+        input: lh_core::side_chat::SideAskInput,
+    ) -> Result<crate::side_chat::SideAskAttach, AppError> {
+        crate::side_chat::ask_side_chat(self, chat_id, input).await
+    }
+
+    /// Attach to a thread's live run, or report it finished (TS
+    /// service `watch`).
+    pub fn attach_side_chat(
+        &self,
+        chat_id: &str,
+        thread_id: &str,
+    ) -> Result<crate::side_chat::SideAskAttach, AppError> {
+        crate::side_chat::attach_side_chat(self, chat_id, thread_id)
+    }
+
+    /// Persist a thread's open/closed state (TS service `setOpen`).
+    pub fn set_side_open(
+        &self,
+        chat_id: &str,
+        thread_id: &str,
+        open: bool,
+    ) -> Result<SideChatThread, AppError> {
+        crate::side_chat::set_side_open(self, chat_id, thread_id, open)
+    }
+
+    /// Stop one live side answer (partial text is kept, `stopped`).
+    /// Returns whether a run was live (TS service `stop`).
+    pub async fn stop_side_chat(&self, chat_id: &str, thread_id: &str) -> bool {
+        crate::side_chat::stop_side_chat(self, chat_id, thread_id).await
+    }
+
+    /// Stop every live side answer for a chat (TS service `stopAll`).
+    pub async fn stop_all_side_chats(&self, chat_id: &str) {
+        crate::side_chat::stop_all_side_chats(self, chat_id).await;
+    }
+
+    /// Await a thread's live run settling (no-op when none is live).
+    pub async fn side_chat_settled(&self, chat_id: &str, thread_id: &str) {
+        crate::side_chat::side_chat_settled(self, chat_id, thread_id).await;
     }
 
     /// Newest first.
@@ -638,22 +716,30 @@ impl App {
             .unwrap_or(false)
     }
 
+    /// Delete a session with an explicit graph mode (primary surface).
+    /// Gates (running turn/jobs) refuse as outcome values, the chat's
+    /// extraction is aborted and wound down, then the ledgers purge
+    /// under the audit gate and the chat record dies last.
+    /// parity: `deleteChatSession` (`src/server/chats.ts:105-133`) —
+    /// spec 04 §2.15. The HTTP mode validation stays route-side (TS
+    /// requires the mode; there is no default at the route).
+    pub async fn delete_chat_session(
+        &self,
+        chat_id: &str,
+        mode: crate::deletion::ChatDeleteMode,
+    ) -> Result<crate::deletion::ChatDeleteOutcome, AppError> {
+        crate::deletion::delete_chat_session(self, chat_id, mode).await
+    }
+
+    /// Legacy synchronous delete (preserve-graph): kept for the
+    /// pre-DEL2 sync callers (the `lh-app` runtime bridge, in-crate
+    /// tests). Refused `Busy` while a turn computes, a job computes,
+    /// or extraction is winding down (aborted, retryable — a sync
+    /// caller cannot wait the wind-down out; use
+    /// [`Self::delete_chat_session`] for the full choreography).
+    /// `NotFound` for an unknown chat, as before.
     pub fn delete_chat(&self, chat_id: &str) -> Result<(), AppError> {
-        // Refused while a turn or a live job owns the chat (TS session
-        // deletion law, spec 03 §4.4): deleting discards the session's
-        // delivery obligations and job files, and never wakes a
-        // deleted chat.
-        if self.is_running(chat_id) || crate::jobs::any_live_job_for_chat(self, chat_id) {
-            return Err(AppError::Busy);
-        }
-        crate::jobs::discard_chat_deliveries(self, chat_id);
-        self.inner.chats.delete(chat_id).map_err(|e| match e {
-            lh_store::StoreError::NotFound(_) => AppError::NotFound,
-            e => AppError::Store(e.to_string()),
-        })?;
-        self.job_delete_for_chat(chat_id);
-        self.emit(AppEvent::ChatsChanged);
-        Ok(())
+        crate::deletion::delete_chat_legacy(self, chat_id)
     }
 
     /// Rename a session's title on disk (TS `PUT /api/chats/:id {title}`).

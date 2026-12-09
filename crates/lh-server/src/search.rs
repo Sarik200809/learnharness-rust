@@ -1005,8 +1005,19 @@ fn pdf_stem(url: &str) -> String {
         }
     }
     let slug = slug.trim_matches('-');
-    let slug: String = slug.chars().rev().take(80).collect::<String>().chars().rev().collect();
-    let slug = if slug.is_empty() { "document".to_string() } else { slug };
+    let slug: String = slug
+        .chars()
+        .rev()
+        .take(80)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let slug = if slug.is_empty() {
+        "document".to_string()
+    } else {
+        slug
+    };
     let stem = if slug.len() >= 4 && slug[slug.len() - 4..].eq_ignore_ascii_case(".pdf") {
         &slug[..slug.len() - 4]
     } else {
@@ -1111,7 +1122,11 @@ pub(crate) async fn execute_web_fetch_pdf(
             .unwrap_or_default()
             .trim()
             .to_string();
-        let shown = if base.is_empty() { "unknown".to_string() } else { base };
+        let shown = if base.is_empty() {
+            "unknown".to_string()
+        } else {
+            base
+        };
         return failed(format!("Not a PDF (content-type {shown})"));
     }
     if page.content_length.is_some_and(|n| n > MAX_PDF_BYTES) {

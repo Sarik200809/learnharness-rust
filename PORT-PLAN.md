@@ -167,6 +167,13 @@ on pdf batch D4 engine decision). No snapshot GC (TS parity).
 chats must show zero uncovered where TS shows zero), then extractor/auditor subagents
 (reuse D's runner), then graph UI (M6).
 
+Layout design (09 Dec 2026): settle is off-mode only (no depth/center/collide);
+warm-start path uses no transcendentals so bit-exactness plausible. Delegated:
+Tier-1 ≤1e-9 / Tier-2 ≤1e-6 wu tolerances; `GraphLayoutSettler` owns store
+handle; full `create_graph_simulation` API shape from start (depth modes S3);
+dangling-edge = typed `Result` error; golden warm replay = diagnostic +
+contraction check until Codespace differential vectors (S6).
+
 Status: F1 coverage core done (09 Dec 2026) — byte-exact fingerprints pinned vs
 TS-computed golden values (teach 32 slots/6257 tok, practice 5/758 uncovered on
 empty ledger); SHA-256 via `sha2` crate (central swap from agent's hand-rolled).
@@ -175,6 +182,14 @@ store byte-identical on all golden files; deviations D24–D27.
 F2b done — extraction service (registry/audit gate/trigger/manual API/coverage/
 abort) + extractor submit loop end-to-end; auditor stub + settler no-op are
 deviations D29/D30 until F2c/layout batches.
+
+Deletion design (09 Dec 2026): spec R21 is STALE — TS uses id-set dead-chain
+computation (test-pinned: surviving stripped chains keep positions); DEL1
+fixes spec 04 §2.15/R21 wording in-change. DEL1 pure plans+store executor →
+DEL2 session orchestration (wind-down 50ms/10s, audit-gate purge,
+`SideChatStopper` seam until S2) → DEL3 node/source/folder services
+(reviewed-scope object, no hash). Delegated: wind-down predicate rows∪inFlight
+with re-abort per tick; single-session deleteChat swallow mirrors TS.
 
 F2 design (09 Dec 2026): extraction is NOT a job kind (own registry/audit-lock/
 single-flight in `lh-server::extraction`); prompts/validators in `lh-agent`.
@@ -188,6 +203,60 @@ until D4 lands pdf ops.
 **Batch G — side chats / HTTP / plugins (G4/G6/G8).** Side chats need D's delivery
 watermark machinery; HTTP adapter (`lh-http`) only if a consumer appears — desktop
 calls `lh-server` in-process today; plugins/themes are M6 per spec 09.
+
+lh-http design (09 Dec 2026): build as parity/headless surface (consumer =
+black-box parity tests). 54 route files (spec 03 Appendix A says 50 — fix in
+implementation change). Blocker is lh-server surface (≈1/3 of routes ready):
+P0 adds `ProviderKeyMissing` AppError, `handle_chat_input` pub API,
+`create_session` (no-turn), dismiss/steer pub, `turn_failure`,
+`session_pricing`, settings/keys APIs, TurnLog for stream replay. Then
+H1 skeleton+guard+chats+events (settled stream case), H2 settings/models/keys,
+H3 jobs/activity/graph, H4 live stream replay, H5 deferred domains. Bin
+`learnharness-server`, default `127.0.0.1:0` ephemeral + bound-addr first line,
+no CORS ever, manual JSON body parsing (per-route fallbacks), guard =
+desktop-secret/browser-host law ported verbatim.
+
+Side-chat design (09 Dec 2026): threads live in `ChatRecord.sideChats`;
+delivery watermark = append-only ledger reconstructed from `side-question`
+entries (NOT the jobs pump). Delegated decisions: Q1 faithful protocol hooks
+(`prepareNextTurnWithContext` + validate seam in sidecar/Pi, not `pi.steer`
+interim); Q3 new AppError variants `SideBusy`/`ProviderKeyMissing`;
+Q4 side-ask key gate = BYOK table via `provider_key_present`, subscription/
+claude-code pass through (no cycle yet); Q5 catalog windows from retained
+`ModelInfo`; Q6 `side_entry_points` in lh-server project; Q7 port needed
+`messageMarkdown` pure fns in lh-core.
+
+Dictation design (09 Dec 2026): oracle now has 5 engines (deepgram streaming;
+parakeet/custom/openai/groq batch) — spec 06/03 Deepgram-only text is stale,
+fix specs in-batch. STT1 token service+settings+custom-key store → STT2
+streaming client+batch transcribe+pure assembly → STT3 GPUI capture (cpal,
+linear resample first, no AEC — recorded risk) → STT4 local Parakeet
+sherpa-onnx worker spike-gated (fallback: honest-unavailable deviation, never
+silent Deepgram substitution). Delegated: token route keeps TS no-guard
+asymmetry; model download pinned HF revision, existing TS-downloaded models
+recognized by size.
+
+G8 plugins design (09 Dec 2026): no `lh-plugin` crate v1 — manifest/types in
+lh-core, record stores in lh-store (task records tab-indent byte-exact,
+agent records trailing-NL), host in lh-server (`plugin_host.rs`, compile-time
+native registry; JS community packages discovered/reported never executed),
+per-turn contributions snapshot in lh-agent. P1 stores+host skeleton (faux
+fixture) → P2 workers/agents + schema re-validation (closes D13/D41) → P3 core
+plugins (Drawing → Coding → Flashcards → Rich) → P4 community DEFERRED.
+Delegated defaults: core toggles default-disabled (parity), unsandboxed coding
+runner kept with TS warning copy, hidden webview only for TeX/SMILES/ABC
+engines, worker admission lives at engine seam (pool 8).
+
+Status: V1+V2+V3 done. D18 demo discharged (visual interim remains, V4 next).
+P1a (plugin stores/core) running; P1b host after F2d-pipeline frees `app.rs`.
+
+Demo/visual design (09 Dec 2026): V1 lh-media svg+annotation (resvg, headless) →
+V2 lh-browser thin CDP client (system Chrome only per spec 07 Option A; new
+unavailable wording + deviation since no Electron helper exists in Rust;
+persistent serialized session; `setContent` spike delegated) → V3 demo runner →
+V4 visual driver-loop. Delegated defaults: preserve TS visual unavailable-gate
+quirk (fails without Chrome despite native resvg), unbounded iterations (TS
+parity), puppeteer-style console formatting pinned by tests.
 
 ## Per-unit recipe (every unit, no exceptions)
 

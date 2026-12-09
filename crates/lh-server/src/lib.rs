@@ -16,6 +16,7 @@
 //! - `subscribe() -> broadcast::Receiver<AppEvent>`
 
 pub mod compaction;
+pub mod deletion;
 pub mod extraction;
 pub mod pricing;
 pub mod search;
@@ -27,6 +28,7 @@ pub use side_chat::{
     PiSideAnswerer, SideAnswerOutcome, SideAnswerOutcomeKind, SideAnswerRequest, SideAnswerer,
     SideAskAttach, SideStreamEvent, SIDE_CONTEXT_BUDGET_ERROR,
 };
+
 pub use search::{FetchedPage, SearchHit, SearchProvider, WebFetch};
 pub use stt::{DeepgramGrant, ReqwestDeepgramGrant, SttError};
 
@@ -40,6 +42,7 @@ mod project;
 mod turn;
 
 pub use app::{App, AppConfig, AppError, AppEvent, SettingsSummary};
+pub use deletion::{ChatDeleteMode, ChatDeleteOutcome, ChatDeletionStats, SideChatStopper};
 pub use extraction::{
     Aborted, AdmissionError, Auditor, ExtractionKind, ExtractionPhase, ExtractionRuntime,
     LayoutSettler, NoopLayoutSettler, PrepareStages, RunExtractionError, RunningExtractionView,

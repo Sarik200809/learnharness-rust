@@ -2258,10 +2258,9 @@ impl App {
     /// derived view's ids (propositions + `arg_` implication nodes):
     /// unknown ids and non-object or non-finite coordinates drop,
     /// finite coordinates clamp to ±`MAX_COORD`. A non-object payload
-    /// is invalid at this typed seam ([`AppError::Invalid`] carrying
-    /// the TS route's `invalid JSON body` line; the route's JSON-parse
-    /// 400 itself belongs to lh-http). An empty sanitized result
-    /// writes nothing and returns the empty map. Otherwise the
+    /// sanitizes to the empty map (TS returns `{}`), writing nothing.
+    /// An empty sanitized result writes nothing and returns the empty
+    /// map. Otherwise the
     /// sanitized subset REPLACES the whole positions ledger — and if
     /// any known id is missing from it (the graph grew mid-drag), one
     /// settle runs with the client's positions as the warm-start
@@ -2272,9 +2271,8 @@ impl App {
         &self,
         payload: &Value,
     ) -> Result<serde_json::Map<String, Value>, AppError> {
-        let Some(raw) = payload.as_object() else {
-            return Err(AppError::Invalid("invalid JSON body".into()));
-        };
+        let empty_map = serde_json::Map::new();
+        let raw = payload.as_object().unwrap_or(&empty_map);
         let store = &self.inner.graph;
         let node_lines = store
             .read_nodes()

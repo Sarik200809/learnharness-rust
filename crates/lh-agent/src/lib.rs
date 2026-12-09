@@ -6,6 +6,7 @@ pub mod demo;
 pub mod extraction;
 pub mod heal;
 pub mod options;
+pub mod visual;
 pub use options::{answer_tool_result, display_options, question_kind, DisplayOption};
 
 pub use decls::{
@@ -16,6 +17,13 @@ pub use decls::{
 pub use demo::{
     demo_builder_prompt, demo_tool_decls, failure_summary, format_run_result, js_len,
     js_to_fixed_1, summarize_counts, DEMO_BUILDER_INSTRUCTIONS,
+};
+/// The visual-maker sub-agent's prompts, declarations and helpers.
+/// parity: learnharness/src/agent/subagents/visual-maker.ts:78-203 — spec 03 §4
+pub use visual::{
+    compose_visual_instructions, crop_look_message, snippet_around, tool_is_error, tool_text,
+    visual_initial_prompt, visual_tool_decls, VisualMode, LOOK_MESSAGE, UNLOOKED_FINISH_MESSAGE,
+    VISUAL_IMAGE_INSTRUCTIONS, VISUAL_INSTRUCTIONS, VISUAL_PDF_INSTRUCTIONS,
 };
 
 use lh_core::{
@@ -1600,6 +1608,7 @@ mod tests {
                 "plan_init",
                 "research",
                 "demo",
+                "visual",
                 "pdf"
             ]
         );

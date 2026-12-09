@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 /// Tools the TS app registers that this port cannot execute yet. Their
 /// definitions are ported and pinned below, but they are not sent to the model
 /// until `execute_tool` handles them (spec/parity-deviations.md D6).
-const NOT_YET_EXECUTABLE: &[&str] = &["visual", "list_sessions", "list_propositions"];
+const NOT_YET_EXECUTABLE: &[&str] = &["list_sessions", "list_propositions"];
 
 /// The built-in tool declarations for one agent, in TS registry order.
 /// `src/agent/teacher-agent.ts` (`baseAgentOptions`).

@@ -345,6 +345,140 @@ pub fn render_page_png(
         .ok_or_else(|| format!("PDF page {page} does not exist"))
 }
 
+// ─── figure source (pdf-figure.ts) ──────────────────────────────────────────
+
+/// TS: `FIGURE_LONG_SIDE` (pdf-figure.ts:9) — pages and crops render at
+/// about this long side; storage caps at 1600 too.
+pub const FIGURE_LONG_SIDE: f64 = 1600.0;
+/// TS: `MAX_FIGURE_DPI` (pdf-figure.ts:11) — a small crop stops gaining
+/// detail here instead of upscaling further.
+pub const MAX_FIGURE_DPI: f64 = 300.0;
+/// TS: `MIN_CROP_SIDE` (pdf-figure.ts:12).
+pub const MIN_CROP_SIDE: u32 = 16;
+
+/// A box in the pixels of the page image the maker was shown.
+/// TS: `CropBox` (pdf-figure.ts:24-29).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// JS number formatting for the crop error (`${pageWidth}`): integers
+/// print bare.
+fn js_page_number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Clamp a pixel box to the page and turn it into page fractions.
+/// TS: `cropFraction` (pdf-figure.ts:146-160) — each side clamped to the
+/// page, at least `MIN_CROP_SIDE` px kept per side (exact error string),
+/// fractions rounded to 4 decimal places.
+pub fn crop_fraction(b: &CropBox, page_width: f64, page_height: f64) -> Result<PdfCrop, String> {
+    if ![b.x, b.y, b.width, b.height].iter().all(|v| v.is_finite()) {
+        return Err("x, y, width and height must be numbers".to_string());
+    }
+    let clamp = |v: f64, max: f64| v.clamp(0.0, max);
+    let left = clamp(b.x, page_width);
+    let top = clamp(b.y, page_height);
+    let right = clamp(b.x + b.width, page_width);
+    let bottom = clamp(b.y + b.height, page_height);
+    if right - left < MIN_CROP_SIDE as f64 || bottom - top < MIN_CROP_SIDE as f64 {
+        return Err(format!(
+            "the crop must cover at least {MIN_CROP_SIDE}\u{d7}{MIN_CROP_SIDE} px of the {}\u{d7}{} page",
+            js_page_number(page_width),
+            js_page_number(page_height)
+        ));
+    }
+    let round = |v: f64| (v * 10_000.0).round() / 10_000.0;
+    let x = round(left / page_width);
+    let y = round(top / page_height);
+    Ok(PdfCrop {
+        x,
+        y,
+        width: round(right / page_width).min(1.0) - x,
+        height: round(bottom / page_height).min(1.0) - y,
+    })
+}
+
+/// One PDF held as a single authorized byte snapshot for figure work:
+/// the preview page and every crop render from these same bytes, never
+/// by re-reading a path. TS: `loadPdfFigureSource` (pdf-figure.ts:114-143)
+/// holds one opened pdfjs document over the snapshot; pdfium-render's
+/// `PdfDocument` borrows the byte slice (`PdfDocument<'_>`), so the
+/// document is scoped per render over the held bytes here instead of a
+/// self-referential struct — the observable snapshot law (one byte
+/// snapshot, path never re-read) is identical.
+#[derive(Clone)]
+pub struct PdfFigureSource {
+    bytes: Vec<u8>,
+    page_count: usize,
+}
+
+impl std::fmt::Debug for PdfFigureSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PdfFigureSource")
+            .field("bytes_len", &self.bytes.len())
+            .field("page_count", &self.page_count)
+            .finish()
+    }
+}
+
+impl PdfFigureSource {
+    /// Open one byte snapshot (the caller bounds the read; the 64 MiB
+    /// cap is re-checked here with the TS size-error string). Parses the
+    /// document once to record the page count.
+    pub fn open(bytes: Vec<u8>) -> Result<Self, String> {
+        if bytes.len() as u64 > MAX_PDF_FIGURE_BYTES {
+            return Err(PDF_FIGURE_SIZE_ERROR.to_string());
+        }
+        let page_count = PdfiumEngine.page_count(&bytes)?;
+        Ok(Self { bytes, page_count })
+    }
+
+    /// The document's page count (TS `doc.numPages`).
+    pub fn page_count(&self) -> usize {
+        self.page_count
+    }
+
+    /// The held snapshot bytes.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Render one whole page at the figure consts (dpi 300, long side
+    /// capped at 1600). TS: `renderOpenPdfPage` with no crop
+    /// (pdf-figure.ts:121-122).
+    pub fn render_page(&self, page: usize) -> Result<Vec<u8>, String> {
+        self.render(page, None)
+    }
+
+    /// Render a page-fraction crop of one page at the figure consts.
+    /// TS: `crop` → `renderOpenPdfPage(..., { crop })` (pdf-figure.ts:134).
+    pub fn render_crop(&self, page: usize, crop: PdfCrop) -> Result<Vec<u8>, String> {
+        self.render(page, Some(crop))
+    }
+
+    fn render(&self, page: usize, crop: Option<PdfCrop>) -> Result<Vec<u8>, String> {
+        if page < 1 || page > self.page_count {
+            return Err(format!("PDF page {page} does not exist"));
+        }
+        let opts = render_options(MAX_FIGURE_DPI, crop, Some(FIGURE_LONG_SIDE))?;
+        let doc = open(&self.bytes)?;
+        let page_obj = doc
+            .pages()
+            .get((page - 1) as PdfPageIndex)
+            .map_err(|e| e.to_string())?;
+        paint_page(&page_obj, &opts)
+    }
+}
+
 // ─── page specs (pdf-ops.ts parsePageSpec; pdf-reader.ts specNumbers) ───────
 
 /// JS `parseInt(s, 10)`: leading whitespace, optional sign, digit run.
@@ -1175,4 +1309,113 @@ fn paint_page(page: &PdfPage<'_>, opts: &RenderOpts) -> Result<Vec<u8>, String> 
         .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
     Ok(crate::png::provider_safe_png(&png))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // parity: pdf-figure.ts:146-160 (cropFraction) — clamp to the page,
+    // 4dp rounding, exact min-side error.
+    #[test]
+    fn crop_fraction_clamps_rounds_and_reports_min_side() {
+        let crop = crop_fraction(
+            &CropBox {
+                x: -10.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+            },
+            1000.0,
+            800.0,
+        )
+        .unwrap();
+        assert_eq!(crop.x, 0.0);
+        assert_eq!(crop.y, 0.0);
+        assert_eq!(crop.width, 0.19);
+        assert_eq!(crop.height, 0.125);
+
+        // Right edge clamps at the page: width = 1 - 0.9.
+        let crop = crop_fraction(
+            &CropBox {
+                x: 900.0,
+                y: 700.0,
+                width: 200.0,
+                height: 200.0,
+            },
+            1000.0,
+            800.0,
+        )
+        .unwrap();
+        assert_eq!(crop.x, 0.9);
+        assert_eq!(crop.y, 0.875);
+        assert!((crop.width - 0.1).abs() < 1e-12, "{}", crop.width);
+        assert!((crop.height - 0.125).abs() < 1e-12, "{}", crop.height);
+
+        let err = crop_fraction(
+            &CropBox {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            1000.0,
+            800.0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "the crop must cover at least 16\u{d7}16 px of the 1000\u{d7}800 page"
+        );
+
+        let err = crop_fraction(
+            &CropBox {
+                x: f64::NAN,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            1000.0,
+            800.0,
+        )
+        .unwrap_err();
+        assert_eq!(err, "x, y, width and height must be numbers");
+    }
+
+    // parity: pdf-figure.ts:114-134 — one byte snapshot renders the page
+    // and a crop; out-of-range pages name the missing page.
+    #[test]
+    fn figure_source_renders_page_and_crop_from_one_snapshot() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../learnharness/tests/fixtures/sample-3page.pdf"
+        );
+        let bytes = std::fs::read(path).unwrap();
+        let source = PdfFigureSource::open(bytes).unwrap();
+        assert_eq!(source.page_count(), 3);
+
+        let page = source.render_page(1).unwrap();
+        assert!(page.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG signature");
+
+        let crop = crop_fraction(
+            &CropBox {
+                x: 10.0,
+                y: 10.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            1600.0,
+            1200.0,
+        )
+        .unwrap();
+        let cropped = source.render_crop(1, crop).unwrap();
+        assert!(cropped.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG signature");
+        assert!(
+            cropped.len() < page.len(),
+            "the crop is a smaller render than the whole page"
+        );
+
+        let err = source.render_page(9).unwrap_err();
+        assert_eq!(err, "PDF page 9 does not exist");
+    }
 }

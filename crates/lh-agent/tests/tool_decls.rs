@@ -11,9 +11,9 @@ use lh_agent::{tool_decls, AgentKind, ToolSettings};
 use serde_json::{json, Value};
 
 /// In the TS registry, not executable here yet: spec/parity-deviations.md D6.
-/// (`research` left this list in D3, `pdf` in D4 and `demo` in V3: the
-/// dispatch intercept in lh-server executes all three.)
-const MISSING: &[&str] = &["visual", "list_sessions", "list_propositions"];
+/// (`research` left this list in D3, `pdf` in D4, `demo` in V3 and
+/// `visual` in V4: the dispatch intercept in lh-server executes all four.)
+const MISSING: &[&str] = &["list_sessions", "list_propositions"];
 
 #[test]
 fn tool_decls_match_the_ts_app() {
@@ -177,11 +177,33 @@ fn pdf_decl_visibility_follows_the_toggle_except_practice() {
         names(AgentKind::Practice, &off).iter().any(|n| n == "pdf"),
         "practice is unfiltered — pdf stays"
     );
-    // visual stays hidden (V4) even with its toggle on.
-    for kind in [AgentKind::Teacher, AgentKind::Prober, AgentKind::Practice] {
-        let got = names(kind, &on);
-        assert!(!got.iter().any(|n| n == "visual"), "{kind:?} visual hidden");
+}
+
+// parity: learnharness/src/agent/tools.ts:317-346 (filterEnabledTools) +
+// teacher registry — visual is TEACHER-ONLY (the prober and practice
+// registries never carry it): visible to the teacher when the toggle is
+// on (V4: the lh-server job runner executes it), dropped when off.
+#[test]
+fn visual_decl_visibility_is_teacher_only_and_follows_the_toggle() {
+    let on = ToolSettings::default();
+    assert!(
+        names(AgentKind::Teacher, &on).iter().any(|n| n == "visual"),
+        "teacher sees visual with the toggle on"
+    );
+    for kind in [AgentKind::Prober, AgentKind::Practice] {
+        assert!(
+            !names(kind, &on).iter().any(|n| n == "visual"),
+            "{kind:?} never carries visual"
+        );
     }
+    let off = ToolSettings {
+        visual: false,
+        ..Default::default()
+    };
+    assert!(
+        !names(AgentKind::Teacher, &off).iter().any(|n| n == "visual"),
+        "teacher drops visual with the toggle off"
+    );
 }
 
 // parity: learnharness/src/agent/tools.ts:317-346 (filterEnabledTools) +

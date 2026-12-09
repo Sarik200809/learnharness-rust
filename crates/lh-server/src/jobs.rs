@@ -17,10 +17,13 @@
 //!   `lh-browser` verifier seam, and the final-verification gate —
 //!   see `run_demo_job`. The `demo` dispatch decl left
 //!   `NOT_YET_EXECUTABLE` with it.
-//! - The visual kind runner still runs `tools: []` and shapes the
-//!   result from the final text (empty text yields the TS failure
-//!   shapes, delivered as failure steers — never a fabricated
-//!   artifact). V4 replaces this loop.
+//! - The visual kind runner (V4) is the real maker loop over
+//!   `PiClient::run_agent` in driver-stub mode (`finish_turn` ends
+//!   each Pi turn, the real write/edit/render/crop tools execute
+//!   between calls, unlooked finishes are gated) — see
+//!   `run_visual_maker_driver`. The TS unavailable pre-check quirk
+//!   is preserved: without a system Chrome/Chromium the job fails
+//!   before the first model call, even though rendering is native.
 //! - Visual/pdf admission (D4 deepened): both-set rejection, image
 //!   magic-byte sniff + size, PDF page-count check for visual.
 //!
@@ -711,11 +714,11 @@ struct JobHandler {
     /// `web_fetch_pdf` downloads and every `pdf_*` path (pdf-read.ts).
     /// `None` unless this is a research run.
     pdf_dir: Option<PathBuf>,
-    /// Pdf-reader driver mode (D4): `execute_tool` returns stubs for the
-    /// four pdf tools and `finish_turn` ends each Pi turn, so the driver
-    /// loop regains control between calls and executes the real tools
-    /// itself (pdf-reader.ts hand loop).
-    pdf_stub: bool,
+    /// Driver mode (D4 pdf reader, V4 visual maker): `execute_tool`
+    /// returns stubs for the driver's own tools and `finish_turn` ends
+    /// each Pi turn, so the driver loop regains control between calls
+    /// and executes the real tools itself (the TS hand loops).
+    driver_stub: bool,
     /// Demo-builder state (V3), shared with the kind runner so the
     /// verify gate can read it after the agent loop. `None` unless
     /// this is a demo run.
@@ -753,11 +756,7 @@ fn js_string(v: &Value) -> String {
         Value::Number(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".to_string(),
-        Value::Array(items) => items
-            .iter()
-            .map(js_string)
-            .collect::<Vec<_>>()
-            .join(","),
+        Value::Array(items) => items.iter().map(js_string).collect::<Vec<_>>().join(","),
         Value::Object(_) => "[object Object]".to_string(),
     }
 }
@@ -832,13 +831,21 @@ impl RunHandler for JobHandler {
         if self.cancel.is_cancelled() {
             return ToolResult::error("Operation aborted", json!({}));
         }
-        // Pdf-reader driver mode: the driver executes the real tools
-        // between Pi turns; Pi gets an instant stub result (replaced by
-        // the driver via history truncation — see run_pdf_reader_driver).
-        if self.pdf_stub
+        // Driver mode: the driver executes the real tools between Pi
+        // turns; Pi gets an instant stub result (replaced by the driver
+        // via history truncation — see run_pdf_reader_driver /
+        // run_visual_maker_driver).
+        if self.driver_stub
             && matches!(
                 p.tool_name.as_str(),
-                "pdf_info" | "pdf_extract" | "pdf_search" | "pdf_render"
+                "pdf_info"
+                    | "pdf_extract"
+                    | "pdf_search"
+                    | "pdf_render"
+                    | "write_svg"
+                    | "edit_svg"
+                    | "render_svg"
+                    | "crop_page"
             )
         {
             return ToolResult::text("");
@@ -926,9 +933,9 @@ impl RunHandler for JobHandler {
 
     async fn finish_turn(&self, _params: FinishTurnParams) -> FinishTurnResult {
         // Driver mode: end EVERY Pi turn so the driver loop regains
-        // control between calls (pdf-reader.ts hand loop; TS's
-        // streamOnce returns after one assistant message).
-        if self.pdf_stub {
+        // control between calls (pdf-reader.ts / visual-maker.ts hand
+        // loops; TS's streamOnce returns after one assistant message).
+        if self.driver_stub {
             FinishTurnResult {
                 action: Some("end".to_string()),
             }
@@ -1047,10 +1054,7 @@ impl JobHandler {
                 self.demo_activity(if result.ok {
                     "run_demo: clean".to_string()
                 } else {
-                    format!(
-                        "run_demo: {}",
-                        lh_agent::demo::summarize_counts(&result)
-                    )
+                    format!("run_demo: {}", lh_agent::demo::summarize_counts(&result))
                 });
                 {
                     let mut guard = state.lock().unwrap();
@@ -1091,14 +1095,20 @@ fn researcher_pdf_tool(name: &str, args: &Value, dir: &Path) -> ToolResult {
             Err(e) => pdf_text_result(format!("pdf_info failed: {e}")),
         },
         "pdf_extract" => {
-            let pages = args.get("pages").and_then(Value::as_str).unwrap_or_default();
+            let pages = args
+                .get("pages")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             match lh_media::pdf_extract(&scoped, pages) {
                 Ok(text) => pdf_text_result(text),
                 Err(e) => pdf_text_result(format!("pdf_extract failed: {e}")),
             }
         }
         "pdf_search" => {
-            let query = args.get("query").and_then(Value::as_str).unwrap_or_default();
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             match lh_media::pdf_search(&scoped, query, 3, true) {
                 Ok(hits) => pdf_object_result(json!({
                     "hits": hits.iter().map(|h| json!({
@@ -1110,7 +1120,9 @@ fn researcher_pdf_tool(name: &str, args: &Value, dir: &Path) -> ToolResult {
                 Err(e) => pdf_text_result(format!("pdf_search failed: {e}")),
             }
         }
-        _ => pdf_text_result(format!("{name} failed: path must stay inside this job's download dir")),
+        _ => pdf_text_result(format!(
+            "{name} failed: path must stay inside this job's download dir"
+        )),
     }
 }
 
@@ -1128,7 +1140,7 @@ fn make_job_handler(
     usage: Arc<Mutex<Option<JobUsage>>>,
     fetched_urls: Option<Arc<Mutex<Vec<String>>>>,
     pdf_dir: Option<PathBuf>,
-    pdf_stub: bool,
+    driver_stub: bool,
     demo_state: Option<Arc<Mutex<DemoBuilderState>>>,
 ) -> Arc<JobHandler> {
     Arc::new(JobHandler {
@@ -1149,7 +1161,7 @@ fn make_job_handler(
         }),
         fetched_urls,
         pdf_dir,
-        pdf_stub,
+        driver_stub,
         demo_state,
     })
 }
@@ -1247,8 +1259,8 @@ async fn run_subagent_loop(
 
 /// The kind-runner seam. TS: `KIND_RUNNERS` (runner.ts:185-193).
 /// Research carries the real web tools (D3), demo the real builder
-/// loop (V3), pdf the real driver loop (D4); visual keeps the D2
-/// interim tool-less body (see module doc).
+/// loop (V3), pdf the real driver loop (D4), visual the real maker
+/// driver loop (V4; see `run_visual_job`).
 #[async_trait]
 pub(crate) trait KindRunner: Send + Sync {
     async fn run(
@@ -1344,45 +1356,7 @@ impl KindRunner for InterimKindRunner {
             }
             "demo" => run_demo_job(app, job, engine, input.as_ref(), cancel, usage, run_id).await,
             "visual" => {
-                let brief = input
-                    .as_ref()
-                    .and_then(|i| i.get("brief"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let image = input
-                    .as_ref()
-                    .and_then(|i| i.get("image"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let pdf = input.as_ref().and_then(|i| i.get("pdf").cloned());
-                let activity = if let Some(pdf) = &pdf {
-                    format!(
-                        "rendering page {}",
-                        pdf.get("page").and_then(Value::as_u64).unwrap_or(0)
-                    )
-                } else if image.is_some() {
-                    "annotating image".to_string()
-                } else {
-                    "drawing figure".to_string()
-                };
-                app.job_update(&job_id, &patch(vec![("activity", json!(activity))]));
-                let mut prompt = brief.clone();
-                if let Some(image) = &image {
-                    prompt.push_str(&format!("\n\nImage: {image}"));
-                }
-                if let Some(pdf) = &pdf {
-                    prompt.push_str(&format!(
-                        "\n\nPDF: {} page {}",
-                        pdf.get("path").and_then(Value::as_str).unwrap_or_default(),
-                        pdf.get("page").and_then(Value::as_u64).unwrap_or(0)
-                    ));
-                }
-                let text = run_subagent_loop(
-                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None, None, None,
-                )
-                .await?;
-                Ok(json!({"svg": text.trim()}))
+                run_visual_job(app, job, engine, input.as_ref(), cancel, usage, run_id).await
             }
             _ => {
                 // pdf (D4): the real driver loop (pdf-reader.ts hand
@@ -1391,8 +1365,7 @@ impl KindRunner for InterimKindRunner {
                 // (runner.ts:528), failure-brief normalization happens
                 // in run_job's pre-finish law.
                 app.job_update(&job_id, &patch(vec![("activity", json!("reading pdf"))]));
-                run_pdf_reader_driver(app, job, engine, input.as_ref(), cancel, usage, run_id)
-                    .await
+                run_pdf_reader_driver(app, job, engine, input.as_ref(), cancel, usage, run_id).await
             }
         }
     }
@@ -1503,7 +1476,10 @@ async fn run_demo_job(
     // is NOT delivered: html "" + FAILED notes (the job lands error
     // via finishJob's isSubagentFailure, runner.ts:438-440).
     if tested_html.as_deref() != Some(html.as_str()) || !last_ok {
-        app.job_update(&job_id, &patch(vec![("activity", json!("final verification"))]));
+        app.job_update(
+            &job_id,
+            &patch(vec![("activity", json!("final verification"))]),
+        );
         match verifier.run_demo(&html, RunDemoOptions::default()).await {
             Err(e) => {
                 return Ok(json!({
@@ -1769,7 +1745,9 @@ fn execute_pdf_call(
                         let cap = hits.len().min(40);
                         let mut body = hits[..cap]
                             .iter()
-                            .map(|h| format!("=== Page {}, line {} ===\n{}", h.page, h.line, h.context))
+                            .map(|h| {
+                                format!("=== Page {}, line {} ===\n{}", h.page, h.line, h.context)
+                            })
                             .collect::<Vec<_>>()
                             .join("\n");
                         if hits.len() > cap {
@@ -1793,7 +1771,8 @@ fn execute_pdf_call(
             let dpi = num_or(args.get("dpi"), 150.0);
             let wanted = lh_media::spec_numbers(&spec, Some(PDF_RENDER_BATCH_CAP));
             activity(format!("pdf_render: {spec} @{}dpi", js_number(dpi)));
-            match lh_media::render_pdf_pages(pdf_path, &wanted, dpi, Some(PDF_RENDER_FIT_LONG_SIDE)) {
+            match lh_media::render_pdf_pages(pdf_path, &wanted, dpi, Some(PDF_RENDER_FIT_LONG_SIDE))
+            {
                 Ok(pages) if !pages.is_empty() => {
                     for (page, _) in &pages {
                         consulted.insert(*page);
@@ -2029,14 +2008,8 @@ async fn run_pdf_reader_driver(
         history.truncate(last_idx + 1);
         let mut rendered_images: Vec<(usize, Vec<u8>)> = Vec::new();
         for call in &tool_calls {
-            let (msg, images) = execute_pdf_call(
-                app,
-                &job_id,
-                &resolved,
-                call,
-                &mut consulted,
-                &mut read,
-            );
+            let (msg, images) =
+                execute_pdf_call(app, &job_id, &resolved, call, &mut consulted, &mut read);
             history.push(msg);
             rendered_images.extend(images);
         }
@@ -2069,6 +2042,1074 @@ async fn run_pdf_reader_driver(
             }));
         }
     }
+}
+
+// ─── the visual-maker driver loop (V4) ──────────────────────────────────────
+// parity: learnharness/src/agent/subagents/runner.ts:449-509 (`runVisualJob`)
+// + visual-maker.ts (`runVisualMaker` hand loop). Rust rides
+// PiClient::run_agent with `finish_turn` ending every Pi turn ("end"),
+// Pi's stub tool results truncated off the history, and the real
+// write/edit/render/crop tools executed here between calls — the same
+// driver-stub shape as the pdf reader above.
+
+/// TS `LearnerImage`/`PdfFigureImage` (learner-image.ts:11-14,
+/// pdf-figure.ts:17-21): one bounded snapshot plus provenance. `bytes`
+/// is the normalized snapshot's raw bytes (the base64 form rides in
+/// `data_base64` for embedding/store).
+#[derive(Debug, Clone)]
+struct VisualLearnerImage {
+    path: String,
+    snapshot_id: String,
+    mime: String,
+    data_base64: String,
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    page: Option<usize>,
+    crop: Option<lh_media::pdf::PdfCrop>,
+}
+
+/// One processed image shown back to the model (TS `ProcessImageResult`
+/// ok arm): base64 payload, mime, and the processor hints that ride
+/// the inspection message's text.
+#[derive(Debug, Clone)]
+struct VisualShownImage {
+    data_base64: String,
+    mime: String,
+    hints: Vec<String>,
+}
+
+/// A successful crop awaiting its inspection message (visual-maker.ts
+/// `cropImage`, :345-351): the shown image, its pixel size, where its
+/// tool result sits in this round's results (for the superseded
+/// rewrite), and whether it discarded an SVG.
+struct VisualCropImage {
+    image: VisualShownImage,
+    width: u32,
+    height: u32,
+    result_index: usize,
+    discarded_svg: bool,
+}
+
+/// The maker's loop state (visual-maker.ts:225-280): the picture being
+/// annotated (crop_page replaces it), the original page-image size
+/// every crop box is measured against, the current SVG and the one
+/// last rendered, plus this round's pending inspection images.
+#[derive(Default)]
+struct VisualState {
+    current_svg: Option<String>,
+    rendered_svg: Option<String>,
+    learner: Option<VisualLearnerImage>,
+    page_dims: Option<(u32, u32)>,
+    render_image: Option<VisualShownImage>,
+    crop_image: Option<VisualCropImage>,
+}
+
+fn visual_activity(app: &App, job_id: &str, line: String) {
+    app.job_update(job_id, &patch(vec![("activity", json!(line))]));
+}
+
+/// The visual unavailable pre-check quirk, factored over the discovery
+/// result for testability: TS `runVisualMaker` refuses when the
+/// headless API is unavailable (:211-214) — a browser-availability
+/// check even though `renderSvg` itself is native resvg. Rust mirrors
+/// it through lh-browser discovery (no Electron helper exists here,
+/// so the wording is lh-browser's `UNAVAILABLE_MESSAGE`, the same
+/// deviation V2 recorded for demo).
+fn visual_unavailable_reason(browser_found: bool) -> Option<String> {
+    if browser_found {
+        None
+    } else {
+        Some(lh_browser::UNAVAILABLE_MESSAGE.to_string())
+    }
+}
+
+/// The model image envelope TS reads from
+/// `engine.model.inputLimits.images.resize` (visual-maker.ts:253-255
+/// and the render/crop sites): the catalog-retained `ModelInfo` for
+/// `provider:id`, effective over the resize-core defaults (mirrors
+/// turn.rs `submission_policy_from`); a catalog miss takes the
+/// defaults, like the faux/unconfigured Safer default there.
+fn visual_resize_envelope(app: &App, engine: &ModelSpec) -> lh_media::ResizeEnvelope {
+    let key = format!("{}:{}", engine.provider, engine.id);
+    let info = app.price_catalog().model_info(&key).cloned();
+    let resize = info
+        .as_ref()
+        .and_then(|m| m.input_limits.as_ref())
+        .and_then(|l| l.images.as_ref())
+        .and_then(|i| i.resize.as_ref());
+    let policy = lh_core::submission_images::SubmissionImagePolicy {
+        provider: engine.provider.clone(),
+        id: engine.id.clone(),
+        supports_image: true,
+        max_width: resize.and_then(|r| r.max_width),
+        max_height: resize.and_then(|r| r.max_height),
+        max_bytes: resize.and_then(|r| r.max_bytes),
+        jpeg_quality: resize.and_then(|r| r.jpeg_quality),
+    };
+    lh_media::ResizeEnvelope {
+        max_width: policy.effective_max_width(),
+        max_height: policy.effective_max_height(),
+        max_bytes_base64: usize::try_from(policy.effective_max_bytes_base64())
+            .unwrap_or(usize::MAX),
+        jpeg_quality: policy.effective_jpeg_quality(),
+    }
+}
+
+/// TS `learnerImageFromBytes` (learner-image.ts:80-89): sniff, header
+/// dimension caps, snapshot normalization, sha256 identity over the
+/// stored bytes.
+fn learner_image_from_bytes(
+    bytes: &[u8],
+    source_path: String,
+    page: Option<usize>,
+    crop: Option<lh_media::pdf::PdfCrop>,
+) -> Result<VisualLearnerImage, String> {
+    let mime = lh_media::sniff_mime(bytes)
+        .ok_or_else(|| format!("Not a supported image: {source_path}"))?;
+    lh_media::check_image_dimensions(bytes, mime)?;
+    let snap = lh_media::normalize_snapshot(bytes, mime)?;
+    if snap.mime != "image/png" && snap.mime != "image/jpeg" {
+        return Err("Unexpected stored image format".to_string());
+    }
+    let snapshot_id = lh_media::sha256_hex(&snap.bytes);
+    Ok(VisualLearnerImage {
+        path: source_path,
+        snapshot_id,
+        mime: snap.mime,
+        data_base64: snap.data_base64,
+        bytes: snap.bytes,
+        width: snap.width,
+        height: snap.height,
+        page,
+        crop,
+    })
+}
+
+/// TS `readBounded` (learner-image.ts:31-48): re-stat the opened
+/// handle, then read in 64 KiB chunks with a hard 25 MiB stop; errors
+/// here are NOT wrapped in the `Cannot open image` envelope. (The
+/// turn.rs twin is private to that module; this is the job-side copy.)
+fn read_bounded_learner_image(absolute: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(absolute).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Image is not a regular file".to_string());
+    }
+    let max = lh_media::MAX_LEARNER_IMAGE_BYTES as usize;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let want = (64 * 1024).min(max + 1 - out.len());
+        let mut chunk = vec![0u8; want];
+        let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..n]);
+        if out.len() > max {
+            return Err("Image exceeds 25 MiB; provide a smaller image".to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// TS `loadLearnerImage` (learner-image.ts:71-76): the admission check
+/// (policy resolution + stat + sniff, re-run at job time), the bounded
+/// read, then `learnerImageFromBytes` over the resolved path.
+fn load_learner_image(app: &App, raw_path: &str) -> Result<VisualLearnerImage, String> {
+    let absolute = check_learner_image(app, raw_path)?;
+    let bytes = read_bounded_learner_image(&absolute)?;
+    learner_image_from_bytes(&bytes, absolute.display().to_string(), None, None)
+}
+
+/// TS job-time `loadPdfFigureSource` (pdf-figure.ts:114-143 over
+/// `openFigurePdf` :82-102): policy resolution unwrapped, then the
+/// bounded snapshot read with open failures wrapped as
+/// `Cannot open PDF {path}: {reason}`, then the standalone page-range
+/// error. Returns the figure source, the resolved path (provenance
+/// for every page/crop image), and the validated 1-based page.
+fn load_pdf_figure_source(
+    app: &App,
+    raw_path: &str,
+    page: f64,
+) -> Result<(lh_media::pdf::PdfFigureSource, PathBuf, usize), String> {
+    let resolved = resolve_source_path(app, raw_path)?;
+    let cannot = |reason: &str| cannot_open("PDF", &resolved, reason);
+    let meta = match std::fs::metadata(&resolved) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(cannot("no such file"));
+        }
+        Err(e) => return Err(cannot(&e.to_string())),
+    };
+    if !meta.is_file() {
+        return Err(cannot("it is not a regular file"));
+    }
+    if meta.len() == 0 {
+        return Err(cannot("the file is empty"));
+    }
+    if meta.len() > lh_media::MAX_PDF_FIGURE_BYTES {
+        return Err(cannot(lh_media::PDF_FIGURE_SIZE_ERROR));
+    }
+    let bytes = match std::fs::read(&resolved) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(cannot("no such file")),
+        Err(e) => return Err(cannot(&e.to_string())),
+    };
+    if bytes.len() as u64 > lh_media::MAX_PDF_FIGURE_BYTES {
+        return Err(cannot(lh_media::PDF_FIGURE_SIZE_ERROR));
+    }
+    let source = lh_media::pdf::PdfFigureSource::open(bytes).map_err(|e| cannot(&e))?;
+    let count = source.page_count();
+    let page_ok = page.fract() == 0.0 && page >= 1.0 && page <= count as f64;
+    if !page_ok {
+        return Err(format!(
+            "PDF {} has {count} page{}; page {} does not exist",
+            resolved.display(),
+            if count == 1 { "" } else { "s" },
+            js_number(page),
+        ));
+    }
+    Ok((source, resolved, page as usize))
+}
+
+/// TS `finish` (visual-maker.ts:591-601): no SVG is the never-wrote
+/// FAILED shape (final text sliced to 300 UTF-16 units); otherwise
+/// `{svg, notes?}` plus the annotated-image reference
+/// `{path, snapshotId, page?, crop?}` when a picture was annotated.
+fn visual_finish(
+    svg: Option<&str>,
+    final_text: &str,
+    learner: Option<&VisualLearnerImage>,
+) -> Value {
+    let Some(svg) = svg.filter(|s| !s.is_empty()) else {
+        let notes = if final_text.is_empty() {
+            "FAILED: the maker never wrote an SVG.".to_string()
+        } else {
+            format!(
+                "FAILED: the maker never wrote an SVG. ({})",
+                js_slice_utf16(final_text, 300)
+            )
+        };
+        return json!({"svg": "", "notes": notes});
+    };
+    let mut result = json!({"svg": svg});
+    if !final_text.is_empty() {
+        result["notes"] = json!(final_text);
+    }
+    if let Some(image) = learner {
+        let mut image_obj = Map::new();
+        image_obj.insert("path".to_string(), json!(image.path));
+        image_obj.insert("snapshotId".to_string(), json!(image.snapshot_id));
+        if let Some(page) = image.page {
+            image_obj.insert("page".to_string(), json!(page));
+            if let Some(crop) = image.crop {
+                image_obj.insert(
+                    "crop".to_string(),
+                    json!({
+                        "x": crop.x,
+                        "y": crop.y,
+                        "width": crop.width,
+                        "height": crop.height,
+                    }),
+                );
+            }
+        }
+        result["image"] = Value::Object(image_obj);
+    }
+    result
+}
+
+/// `processImage` over raw bytes (visual-maker.ts:253-255 and the
+/// render/crop sites): the ok arm becomes a shown image; the omitted
+/// arm is the caller's failure message.
+fn process_visual_image(
+    bytes: &[u8],
+    mime: &str,
+    envelope: &lh_media::ResizeEnvelope,
+) -> Result<VisualShownImage, String> {
+    match lh_media::process_image(bytes, mime, envelope) {
+        lh_media::ProcessedImage::Processed {
+            mime, bytes, notes, ..
+        } => Ok(VisualShownImage {
+            data_base64: lh_media::b64_encode(&bytes),
+            mime,
+            hints: notes,
+        }),
+        lh_media::ProcessedImage::Omitted { message } => Err(message),
+    }
+}
+
+/// The maker's render (visual-maker.ts:269-270): the learner picture
+/// is embedded (placeholder only in the persisted SVG) and annotation
+/// renders stay strict-native; plain figures take the ordinary
+/// display repairs.
+fn visual_render_png(state: &VisualState, svg: &str) -> Result<Vec<u8>, String> {
+    let embedded = match &state.learner {
+        Some(image) => lh_media::embed_learner_image(svg, &image.mime, &image.data_base64),
+        None => svg.to_string(),
+    };
+    let opts = lh_media::RenderSvgOptions {
+        native_only: state.learner.is_some(),
+        width: None,
+        height: None,
+    };
+    lh_media::render_svg(&embedded, opts)
+}
+
+/// Render + process in one step (the `render_svg` tool's try block,
+/// visual-maker.ts:408-412: either failure throws into the same catch).
+fn visual_render_and_process(
+    state: &VisualState,
+    svg: &str,
+    envelope: &lh_media::ResizeEnvelope,
+) -> Result<VisualShownImage, String> {
+    let png = visual_render_png(state, svg)?;
+    process_visual_image(&png, "image/png", envelope)
+}
+
+/// The placement protocol (visual-maker.ts:273-276): always fine
+/// without a picture; otherwise the annotation problem for this SVG.
+fn visual_placement_problem(state: &VisualState, svg: &str) -> Option<String> {
+    let image = state.learner.as_ref()?;
+    lh_media::annotation_placement_problem(svg, image.width, image.height)
+}
+
+/// One between-calls tool execution, mirroring the visual-maker.ts
+/// dispatch (:353-469): exact result strings, activity lines on the
+/// same successes, state stamps only on success. `Err("aborted")`
+/// only when the cancel token fired mid-render/crop (the pdf-driver
+/// precedent; TS rethrows the abort out of the tool catch into the
+/// loop catch, which lands in the same place because the abort path
+/// owns the record).
+#[allow(clippy::too_many_arguments)]
+fn execute_visual_call(
+    app: &App,
+    job_id: &str,
+    state: &mut VisualState,
+    mode: lh_agent::VisualMode,
+    figure: Option<&lh_media::pdf::PdfFigureSource>,
+    figure_path: Option<&str>,
+    pdf_page: Option<usize>,
+    envelope: &lh_media::ResizeEnvelope,
+    call: &Value,
+    tool_results: &mut Vec<Value>,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let call_id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+    let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+    let args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let push = |results: &mut Vec<Value>, value: String| {
+        results.push(lh_agent::visual::tool_text(call_id, name, &value));
+    };
+    match name {
+        "write_svg" => {
+            let svg = args
+                .get("svg")
+                .and_then(Value::as_str)
+                .filter(|s| s.contains("<svg"));
+            let Some(svg) = svg else {
+                push(
+                    tool_results,
+                    "ERROR: expected a complete <svg>…</svg> document in the `svg` field."
+                        .to_string(),
+                );
+                return Ok(());
+            };
+            if let Some(problem) = visual_placement_problem(state, svg) {
+                push(tool_results, format!("ERROR: {problem}."));
+                return Ok(());
+            }
+            let len = lh_agent::demo::js_len(svg);
+            state.current_svg = Some(svg.to_string());
+            visual_activity(
+                app,
+                job_id,
+                format!(
+                    "write_svg: {} KB",
+                    lh_agent::demo::js_to_fixed_1(len as f64 / 1024.0)
+                ),
+            );
+            push(
+                tool_results,
+                format!("Saved ({len} bytes). Call render_svg to look at it."),
+            );
+        }
+        "edit_svg" => {
+            let Some(current) = state.current_svg.clone() else {
+                push(
+                    tool_results,
+                    "ERROR: nothing to edit — call write_svg first.".to_string(),
+                );
+                return Ok(());
+            };
+            let old_text = args.get("old_text").and_then(Value::as_str);
+            let new_text = args.get("new_text").and_then(Value::as_str);
+            let (Some(old_text), Some(new_text)) =
+                (old_text, new_text.filter(|_| old_text.is_some()))
+            else {
+                push(
+                    tool_results,
+                    "ERROR: expected old_text (non-empty) and new_text strings.".to_string(),
+                );
+                return Ok(());
+            };
+            if old_text.is_empty() {
+                push(
+                    tool_results,
+                    "ERROR: expected old_text (non-empty) and new_text strings.".to_string(),
+                );
+                return Ok(());
+            }
+            let occurrences = current.matches(old_text).count();
+            if occurrences == 0 {
+                push(
+                    tool_results,
+                    format!(
+                        "ERROR: old_text not found. Closest line for reference:\n{}",
+                        lh_agent::visual::snippet_around(&current, old_text)
+                    ),
+                );
+                return Ok(());
+            }
+            if occurrences > 1 {
+                push(
+                    tool_results,
+                    format!("ERROR: old_text appears {occurrences} times — it must match EXACTLY ONCE. Include more surrounding context to make it unique."),
+                );
+                return Ok(());
+            }
+            let edited = current.replacen(old_text, new_text, 1);
+            if let Some(problem) = visual_placement_problem(state, &edited) {
+                push(
+                    tool_results,
+                    format!("ERROR: edit not applied — {problem}."),
+                );
+                return Ok(());
+            }
+            state.current_svg = Some(edited);
+            visual_activity(app, job_id, "edit_svg: applied".to_string());
+            push(
+                tool_results,
+                "OK — replaced 1 occurrence. Call render_svg to look at the edited SVG."
+                    .to_string(),
+            );
+        }
+        "render_svg" => {
+            let Some(current) = state.current_svg.clone() else {
+                push(
+                    tool_results,
+                    "ERROR: nothing to render — call write_svg first.".to_string(),
+                );
+                return Ok(());
+            };
+            match visual_render_and_process(state, &current, envelope) {
+                Ok(shown) => {
+                    if cancel.is_cancelled() {
+                        return Err("aborted".to_string());
+                    }
+                    state.rendered_svg = Some(current);
+                    state.render_image = Some(shown);
+                    visual_activity(app, job_id, "render_svg: inspecting render".to_string());
+                    push(
+                        tool_results,
+                        "Rendered — the PNG follows in the next message. Look at it.".to_string(),
+                    );
+                }
+                Err(msg) => {
+                    if cancel.is_cancelled() {
+                        return Err("aborted".to_string());
+                    }
+                    visual_activity(app, job_id, "render_svg: render error".to_string());
+                    push(
+                        tool_results,
+                        format!("RENDER ERROR (the SVG may be malformed): {msg}. Fix it with write_svg and render again."),
+                    );
+                }
+            }
+        }
+        "crop_page" if mode == lh_agent::VisualMode::Pdf => {
+            let numbers = (
+                args.get("x").and_then(Value::as_f64),
+                args.get("y").and_then(Value::as_f64),
+                args.get("width").and_then(Value::as_f64),
+                args.get("height").and_then(Value::as_f64),
+            );
+            let (Some(x), Some(y), Some(width), Some(height)) = numbers else {
+                push(
+                    tool_results,
+                    "ERROR: expected numbers x, y, width and height (page-image pixels)."
+                        .to_string(),
+                );
+                return Ok(());
+            };
+            let page = pdf_page.unwrap_or(1);
+            let work = (|| -> Result<(VisualLearnerImage, VisualShownImage), String> {
+                let figure = figure.ok_or_else(|| "no PDF figure source".to_string())?;
+                let (page_width, page_height) = state
+                    .page_dims
+                    .ok_or_else(|| "no page image to crop".to_string())?;
+                let fraction = lh_media::pdf::crop_fraction(
+                    &lh_media::pdf::CropBox {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    page_width as f64,
+                    page_height as f64,
+                )?;
+                let png = figure.render_crop(page, fraction)?;
+                let learner = learner_image_from_bytes(
+                    &png,
+                    figure_path.unwrap_or_default().to_string(),
+                    Some(page),
+                    Some(fraction),
+                )?;
+                let shown = process_visual_image(&learner.bytes, &learner.mime, envelope)?;
+                Ok((learner, shown))
+            })();
+            match work {
+                Ok((learner, shown)) => {
+                    if cancel.is_cancelled() {
+                        return Err("aborted".to_string());
+                    }
+                    let discarded = state.current_svg.is_some();
+                    let (crop_w, crop_h) = (learner.width, learner.height);
+                    state.learner = Some(learner);
+                    state.current_svg = None;
+                    state.rendered_svg = None;
+                    state.render_image = None;
+                    if let Some(prior) = &state.crop_image {
+                        let idx = prior.result_index;
+                        let (prior_w, prior_h, prior_discarded) =
+                            (prior.width, prior.height, prior.discarded_svg);
+                        let prior_id = tool_results
+                            .get(idx)
+                            .and_then(|m| m.get("toolCallId"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let prior_name = tool_results
+                            .get(idx)
+                            .and_then(|m| m.get("toolName"))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        if idx < tool_results.len() {
+                            tool_results[idx] = lh_agent::visual::tool_text(
+                                &prior_id,
+                                &prior_name,
+                                &format!(
+                                    "Cropped: {prior_w}×{prior_h} px — superseded by a later successful crop in this reply. This preview is not shown; do not annotate it.{}",
+                                    if prior_discarded {
+                                        " This crop discarded the SVG that preceded it."
+                                    } else {
+                                        ""
+                                    }
+                                ),
+                            );
+                        }
+                    }
+                    state.crop_image = Some(VisualCropImage {
+                        image: shown,
+                        width: crop_w,
+                        height: crop_h,
+                        result_index: tool_results.len(),
+                        discarded_svg: discarded,
+                    });
+                    visual_activity(app, job_id, format!("crop_page: {crop_w}×{crop_h} px"));
+                    push(
+                        tool_results,
+                        format!(
+                            "Cropped: {crop_w}×{crop_h} px — the crop follows in the next message. It is now the picture you annotate: place it with <image href=\"learner-image\" … width=\"{crop_w}\" height=\"{crop_h}\"/>.{}",
+                            if discarded {
+                                " Your earlier SVG was discarded; write_svg again."
+                            } else {
+                                ""
+                            }
+                        ),
+                    );
+                }
+                Err(msg) => {
+                    if cancel.is_cancelled() {
+                        return Err("aborted".to_string());
+                    }
+                    push(tool_results, format!("ERROR: crop failed — {msg}."));
+                }
+            }
+        }
+        _ => {
+            let known = if mode == lh_agent::VisualMode::Pdf {
+                "write_svg, edit_svg, render_svg, or crop_page"
+            } else {
+                "write_svg, edit_svg, or render_svg"
+            };
+            push(
+                tool_results,
+                format!("ERROR: unknown tool \"{name}\". Use {known}."),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The visual-maker driver (visual-maker.ts `runVisualMaker` hand
+/// loop). Returns the VisualResult value plus the final learner
+/// picture (for the runner's snapshot save); maker failures are
+/// result shapes, `Err("aborted")` only when the cancel token fired.
+/// `max_iterations` is the TS test seam (`None` in production — the
+/// runner passes no cap, visual-maker.ts:286).
+#[allow(clippy::too_many_arguments)]
+async fn run_visual_maker_driver(
+    app: &App,
+    job: &JobRecord,
+    engine: &ModelSpec,
+    brief: &str,
+    mode: lh_agent::VisualMode,
+    learner: Option<VisualLearnerImage>,
+    pdf_page: Option<usize>,
+    figure: Option<&lh_media::pdf::PdfFigureSource>,
+    figure_path: Option<&str>,
+    cancel: &CancellationToken,
+    usage: Arc<Mutex<Option<JobUsage>>>,
+    run_id: &str,
+    max_iterations: Option<usize>,
+) -> Result<(Value, Option<VisualLearnerImage>), String> {
+    let job_id = job.id().to_string();
+    // parity: visual-maker.ts:211-214 — the unavailable pre-check,
+    // before the first model call (the runner's prep has already run).
+    if let Some(reason) = visual_unavailable_reason(lh_browser::find_browser_exe().is_some()) {
+        return Ok((
+            json!({"svg": "", "notes": format!("FAILED: {reason}")}),
+            learner,
+        ));
+    }
+    let envelope = visual_resize_envelope(app, engine);
+    let prompt = lh_agent::visual_initial_prompt(
+        mode,
+        brief,
+        learner.as_ref().map(|i| (i.width, i.height)),
+        pdf_page,
+    );
+    let mut state = VisualState {
+        page_dims: if mode == lh_agent::VisualMode::Pdf {
+            learner.as_ref().map(|i| (i.width, i.height))
+        } else {
+            None
+        },
+        learner,
+        ..Default::default()
+    };
+    // Initial history (visual-maker.ts:251-267): the prompt rides
+    // alone, or with the shown learner picture appended (text first,
+    // hints joined, then the image block). An unshowable picture is
+    // an immediate FAILED result.
+    let mut history: Vec<Value> = Vec::new();
+    if let Some(image) = &state.learner {
+        let shown = match process_visual_image(&image.bytes, &image.mime, &envelope) {
+            Ok(shown) => shown,
+            Err(message) => {
+                return Ok((
+                    json!({
+                        "svg": "",
+                        "notes": format!("FAILED: showing the learner's image to the maker failed — {message}"),
+                    }),
+                    state.learner.clone(),
+                ));
+            }
+        };
+        let mut text = prompt.clone();
+        for hint in &shown.hints {
+            text.push('\n');
+            text.push_str(hint);
+        }
+        history.push(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": text},
+                {"type": "image", "data": shown.data_base64, "mimeType": shown.mime},
+            ],
+            "timestamp": now_ms(),
+        }));
+    } else {
+        history.push(messages::user_text(new_id("msg"), &prompt, now_ms()));
+    }
+    let handler = make_job_handler(app, job, engine, cancel, usage, None, None, true, None);
+    let settings = app.inner.settings.load().unwrap_or_default();
+    let concurrency = worker_concurrency_of(&settings);
+    let session_id = new_id("run");
+    let tools = lh_agent::visual_tool_decls(mode == lh_agent::VisualMode::Pdf);
+    let system_prompt = lh_agent::compose_visual_instructions(mode);
+    let crashed = |state: &VisualState, msg: String| {
+        (
+            json!({"svg": "", "notes": format!("FAILED: the maker crashed — {msg}")}),
+            state.learner.clone(),
+        )
+    };
+    let mut final_text = String::new();
+    let mut consumed_faux = 0usize;
+    let mut iteration = 0usize;
+    loop {
+        if let Some(max) = max_iterations {
+            if iteration >= max {
+                break;
+            }
+        }
+        iteration += 1;
+        if cancel.is_cancelled() {
+            return Err("aborted".to_string());
+        }
+        let mut spec_model = engine.clone();
+        if let Some(script) = &engine.faux {
+            // Per-call slicing, as the pdf driver: the sidecar rebuilds
+            // the faux core per run_agent call, so successive rounds
+            // consume ONE script in order.
+            let steps = if consumed_faux < script.steps.len() {
+                script.steps[consumed_faux..].to_vec()
+            } else {
+                Vec::new()
+            };
+            spec_model.faux = Some(FauxScript { steps });
+        }
+        consumed_faux += 1;
+        let params = AgentRunParams {
+            run_id: run_id.to_string(),
+            model: spec_model,
+            system_prompt: system_prompt.clone(),
+            tools: tools.clone(),
+            messages: history.clone(),
+            prompt: None,
+            hooks: Hooks {
+                finish_turn: true,
+                prepare_arguments: true,
+                context_updates: false,
+                validate_context: false,
+            },
+            tool_execution: Some("parallel".into()),
+            session_id: Some(session_id.clone()),
+            worker_concurrency: Some(concurrency),
+            bypass_worker_admission: false,
+        };
+        app.sync_custom_key_env().await;
+        let result = match app.inner.pi.run_agent(params, handler.clone()).await {
+            Ok(r) => r,
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return Err("aborted".to_string());
+                }
+                return Ok(crashed(&state, e.to_string()));
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err("aborted".to_string());
+        }
+        history = result
+            .messages
+            .into_iter()
+            .filter(|m| messages::role(m) != "system")
+            .collect();
+        let Some(last_idx) = history
+            .iter()
+            .rposition(|m| messages::role(m) == "assistant")
+        else {
+            return Ok(crashed(
+                &state,
+                "the model stream ended without a result".to_string(),
+            ));
+        };
+        let last = history[last_idx].clone();
+        if last.get("stopReason").and_then(Value::as_str) == Some("error") {
+            let msg = last
+                .get("errorMessage")
+                .and_then(Value::as_str)
+                .unwrap_or("the model call failed");
+            return Ok(crashed(&state, msg.to_string()));
+        }
+        if last.get("stopReason").and_then(Value::as_str) == Some("aborted") {
+            return Err("aborted".to_string());
+        }
+        let tool_calls: Vec<Value> = last
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("toolCall"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if tool_calls.is_empty() {
+            final_text = last
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|b| b.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("")
+                })
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            // The doctrine gate (visual-maker.ts:314-339): never
+            // deliver an unlooked SVG — render it now, show it with
+            // the UNLOOKED message, and make the model look first.
+            if state.current_svg.is_some() && state.rendered_svg != state.current_svg {
+                let current = state.current_svg.clone().expect("checked above");
+                let png = match visual_render_png(&state, &current) {
+                    Ok(png) => png,
+                    Err(msg) => {
+                        return Ok((
+                            json!({
+                                "svg": "",
+                                "notes": format!("FAILED: rendering the final SVG failed — {msg}"),
+                            }),
+                            state.learner.clone(),
+                        ));
+                    }
+                };
+                let shown = process_visual_image(&png, "image/png", &envelope);
+                if cancel.is_cancelled() {
+                    return Err("aborted".to_string());
+                }
+                let shown = match shown {
+                    Ok(shown) => shown,
+                    Err(message) => {
+                        return Ok((
+                            json!({
+                                "svg": "",
+                                "notes": format!("FAILED: inspecting the final SVG failed — {message}"),
+                            }),
+                            state.learner.clone(),
+                        ));
+                    }
+                };
+                visual_activity(
+                    app,
+                    &job_id,
+                    "render_svg: inspecting final render".to_string(),
+                );
+                state.rendered_svg = Some(current);
+                let mut text = lh_agent::UNLOOKED_FINISH_MESSAGE.to_string();
+                for hint in &shown.hints {
+                    text.push('\n');
+                    text.push_str(hint);
+                }
+                history.push(json!({
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": text},
+                        {"type": "image", "data": shown.data_base64, "mimeType": shown.mime},
+                    ],
+                    "timestamp": now_ms(),
+                }));
+                continue;
+            }
+            let result = visual_finish(
+                state.current_svg.as_deref(),
+                &final_text,
+                state.learner.as_ref(),
+            );
+            return Ok((result, state.learner.clone()));
+        }
+        // Drop Pi's stub tool results; the real ones replace them.
+        history.truncate(last_idx + 1);
+        state.render_image = None;
+        state.crop_image = None;
+        let mut tool_results: Vec<Value> = Vec::new();
+        for call in &tool_calls {
+            if cancel.is_cancelled() {
+                return Err("aborted".to_string());
+            }
+            execute_visual_call(
+                app,
+                &job_id,
+                &mut state,
+                mode,
+                figure,
+                figure_path,
+                pdf_page,
+                &envelope,
+                call,
+                &mut tool_results,
+                cancel,
+            )?;
+        }
+        history.extend(tool_results);
+        // Message order (visual-maker.ts:474-499): tool results, then
+        // the crop inspection, then the render inspection.
+        if let Some(crop) = state.crop_image.take() {
+            let mut text = lh_agent::crop_look_message(crop.width, crop.height);
+            for hint in &crop.image.hints {
+                text.push('\n');
+                text.push_str(hint);
+            }
+            history.push(json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text},
+                    {"type": "image", "data": crop.image.data_base64, "mimeType": crop.image.mime},
+                ],
+                "timestamp": now_ms(),
+            }));
+        }
+        if let Some(rendered) = state.render_image.take() {
+            let mut text = lh_agent::LOOK_MESSAGE.to_string();
+            for hint in &rendered.hints {
+                text.push('\n');
+                text.push_str(hint);
+            }
+            history.push(json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text},
+                    {"type": "image", "data": rendered.data_base64, "mimeType": rendered.mime},
+                ],
+                "timestamp": now_ms(),
+            }));
+        }
+    }
+    // Iteration limit (visual-maker.ts:510-514): deliver only a
+    // verified (looked-at) SVG.
+    if state.current_svg.is_some() && state.rendered_svg == state.current_svg {
+        let notes = if final_text.is_empty() {
+            "Iteration limit reached — delivering the last verified SVG.".to_string()
+        } else {
+            final_text.clone()
+        };
+        let result = visual_finish(state.current_svg.as_deref(), &notes, state.learner.as_ref());
+        return Ok((result, state.learner.clone()));
+    }
+    Ok((
+        json!({
+            "svg": "",
+            "notes": format!(
+                "FAILED: iteration limit ({}) reached without a verified SVG.",
+                max_iterations.unwrap_or(0)
+            ),
+        }),
+        state.learner.clone(),
+    ))
+}
+
+/// TS `runVisualJob` (runner.ts:449-509): prep (load the image / open
+/// the PDF page), the maker driver, then — source released first —
+/// the snapshot save for a delivered annotation, and the result
+/// through `run_job`'s finish law (failure steers deliver too).
+/// Prep/driver throws ride `Err` to that same law (`FAILED: {reason}`),
+/// except the maker's own FAILED result shapes, which return `Ok`.
+#[allow(clippy::too_many_arguments)]
+async fn run_visual_job(
+    app: &App,
+    job: &JobRecord,
+    engine: &ModelSpec,
+    input: Option<&Value>,
+    cancel: &CancellationToken,
+    usage: Arc<Mutex<Option<JobUsage>>>,
+    run_id: &str,
+) -> Result<Value, String> {
+    let job_id = job.id().to_string();
+    let chat_id = job.chat_id().to_string();
+    let brief = input
+        .and_then(|i| i.get("brief"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let image_raw = input
+        .and_then(|i| i.get("image"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let pdf_raw = input.and_then(|i| i.get("pdf")).filter(|p| {
+        p.get("path").and_then(Value::as_str).is_some()
+            && p.get("page").and_then(Value::as_f64).is_some()
+    });
+    let mut figure: Option<lh_media::pdf::PdfFigureSource> = None;
+    let mut figure_path: Option<String> = None;
+    let mut learner: Option<VisualLearnerImage> = None;
+    let mut pdf_page: Option<usize> = None;
+    let mode = if let Some(pdf) = pdf_raw {
+        let raw_path = pdf
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let page = pdf.get("page").and_then(Value::as_f64).unwrap_or(0.0);
+        visual_activity(app, &job_id, format!("rendering page {}", js_number(page)));
+        let (source, resolved, page) = load_pdf_figure_source(app, &raw_path, page)?;
+        let png = source.render_page(page)?;
+        learner = Some(learner_image_from_bytes(
+            &png,
+            resolved.display().to_string(),
+            Some(page),
+            None,
+        )?);
+        pdf_page = Some(page);
+        figure_path = Some(resolved.display().to_string());
+        figure = Some(source);
+        lh_agent::VisualMode::Pdf
+    } else if let Some(raw) = &image_raw {
+        visual_activity(app, &job_id, "loading image".to_string());
+        learner = Some(load_learner_image(app, raw)?);
+        lh_agent::VisualMode::Image
+    } else {
+        lh_agent::VisualMode::Draw
+    };
+    visual_activity(
+        app,
+        &job_id,
+        match mode {
+            lh_agent::VisualMode::Pdf => "finding figure",
+            lh_agent::VisualMode::Image => "annotating image",
+            lh_agent::VisualMode::Draw => "drawing figure",
+        }
+        .to_string(),
+    );
+    let outcome = run_visual_maker_driver(
+        app,
+        job,
+        engine,
+        &brief,
+        mode,
+        learner,
+        pdf_page,
+        figure.as_ref(),
+        figure_path.as_deref(),
+        cancel,
+        usage,
+        run_id,
+        None,
+    )
+    .await;
+    // Release the source PDF before saving/delivering (runner.ts:494-497).
+    drop(figure);
+    let (result, final_learner) = outcome?;
+    if mode == lh_agent::VisualMode::Pdf && cancel.is_cancelled() {
+        return Err("aborted".to_string());
+    }
+    let svg_nonempty = result
+        .get("svg")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if mode != lh_agent::VisualMode::Draw && svg_nonempty && still_running(app, &job_id) {
+        if let Some(image) = &final_learner {
+            let snapshot = lh_core::chat::ImageSnapshot {
+                mime_type: image.mime.clone(),
+                data: image.data_base64.clone(),
+                width: image.width,
+                height: image.height,
+            };
+            app.inner
+                .chats
+                .save_image_snapshot(&chat_id, &image.snapshot_id, &snapshot)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(result)
 }
 
 fn strip_pdf_failed_prefix(brief: &str) -> String {
@@ -3254,7 +4295,12 @@ fn check_learner_image(app: &App, raw: &str) -> Result<PathBuf, String> {
 /// policy resolution, bounded read (regular, non-empty, ≤64 MiB), parse,
 /// then the 1-based page range check. Open/parse failures wrap as
 /// `Cannot open PDF {path}: {reason}`; the range error stands alone.
-fn check_pdf_page(app: &App, raw: &str, page: &Value, page_display: &str) -> Result<PathBuf, String> {
+fn check_pdf_page(
+    app: &App,
+    raw: &str,
+    page: &Value,
+    page_display: &str,
+) -> Result<PathBuf, String> {
     let absolute = resolve_source_path(app, raw)?;
     let cannot = |reason: &str| cannot_open("PDF", &absolute, reason);
     let meta = match std::fs::metadata(&absolute) {
@@ -3366,10 +4412,7 @@ pub(crate) fn dispatch_job_tool(
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    let page_value = input["pdf"]
-                        .get("page")
-                        .cloned()
-                        .unwrap_or(Value::Null);
+                    let page_value = input["pdf"].get("page").cloned().unwrap_or(Value::Null);
                     let page_display = match &page_value {
                         Value::Number(n) => {
                             if let Some(i) = n.as_i64() {
@@ -3746,11 +4789,11 @@ mod tests {
         );
         // Real PNG bytes under a .txt name pass (sniff, not extension).
         const PNG_1PX: &[u8] = &[
-            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
-            0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
-            0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
-            0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
-            0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
         let real = dir.path().join("real.txt");
         std::fs::write(&real, PNG_1PX).unwrap();
@@ -3761,7 +4804,10 @@ mod tests {
             "visual",
             &json!({"brief": "b", "image": real.to_string_lossy()}),
         );
-        assert!(!good.is_error, "magic bytes pass regardless of extension: {good:?}");
+        assert!(
+            !good.is_error,
+            "magic bytes pass regardless of extension: {good:?}"
+        );
     }
 
     // parity: learnharness/tests/researcher-pdf.test.ts — web_fetch_pdf
@@ -3775,7 +4821,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::search::WebFetch for StubBytesFetch {
-        async fn get(&self, _url: &str, _accept: &str) -> Result<crate::search::FetchedPage, String> {
+        async fn get(
+            &self,
+            _url: &str,
+            _accept: &str,
+        ) -> Result<crate::search::FetchedPage, String> {
             Err("text fetch unused in this stub".to_string())
         }
         async fn get_bytes(
@@ -3828,7 +4878,11 @@ mod tests {
         assert_eq!(summary["flagged_pages"], json!([]));
         let path = summary["path"].as_str().unwrap().to_string();
         assert!(path.ends_with(".pdf"), "{path}");
-        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the PDF bytes land on disk");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "the PDF bytes land on disk"
+        );
         assert_eq!(fetcher.calls.lock().unwrap().as_slice(), [url]);
         assert!(path.ends_with("paper-000000.pdf"), "{path}");
         // A second download of the same URL takes the next free suffix.
@@ -3837,22 +4891,26 @@ mod tests {
         assert!(path2.ends_with("paper-000001.pdf"), "{path2}");
 
         // Follow-up tools read the download page-level.
-        let extract = researcher_pdf_tool("pdf_extract", &json!({"path": path, "pages": "2"}), dir.path());
+        let extract = researcher_pdf_tool(
+            "pdf_extract",
+            &json!({"path": path, "pages": "2"}),
+            dir.path(),
+        );
         let extract_text = extract.content[0]["text"].as_str().unwrap_or_default();
         assert!(extract_text.contains("--- Page 2 ---"), "{extract_text}");
         assert!(extract_text.contains("force equals"), "{extract_text}");
-        let search = researcher_pdf_tool("pdf_search", &json!({"path": path, "query": "force"}), dir.path());
+        let search = researcher_pdf_tool(
+            "pdf_search",
+            &json!({"path": path, "query": "force"}),
+            dir.path(),
+        );
         assert_eq!(search.details["hits"][0]["page"], 2);
         let info = researcher_pdf_tool("pdf_info", &json!({"path": path}), dir.path());
         assert_eq!(info.details["page_count"], 3);
         assert_eq!(info.details["size_class"], "short");
 
         // The temp-dir wall (researcher-pdf.test.ts:144-152).
-        let wall = researcher_pdf_tool(
-            "pdf_info",
-            &json!({"path": "/etc/passwd"}),
-            dir.path(),
-        );
+        let wall = researcher_pdf_tool("pdf_info", &json!({"path": "/etc/passwd"}), dir.path());
         assert_eq!(
             wall.content[0]["text"],
             "pdf_info failed: path must stay inside this job's download dir"
@@ -3893,7 +4951,9 @@ mod tests {
         let text = not_pdf.content[0]["text"].as_str().unwrap();
         assert!(text.contains("web_fetch_pdf failed"), "{text}");
         assert!(text.contains("Not a PDF"), "{text}");
-        let ftp = crate::search::execute_web_fetch_pdf(&fetcher, "ftp://example.com/x.pdf", dir.path()).await;
+        let ftp =
+            crate::search::execute_web_fetch_pdf(&fetcher, "ftp://example.com/x.pdf", dir.path())
+                .await;
         assert!(!ftp.is_error);
         assert!(ftp.content[0]["text"]
             .as_str()
@@ -4167,7 +5227,10 @@ mod tests {
         // keeps the bare tool-start line (onToolStart, :215).
         let blank = exec_demo_tool(&handler, "write_demo", json!({"html": "   "})).await;
         assert!(!blank.is_error, "{blank:?}");
-        assert_eq!(result_text(&blank), "ERROR: empty document — write the full HTML.");
+        assert_eq!(
+            result_text(&blank),
+            "ERROR: empty document — write the full HTML."
+        );
         assert_eq!(blank.details, Value::String(result_text(&blank)));
         assert!(state.lock().unwrap().html.is_none());
         assert_eq!(job_activity(&app, &job_id), "write_demo");
@@ -4225,9 +5288,7 @@ mod tests {
         );
 
         // Verifier throw: browser-error string, state stamps untouched.
-        app.set_demo_verifier(Arc::new(lh_browser::fake::FakeVerifier::failing(
-            "kaput",
-        )));
+        app.set_demo_verifier(Arc::new(lh_browser::fake::FakeVerifier::failing("kaput")));
         let crashed = exec_demo_tool(&handler, "run_demo", json!({})).await;
         assert!(!crashed.is_error, "{crashed:?}");
         assert_eq!(
@@ -4256,5 +5317,228 @@ mod tests {
         assert_eq!(result_text(&ran), "HEADLESS UNAVAILABLE: no chrome here");
         let guard = state.lock().unwrap();
         assert!(guard.tested_html.is_none() && guard.last_result.is_none());
+    }
+
+    // ─── V4 visual-maker tools (visual-maker.ts:353-469) ──────────────
+    // Handler-level pins: exact result strings, isError law, activity
+    // lines, and state stamps. The job-level loop is pinned in
+    // tests/visual.rs.
+
+    // parity: visual-maker.ts:211-214 + headless.ts:683-685 — the
+    // unavailable quirk fails the maker before any model call when no
+    // browser executable is found, even though rendering is native.
+    #[test]
+    fn visual_unavailable_quirk_branches() {
+        assert_eq!(
+            visual_unavailable_reason(false),
+            Some(lh_browser::UNAVAILABLE_MESSAGE.to_string())
+        );
+        assert_eq!(visual_unavailable_reason(true), None);
+        // The production probe is the lh-browser discovery existence.
+        let _ = lh_browser::find_browser_exe();
+    }
+
+    fn visual_tool_text(results: &[Value], idx: usize) -> &str {
+        results[idx]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+    }
+
+    // parity: visual-maker.ts:353-420 — write/edit exact strings and
+    // state stamps in draw mode.
+    #[tokio::test]
+    async fn visual_tools_write_edit_exact_strings_and_state() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        seed_chat(&app, "chat_visual_tools");
+        let job = app
+            .job_create(CreateJobInit {
+                kind: "visual".into(),
+                chat_id: "chat_visual_tools".into(),
+                tool_call_id: "call_visual_unit".into(),
+                input: Some(json!({"brief": "b"})),
+                activity: None,
+                plugin: None,
+            })
+            .unwrap();
+        let job_id = job.id().to_string();
+        let envelope = lh_media::ResizeEnvelope::default();
+        let cancel = CancellationToken::new();
+        let mut state = VisualState::default();
+        let mut results: Vec<Value> = Vec::new();
+        let exec = |state: &mut VisualState, results: &mut Vec<Value>, name: &str, args: Value| {
+            let call = json!({"id": "c", "name": name, "arguments": args});
+            execute_visual_call(
+                &app,
+                &job_id,
+                state,
+                lh_agent::VisualMode::Draw,
+                None,
+                None,
+                None,
+                &envelope,
+                &call,
+                results,
+                &cancel,
+            )
+            .unwrap();
+        };
+
+        exec(
+            &mut state,
+            &mut results,
+            "edit_svg",
+            json!({"old_text": "a", "new_text": "b"}),
+        );
+        assert_eq!(
+            visual_tool_text(&results, 0),
+            "ERROR: nothing to edit — call write_svg first."
+        );
+        assert_eq!(results[0]["isError"], true);
+
+        exec(
+            &mut state,
+            &mut results,
+            "write_svg",
+            json!({"svg": "hello"}),
+        );
+        assert_eq!(
+            visual_tool_text(&results, 1),
+            "ERROR: expected a complete <svg>…</svg> document in the `svg` field."
+        );
+        assert!(state.current_svg.is_none());
+
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"80\"><text>dup and dup</text></svg>";
+        exec(&mut state, &mut results, "write_svg", json!({"svg": svg}));
+        assert_eq!(
+            visual_tool_text(&results, 2),
+            format!(
+                "Saved ({} bytes). Call render_svg to look at it.",
+                svg.len()
+            )
+        );
+        assert!(job_activity(&app, &job_id).starts_with("write_svg: "));
+
+        exec(
+            &mut state,
+            &mut results,
+            "edit_svg",
+            json!({"old_text": "dup", "new_text": "XXX"}),
+        );
+        assert_eq!(
+            visual_tool_text(&results, 3),
+            "ERROR: old_text appears 2 times — it must match EXACTLY ONCE. Include more surrounding context to make it unique."
+        );
+        assert_eq!(state.current_svg.as_deref(), Some(svg), "not applied");
+
+        exec(
+            &mut state,
+            &mut results,
+            "edit_svg",
+            json!({"old_text": "missing words", "new_text": "x"}),
+        );
+        assert!(
+            visual_tool_text(&results, 4)
+                .starts_with("ERROR: old_text not found. Closest line for reference:\n1 | <svg"),
+            "{}",
+            visual_tool_text(&results, 4)
+        );
+
+        exec(
+            &mut state,
+            &mut results,
+            "edit_svg",
+            json!({"old_text": "dup and dup", "new_text": "unique"}),
+        );
+        assert_eq!(
+            visual_tool_text(&results, 5),
+            "OK — replaced 1 occurrence. Call render_svg to look at the edited SVG."
+        );
+        assert!(state
+            .current_svg
+            .as_deref()
+            .is_some_and(|s| s.contains("unique")));
+        assert_eq!(job_activity(&app, &job_id), "edit_svg: applied");
+
+        exec(&mut state, &mut results, "bogus", json!({}));
+        assert_eq!(
+            visual_tool_text(&results, 6),
+            "ERROR: unknown tool \"bogus\". Use write_svg, edit_svg, or render_svg."
+        );
+    }
+
+    // parity: annotation-svg.ts:7-41 via visual-maker.ts:359-363 — a
+    // placement problem rejects the write with the exact protocol
+    // string and leaves nothing saved.
+    #[tokio::test]
+    async fn visual_write_placement_reject_exact_strings() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        seed_chat(&app, "chat_visual_place");
+        let job = app
+            .job_create(CreateJobInit {
+                kind: "visual".into(),
+                chat_id: "chat_visual_place".into(),
+                tool_call_id: "call_visual_place".into(),
+                input: Some(json!({"brief": "b"})),
+                activity: None,
+                plugin: None,
+            })
+            .unwrap();
+        let job_id = job.id().to_string();
+        let envelope = lh_media::ResizeEnvelope::default();
+        let cancel = CancellationToken::new();
+        let mut state = VisualState {
+            learner: Some(VisualLearnerImage {
+                path: "x.png".to_string(),
+                snapshot_id: "0".repeat(64),
+                mime: "image/png".to_string(),
+                data_base64: String::new(),
+                bytes: Vec::new(),
+                width: 4,
+                height: 3,
+                page: None,
+                crop: None,
+            }),
+            ..Default::default()
+        };
+        let mut results: Vec<Value> = Vec::new();
+        let exec = |state: &mut VisualState, results: &mut Vec<Value>, svg: &str| {
+            let call = json!({"id": "c", "name": "write_svg", "arguments": {"svg": svg}});
+            execute_visual_call(
+                &app,
+                &job_id,
+                state,
+                lh_agent::VisualMode::Image,
+                None,
+                None,
+                None,
+                &envelope,
+                &call,
+                results,
+                &cancel,
+            )
+            .unwrap();
+        };
+
+        exec(
+            &mut state,
+            &mut results,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><image href=\"learner-image\" x=\"0\" y=\"0\" width=\"4\" height=\"3\"/><script>alert(1)</script></svg>",
+        );
+        assert_eq!(
+            visual_tool_text(&results, 0),
+            "ERROR: annotation SVGs must use static SVG marks and inline styling."
+        );
+        assert!(state.current_svg.is_none(), "rejected write is not saved");
+
+        exec(
+            &mut state,
+            &mut results,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\"/></svg>",
+        );
+        assert_eq!(
+            visual_tool_text(&results, 1),
+            "ERROR: the SVG must place the learner's image exactly once with <image href=\"learner-image\" …/> (found 0)."
+        );
+        assert!(state.current_svg.is_none());
     }
 }
