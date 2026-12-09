@@ -42,7 +42,11 @@ pub use lh_core::themes::{ThemeColors, ThemeMode};
 mod project;
 mod turn;
 
-pub use app::{App, AppConfig, AppError, AppEvent, SettingsSummary};
+pub use app::{
+    App, AppConfig, AppError, AppEvent, ChatSettingsOutcome, CreatedChat, ModelRef,
+    SettingsSummary,
+};
+pub use pricing::SessionPricing;
 pub use deletion::{ChatDeleteMode, ChatDeleteOutcome, ChatDeletionStats, SideChatStopper};
 pub use extraction::{
     Aborted, AdmissionError, Auditor, ExtractionKind, ExtractionPhase, ExtractionRuntime,

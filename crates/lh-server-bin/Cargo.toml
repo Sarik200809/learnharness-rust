@@ -1,0 +1,16 @@
+[package]
+name = "lh-server-bin"
+description = "learnharness-server: the headless HTTP server binary over lh-server + lh-http."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "learnharness-server"
+path = "src/main.rs"
+
+[dependencies]
+lh-server.workspace = true
+lh-http.workspace = true
+tokio.workspace = true
+anyhow.workspace = true

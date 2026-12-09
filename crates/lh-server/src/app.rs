@@ -287,6 +287,11 @@ pub(crate) struct Inner {
     /// deletion falls back to the synchronous side-run cancellation
     /// while the slot is empty (see `crate::deletion`).
     pub side_stopper: Mutex<Option<Arc<dyn crate::deletion::SideChatStopper>>>,
+    /// Plugin host slot (P1b). `App::start` builds the host after the
+    /// `Inner` exists and stores it here; the host holds only a weak
+    /// `Inner` back-reference, so this is not a reference cycle.
+    /// `plugin_host()` creates it lazily if the slot is ever empty.
+    pub plugin_host: Mutex<Option<Arc<crate::plugin_host::PluginHost>>>,
 }
 
 /// The LearnHarness service. Clone freely.
@@ -355,7 +360,7 @@ impl App {
                 graph: graph.clone(),
             }),
         ));
-        Ok(App {
+        let app = App {
             inner: Arc::new(Inner {
                 config,
                 chats,
@@ -385,8 +390,19 @@ impl App {
                 side_runs: Mutex::new(HashMap::new()),
                 side_answerer: Mutex::new(Some(production_side_answerer)),
                 side_stopper: Mutex::new(None),
+                plugin_host: Mutex::new(None),
             }),
-        })
+        };
+        // Plugin host wiring (P1b): production roots beside the
+        // executable + this data dir; no native plugins registered in
+        // this build (core plugins land in P3). Lazy `plugin_host()`
+        // covers any `App` built without this path.
+        let roots =
+            crate::plugin_host::HostRoots::for_data_dir(&app.inner.config.data_dir);
+        *app.inner.plugin_host.lock().unwrap() = Some(Arc::new(
+            crate::plugin_host::PluginHost::new(app.clone(), roots),
+        ));
+        Ok(app)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AppEvent> {

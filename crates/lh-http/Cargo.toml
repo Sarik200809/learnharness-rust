@@ -1,0 +1,30 @@
+[package]
+name = "lh-http"
+description = "LearnHarness HTTP adapter: the TS /api surface over lh-server (parity/headless surface)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lh-server.workspace = true
+lh-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tracing.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+subtle.workspace = true
+futures-util = "0.3"
+
+[dev-dependencies]
+axum.workspace = true
+tower.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+lh-server.workspace = true
+lh-core.workspace = true
+lh-store.workspace = true
+lh-pi-protocol.workspace = true
+lh-pi-client = { path = "../lh-pi-client" }

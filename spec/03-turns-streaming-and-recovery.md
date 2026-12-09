@@ -949,7 +949,7 @@ turn/streaming/jobs/side-chat/compaction responsibilities onto those crates; it 
   (`SideChatService`, `sideConversationEntries`, `sideDeliveryLedger`, `sideContextWindow`, `fitSideContext`,
   `SIDE_CONTEXT_BUDGET_ERROR`, `sideBudgetRetryDrops`, NDJSON wire); **`lh-store` ports**; event bus.
   **Never imports `axum`.**
-- **`lh-http`** (`src/server`+`app/api`+`proxy`): thin adapter; **all 50 routes + `proxy.ts`** (Appendix A);
+- **`lh-http`** (`src/server`+`app/api`+`proxy`): thin adapter; **all 54 routes + `proxy.ts`** (Appendix A);
   `desktop-access` + `LH_ALLOWED_HOSTS`; SSE + NDJSON; `force-dynamic`; `OPTIONS`/`HEAD`; proxy matcher;
   `apiRequestRefusal`. Only imports `lh-core` + `lh-server`.
 - **`lh-store`**: `ChatStore`, `JobStore`, `GraphStore`, `SettingsStore`, `ThemeStore`,
@@ -1271,6 +1271,10 @@ are `POST/GET/PUT/PATCH/DELETE` handlers in `app/api/**/route.ts`; `dynamic="for
 | PUT | `/api/settings/prompts/[...segment]` | `{text:string}`; current source segment `allSegmentPaths`; `isValidSegmentPath` | `{path,text}`; `invalid segment path`400; `not a current source segment` `supported`400 | 200/400 `dynamic` | `promptOverrides.writeOverride`,`allSegmentPaths`,`isValidSegmentPath`,`decodeURIComponent`,`segmentPathFrom` |
 | DELETE | `/api/settings/prompts/[...segment]` | `[...segment]` | `{path,deleted:true,switchCleared}`; clear switch first then unlink; idempotent; `invalid segment path`400 | 200/400 `dynamic` | `promptOverrides.deleteOverride`,`readSettingsRecord`,`writeSettingsRecord`,`isValidSegmentPath` |
 | GET | `/api/stt/token` | none | `{token}`; `message` | 503 no key; 502 `Deepgram...`/unreachable; `POST`-less GET; **Deepgram `/auth/grant` ttl_seconds=300; Member** | 200/502/503 | `keyValue("DEEPGRAM_API_KEY")`,`formatTokenGrantError`,`fetch`,`POST https://api.deepgram.com/v1/auth/grant` |
+| GET\|PUT\|DELETE | `/api/stt/custom-key` | PUT `{baseUrl,key}` (32KiB bounded JSON, `application/json` only); baseUrl must normalize-equal the saved dictation URL; key `^[!-~]{1,8192}$` | `{keyPresent}`; `{message}`; `Cache-Control:no-store`; in-handler `apiRequestRefusal` (403) | 200;400 `Invalid credential request.`/`Invalid JSON.`/`Enter a valid non-empty API key.`;403;409 `Save the custom transcription URL first…`;413;415 `Expected JSON.`;499 cancelled;500 | `customSttKeyGet`,`customSttKeyMutation`,`customSttKey`,`writeCustomSttAuth`,`readBoundedJson` |
+| GET | `/api/stt/local` | none | `LocalSttStatus {model:{…status,id,label}}`; `Cache-Control:no-store` | 200 | `localSttStatusResponse`,`createLocalSttModel` (`PARAKEET_V3`) |
+| POST\|DELETE | `/api/stt/local/model` | none | POST: status (download fire-and-forget, errors surface in status); DELETE: status after removal; `{error}`; `Cache-Control:no-store` | 200;409 `Model removal is in progress`;500 `Could not remove the on-device speech model` | `localSttDownloadResponse`,`localSttRemoveResponse` |
+| POST | `/api/stt/transcribe/[engine]` | `application/octet-stream` s16le mono PCM (≤10 min); recording-config header snapshot must still be current; engine ∈ dictation ids ≠ deepgram | `{text}`; `{message}` (`failure()` envelope) | 200;400 invalid/stale config;403 guard;404 `Unknown batch dictation engine.`;413;415 `Expected PCM audio.`;499;502 upstream;503 `…needs an API key in Settings.`/custom unconfigured;504 timeout | `batchTranscriptionPost`,`transcribeParakeet`,`customSttKey`,`keyValue` |
 | GET | `/api/claude-code` | request (host checks) | `claudeCodeInstallationResponse`; installation/version only; no auth/model | 200; `claude-code.ts` | `claudeCodeInstallationResponse`,`src/server/claude-code` |
 | GET\|POST | `/api/subscriptions` | method+body provider-specific; `subscriptionControlsResponse`; `runtime=nodejs`,`dynamic` | provider-specific; `subscriptions-changed` | `subscriptionControlsResponse` (02) |
 | GET\|POST | `/api/subscriptions/browser` | `subscriptionBrowserResponse` | provider-specific; `runtime`,`dynamic` | `subscriptionBrowserResponse` (02) |
@@ -1299,7 +1303,8 @@ are `POST/GET/PUT/PATCH/DELETE` handlers in `app/api/**/route.ts`; `dynamic="for
 | DELETE | `/api/plugins/[id]/documents/markdown` | `createPluginDocumentRoute` | provider-specific |
 | `proxy` | `/api`, `/api/*` (matcher; exempt exact `POST /api/plugins/[id]/documents/markdown`) | `apiRequestRefusal` | `403 {error} no-store` | 403; `proxy.ts` | `apiRequestRefusal`,`desktopAPIAuthorized`,`browserAPIRefusal`,`browserOnlyMode`,`browserHostAllowed`,`LH_*`,`NextResponse.next` |
 
-**Route count.** 50 `route.ts` files under `app/api/**` (verified `find app/api -name route.ts | wc -l` = 50) + `proxy.ts`. All `app/api/**` routes in
+**Route count.** 54 `route.ts` files under `app/api/**` (verified `find app/api -name route.ts | wc -l` = 54; the dictation wave added
+`stt/custom-key`, `stt/local`, `stt/local/model`, `stt/transcribe/[engine]` to the earlier 50) + `proxy.ts`. All `app/api/**` routes in
 `learnharness/` included. `POST /api/settings/defaults` legacy alias in a comment has no route *(verify)*.
 Plugin routes' exact response shapes/statuses live in `docs/plugin-*` + `src/server/plugin-transport.ts`;
 **05-plugins-and-themes** pins those; the route file binds method→server fn, preserved here *(verify
