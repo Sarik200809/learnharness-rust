@@ -21,6 +21,33 @@ use crate::json::{parse_ts_json, to_ts_json};
 /// TS runs every read-modify-write on one thread; this does the same job.
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Custom transcription credentials are private to their one API base URL.
+/// Never project the record into the ordinary key inventory or environment.
+/// TS: `CUSTOM_STT_AUTH` (`src/store/auth.ts:30`).
+pub const CUSTOM_STT_AUTH: &str = "LH_CUSTOM_STT_AUTH";
+
+/// The bound custom-transcription credential. TS: `CustomSttAuth`
+/// (`src/store/auth.ts:31`): stored as an object value
+/// `{"baseUrl": .., "key": ..}` under [`CUSTOM_STT_AUTH`], never as a
+/// plain env-style string entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSttAuth {
+    /// The normalized API base the key is bound to.
+    pub base_url: String,
+    pub key: String,
+}
+
+/// Hand scan of the TS credential grammar `/^[!-~]{1,8192}$/`
+/// (`src/store/auth.ts:161`, `src/server/custom-stt-key.ts:44`): 1–8192
+/// printable-ASCII bytes, no spaces or controls. (ASCII-only, so bytes
+/// and JS UTF-16 units coincide.)
+pub fn is_valid_custom_stt_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 8192
+        && bytes.iter().all(|b| (0x21..=0x7e).contains(b))
+}
+
 /// The key file. It is re-read on every access, so hand edits take effect.
 /// This type has no `Debug` view of any key.
 #[derive(Debug, Clone)]
@@ -74,6 +101,10 @@ impl AuthStore {
         match self.read_strict() {
             Ok(map) => map
                 .into_iter()
+                // TS `stringVars` (`auth.ts:81-85`): the custom-STT record is
+                // excluded from the ordinary string projection even when a
+                // hand edit stores it as a plain string.
+                .filter(|(k, _)| k != CUSTOM_STT_AUTH)
                 .filter_map(|(k, v)| match v {
                     Value::String(s) => Some((k, s)),
                     _ => None,
@@ -98,7 +129,10 @@ impl AuthStore {
     /// Key shape checks belong to the caller (TS `src/server/keys.ts`).
     /// TS: `setAuthVar` / `deleteAuthVar`.
     pub fn set(&self, env_var: &str, value: Option<String>) -> Result<(), StoreError> {
-        if env_var == CUSTOM_AUTH_BINDING || env_var == CUSTOM_PROVIDER_ENV_VAR {
+        if env_var == CUSTOM_AUTH_BINDING
+            || env_var == CUSTOM_PROVIDER_ENV_VAR
+            || env_var == CUSTOM_STT_AUTH
+        {
             return Err(StoreError::ReservedAuthVar);
         }
         let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
@@ -211,6 +245,59 @@ impl AuthStore {
             })
     }
 
+    /// Read the bound custom-transcription credential (TS
+    /// `readCustomSttAuth`, `src/store/auth.ts:156-164`): malformed or
+    /// absent records are unusable and read as `None` — the record must be
+    /// an object with string `baseUrl` and a `key` matching
+    /// `/^[!-~]{1,8192}$/`, and any storage failure is swallowed to `None`
+    /// exactly like the TS try/catch.
+    pub fn read_custom_stt_auth(&self) -> Option<CustomSttAuth> {
+        let map = self.read_strict().ok()?;
+        let raw = map.get(CUSTOM_STT_AUTH)?.as_object()?;
+        let base_url = raw.get("baseUrl")?.as_str()?;
+        let key = raw.get("key")?.as_str()?;
+        if !is_valid_custom_stt_key(key) {
+            return None;
+        }
+        Some(CustomSttAuth {
+            base_url: base_url.to_string(),
+            key: key.to_string(),
+        })
+    }
+
+    /// Write (or with `None`, clear) the bound credential (TS
+    /// `writeCustomSttAuth`, `src/store/auth.ts:166-174`): strict read
+    /// first (a corrupt file errors and is never rewritten), unrelated
+    /// entries preserved verbatim, one atomic write at mode 0600.
+    /// Clearing an absent credential writes nothing (TS early return);
+    /// setting one always writes, like TS `writeMap`.
+    pub fn write_custom_stt_auth(
+        &self,
+        credential: Option<&CustomSttAuth>,
+    ) -> Result<(), StoreError> {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut map = self.read_strict()?;
+        match credential {
+            Some(credential) => {
+                let mut record = Map::new();
+                record.insert("baseUrl".into(), Value::String(credential.base_url.clone()));
+                record.insert("key".into(), Value::String(credential.key.clone()));
+                map.insert(CUSTOM_STT_AUTH.to_string(), Value::Object(record));
+            }
+            None => {
+                if map.shift_remove(CUSTOM_STT_AUTH).is_none() {
+                    return Ok(());
+                }
+            }
+        }
+        let text = format!("{}\n", to_ts_json(&Value::Object(map)));
+        create_parent(&self.file)
+            .and_then(|()| write_text_atomic(&self.file, &text, Some(0o600), false))
+            .map_err(|e| StoreError::AuthStorage {
+                kind: Some(e.kind()),
+            })
+    }
+
     /// Saved keys whose env var is not already set in the real environment
     /// (environment wins), for passing to a child process. TS: the fill-gap
     /// of `initAuthEnv`.
@@ -239,7 +326,11 @@ impl AuthStore {
             .chain(PROVIDER_ENV_VARS.iter().copied());
         for name in names {
             let present = real_env_has(name) || file.iter().any(|f| f == name);
-            if name != CUSTOM_AUTH_BINDING && present && !out.iter().any(|n| n == name) {
+            if name != CUSTOM_AUTH_BINDING
+                && name != CUSTOM_STT_AUTH
+                && present
+                && !out.iter().any(|n| n == name)
+            {
                 out.push(name.to_string());
             }
         }
@@ -330,6 +421,100 @@ mod tests {
         // Corrupt file entirely.
         fs::write(&file, "{oops").unwrap();
         assert!(store.read_custom_auth().is_err());
+    }
+
+    // parity: learnharness/src/store/auth.ts:156-174 read/writeCustomSttAuth,
+    // tests/batch-stt.test.ts:303-321 (bound, hidden, preserved, 0600)
+    #[test]
+    fn custom_stt_auth_round_trips_and_stays_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let store = AuthStore::new(&file);
+        store.set("OPENROUTER_API_KEY", Some("or-key".into())).unwrap();
+        assert_eq!(store.read_custom_stt_auth(), None);
+
+        let cred = CustomSttAuth {
+            base_url: "http://localhost:8000/v1".into(),
+            key: "secret".into(),
+        };
+        store.write_custom_stt_auth(Some(&cred)).unwrap();
+        assert_eq!(store.read_custom_stt_auth(), Some(cred.clone()));
+        // Stored as the {baseUrl, key} object TS writes; unrelated entries kept.
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            raw[CUSTOM_STT_AUTH],
+            serde_json::json!({"baseUrl": "http://localhost:8000/v1", "key": "secret"})
+        );
+        assert_eq!(raw["OPENROUTER_API_KEY"], "or-key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // Projection exclusion: never in load(), present_keys(), or the
+        // sidecar env fill (TS auth.ts:83 stringVars filter).
+        assert!(!store.load().contains_key(CUSTOM_STT_AUTH));
+        assert!(!store.present_keys().iter().any(|k| k == CUSTOM_STT_AUTH));
+        assert!(!store
+            .env_for_providers()
+            .iter()
+            .any(|(k, _)| k == CUSTOM_STT_AUTH));
+        // The generic write path refuses the reserved name (TS :136).
+        assert!(matches!(
+            store.set(CUSTOM_STT_AUTH, Some("x".into())),
+            Err(StoreError::ReservedAuthVar)
+        ));
+
+        // Clear removes just the record; clearing again writes nothing.
+        store.write_custom_stt_auth(None).unwrap();
+        assert_eq!(store.read_custom_stt_auth(), None);
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(raw.get(CUSTOM_STT_AUTH).is_none());
+        assert_eq!(raw["OPENROUTER_API_KEY"], "or-key");
+        let before = fs::read(&file).unwrap();
+        store.write_custom_stt_auth(None).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), before);
+    }
+
+    // parity: learnharness/src/store/auth.ts:156-164 (malformed -> undefined)
+    #[test]
+    fn custom_stt_reads_malformed_as_none_and_writes_refuse_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let store = AuthStore::new(&file);
+        let cred = CustomSttAuth {
+            base_url: "http://localhost:8000/v1".into(),
+            key: "secret".into(),
+        };
+        for malformed in [
+            format!("{{\"{CUSTOM_STT_AUTH}\": \"a-plain-string\"}}"),
+            format!("{{\"{CUSTOM_STT_AUTH}\": {{\"baseUrl\": 7, \"key\": \"s\"}}}}"),
+            format!("{{\"{CUSTOM_STT_AUTH}\": {{\"baseUrl\": \"b\"}}}}"),
+            format!("{{\"{CUSTOM_STT_AUTH}\": {{\"key\": \"s\"}}}}"),
+            format!("{{\"{CUSTOM_STT_AUTH}\": {{\"baseUrl\": \"b\", \"key\": \"\"}}}}"),
+            format!("{{\"{CUSTOM_STT_AUTH}\": {{\"baseUrl\": \"b\", \"key\": \"has space\"}}}}"),
+            format!("{{\"{CUSTOM_STT_AUTH}\": [\"b\", \"s\"]}}"),
+        ] {
+            fs::write(&file, &malformed).unwrap();
+            assert_eq!(store.read_custom_stt_auth(), None, "must reject: {malformed}");
+            // A hand-edited plain-string record is also hidden from load().
+            assert!(!store.load().contains_key(CUSTOM_STT_AUTH));
+        }
+        // Key grammar boundaries: 8192 printable ASCII pass, 8193 fail.
+        assert!(is_valid_custom_stt_key(&"k".repeat(8192)));
+        assert!(!is_valid_custom_stt_key(&"k".repeat(8193)));
+        assert!(!is_valid_custom_stt_key(""));
+        assert!(is_valid_custom_stt_key("semi;ok?no"));
+        assert!(is_valid_custom_stt_key("!~Az09_-."));
+        // Corrupt file: reads swallow to None; writes error and preserve it
+        // (TS writeCustomSttAuth strict read, batch-stt.test.ts:330-332).
+        fs::write(&file, "{malformed").unwrap();
+        assert_eq!(store.read_custom_stt_auth(), None);
+        assert!(store.write_custom_stt_auth(Some(&cred)).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{malformed");
     }
 
     #[test]

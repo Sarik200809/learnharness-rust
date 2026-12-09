@@ -13,6 +13,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::dictation::{
+    is_dictation_language, is_groq_dictation_model, selected_dictation_engine, DictationEngine,
+    GROQ_MODELS,
+};
+
 /// TS: `CURRENT_SETTINGS_VERSION` in `src/core/settings.ts`.
 pub const CURRENT_SETTINGS_VERSION: u64 = 1;
 
@@ -114,6 +119,48 @@ pub struct CustomProviderSettings {
     pub overrides: BTreeMap<String, CustomModelOverride>,
     /// Model ids the user typed by hand.
     pub manual_models: Vec<String>,
+}
+
+/// Factory `dictation.groqModel`. TS: `FACTORY_SETTINGS.dictation.groqModel`
+/// (`src/core/settings.ts:607`).
+pub const DEFAULT_GROQ_DICTATION_MODEL: &str = GROQ_MODELS[0];
+
+/// The resolved dictation preference. TS: `DictationSettings` in
+/// `src/core/settings.ts:349-356`, resolved over `FACTORY_SETTINGS.dictation`
+/// (`settings.ts:607`) by `resolveSettings` (`settings-resolution.ts:209`).
+///
+/// `engine` is the exception to the factory spread: it stays the *saved*
+/// selection (`None` = absent/invalid), because runtime selection must run
+/// the saved value through `selectedDictationEngine` against live Deepgram
+/// key presence — the factory `deepgram` would wrongly enable dictation on
+/// a fresh install (TS `app/api/settings/route.ts:30-32` reads the saved
+/// record, not the resolved one). Every other field is factory-resolved:
+/// `language` defaults to `"en"`, `groq_model` to the factory turbo model,
+/// the custom fields to `""`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictationSettings {
+    /// Saved engine selection; `None` when absent or invalid on disk.
+    pub engine: Option<DictationEngine>,
+    /// Resolved language (factory `"en"` when absent/invalid).
+    pub language: String,
+    /// Normalized custom transcription base URL (`""` = not configured).
+    pub custom_base_url: String,
+    /// Custom transcription model name, trimmed (`""` = not configured).
+    pub custom_model: String,
+    /// Resolved Groq batch model (factory default when absent/invalid).
+    pub groq_model: String,
+}
+
+impl Default for DictationSettings {
+    fn default() -> Self {
+        Self {
+            engine: None,
+            language: "en".into(),
+            custom_base_url: String::new(),
+            custom_model: String::new(),
+            groq_model: DEFAULT_GROQ_DICTATION_MODEL.into(),
+        }
+    }
 }
 
 /// The whole settings record. TS: `UserSettings` in `src/core/settings.ts`.
@@ -536,6 +583,67 @@ impl Settings {
         self.0.insert("customProvider".into(), Value::Object(section));
     }
 
+    /// `dictation`, resolved over the factory defaults the way
+    /// `resolveSettings` does (`settings-resolution.ts:209`, factory at
+    /// `settings.ts:607`), with the TS read sanitizer's law re-applied
+    /// defensively (`sanitizeDictationSettings`, `settings.ts:358-366`):
+    /// an invalid engine/language/groq model counts as absent, a
+    /// `customBaseUrl` longer than 2048 UTF-16 units drops (and the rest
+    /// is normalized), a `customModel` longer than 256 drops (and the
+    /// rest is JS-trimmed). The store sanitizer already enforced this on
+    /// disk; `engine` remains the saved selection — see
+    /// [`DictationSettings`]. TS: `DictationSettings`
+    /// (`settings.ts:349-356`).
+    pub fn dictation(&self) -> DictationSettings {
+        let mut out = DictationSettings::default();
+        let Some(raw) = self.0.get("dictation").and_then(Value::as_object) else {
+            return out;
+        };
+        if let Some(engine) = raw.get("engine").and_then(Value::as_str) {
+            out.engine = DictationEngine::from_id(engine);
+        }
+        if let Some(language) = raw
+            .get("language")
+            .and_then(Value::as_str)
+            .filter(|l| is_dictation_language(l))
+        {
+            out.language = language.to_string();
+        }
+        if let Some(url) = raw.get("customBaseUrl").and_then(Value::as_str) {
+            // TS guards on JS string length (UTF-16 code units).
+            if url.encode_utf16().count() <= 2048 {
+                out.custom_base_url = crate::custom_provider_auth::normalize_base_url(url);
+            }
+        }
+        if let Some(model) = raw.get("customModel").and_then(Value::as_str) {
+            if model.encode_utf16().count() <= 256 {
+                out.custom_model = crate::custom_provider_auth::js_trim(model).to_string();
+            }
+        }
+        if let Some(model) = raw
+            .get("groqModel")
+            .and_then(Value::as_str)
+            .filter(|m| is_groq_dictation_model(m))
+        {
+            out.groq_model = model.to_string();
+        }
+        out
+    }
+
+    /// The runtime dictation engine selection: the saved engine wins,
+    /// else Deepgram only when its key is (currently) present — never
+    /// inferred from other keys. `deepgram_key_present` is computed by
+    /// the caller (live auth/env read). TS: `selectedDictationEngine`
+    /// (`src/core/dictation.ts:23-25`) over the saved record's engine
+    /// (`app/api/settings/route.ts:30-32`; the route's malformed-record
+    /// gate is the server snapshot layer's job, not this accessor's).
+    pub fn dictation_engine_selected(
+        &self,
+        deepgram_key_present: bool,
+    ) -> Option<DictationEngine> {
+        selected_dictation_engine(self.dictation().engine, deepgram_key_present)
+    }
+
     pub fn compaction_threshold(&self) -> u64 {
         self.0
             .get("compaction")
@@ -882,6 +990,79 @@ mod tests {
         s.set_custom_provider(None);
         assert!(s.0.get("customProvider").is_none());
         assert_eq!(s.custom_provider(), None);
+    }
+
+    // parity: learnharness/src/core/settings.ts:349-366 sanitizeDictationSettings,
+    // settings.ts:607 FACTORY_SETTINGS.dictation, settings-resolution.ts:209,
+    // tests/dictation-language.test.ts:37-58
+    #[test]
+    fn dictation_accessor_resolves_factory_and_drops_invalid() {
+        // Absent section / absent record: factory values, no saved engine.
+        for s in [settings(json!({})), settings(json!({"version": 1}))] {
+            let d = s.dictation();
+            assert_eq!(d.engine, None);
+            assert_eq!(d.language, "en");
+            assert_eq!(d.custom_base_url, "");
+            assert_eq!(d.custom_model, "");
+            assert_eq!(d.groq_model, "whisper-large-v3-turbo");
+        }
+        // Fully saved section round-trips (URL normalized, model trimmed).
+        let s = settings(json!({"dictation": {
+            "engine": "custom", "language": "zh-HK",
+            "customBaseUrl": " http://localhost:8000/v1/ ",
+            "customModel": " whisper ", "groqModel": "whisper-large-v3"
+        }}));
+        let d = s.dictation();
+        assert_eq!(d.engine, Some(crate::dictation::DictationEngine::Custom));
+        assert_eq!(d.language, "zh-HK", "saved locale aliases never rewrite");
+        assert_eq!(d.custom_base_url, "http://localhost:8000/v1");
+        assert_eq!(d.custom_model, "whisper");
+        assert_eq!(d.groq_model, "whisper-large-v3");
+        // Every invalid field counts as absent, independently.
+        let s = settings(json!({"dictation": {
+            "engine": "not-an-engine", "language": "xx",
+            "customBaseUrl": "ftp://x.test", "customModel": 7,
+            "groqModel": "whisper-1"
+        }}));
+        let d = s.dictation();
+        assert_eq!(d.engine, None);
+        assert_eq!(d.language, "en");
+        assert_eq!(d.custom_base_url, "");
+        assert_eq!(d.custom_model, "");
+        assert_eq!(d.groq_model, "whisper-large-v3-turbo");
+        // Non-object section resolves to factory.
+        let s = settings(json!({"dictation": "parakeet"}));
+        assert_eq!(s.dictation().language, "en");
+        assert_eq!(s.dictation().engine, None);
+        // Over-long custom fields drop (JS UTF-16 length guards).
+        let s = settings(json!({"dictation": {
+            "customBaseUrl": format!("http://x.test/{}", "a".repeat(2048)),
+            "customModel": "m".repeat(257)
+        }}));
+        assert_eq!(s.dictation().custom_base_url, "");
+        assert_eq!(s.dictation().custom_model, "");
+    }
+
+    // parity: learnharness/src/core/dictation.ts:23-25 selectedDictationEngine
+    // via app/api/settings/route.ts:30-32 — tests/batch-stt.test.ts:52-66
+    #[test]
+    fn dictation_engine_selected_uses_saved_then_legacy_deepgram() {
+        let none = settings(json!({"dictation": {"language": "pl"}}));
+        assert_eq!(
+            none.dictation_engine_selected(true),
+            Some(crate::dictation::DictationEngine::Deepgram),
+            "legacy Deepgram key selects dictation"
+        );
+        assert_eq!(none.dictation_engine_selected(false), None);
+        let saved = settings(json!({"dictation": {"engine": "parakeet"}}));
+        assert_eq!(
+            saved.dictation_engine_selected(false),
+            Some(crate::dictation::DictationEngine::Parakeet)
+        );
+        assert_eq!(
+            saved.dictation_engine_selected(true),
+            Some(crate::dictation::DictationEngine::Parakeet)
+        );
     }
 
     // parity: learnharness/src/core/settings.ts:911-922

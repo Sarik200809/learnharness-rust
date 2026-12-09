@@ -19,9 +19,11 @@ pub mod compaction;
 pub mod extraction;
 pub mod pricing;
 pub mod search;
+pub mod stt;
 pub mod view;
 
 pub use search::{FetchedPage, SearchHit, SearchProvider, WebFetch};
+pub use stt::{DeepgramGrant, ReqwestDeepgramGrant, SttError};
 
 mod app;
 mod appearance;

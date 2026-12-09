@@ -155,6 +155,10 @@ pub struct SettingsSummary {
     pub vision: Option<(String, String, Option<String>)>,
     /// Env var names that have a saved or environment key.
     pub keys_present: Vec<String>,
+    /// The runtime dictation engine selection (TS `dictationEngine`,
+    /// `app/api/settings/route.ts:30-32`): the saved engine, else
+    /// Deepgram when its key is present, else `None`. Never persisted.
+    pub dictation_engine: Option<String>,
 }
 
 pub(crate) struct ChatRuntime {
@@ -714,6 +718,7 @@ impl App {
             cheap: slot("cheap"),
             vision: slot("vision"),
             keys_present: self.inner.auth.present_keys(),
+            dictation_engine: self.dictation_engine().map(|e| e.id().to_string()),
         }
     }
 
