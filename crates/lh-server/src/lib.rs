@@ -18,6 +18,7 @@
 pub mod compaction;
 pub mod deletion;
 pub mod extraction;
+pub mod graph_read;
 pub mod pricing;
 pub mod search;
 pub mod side_chat;

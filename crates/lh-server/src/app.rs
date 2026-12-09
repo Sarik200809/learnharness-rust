@@ -1045,3 +1045,45 @@ impl App {
         crate::extraction::source_directory(self)
     }
 }
+
+// ─── graph read model (F3) ──────────────────────────────────────────────────
+
+impl App {
+    /// The home graph view payload (`GET /api/graph`): propositions plus
+    /// derived implication nodes, edges, stored chains, session/file
+    /// provenance, birth-session clusters, and resting positions when
+    /// present. Fresh store reads on every call (no caching).
+    /// parity: `graphView`/`graphSnapshot`
+    /// (`src/server/graph.ts:22-26`, `src/core/graph.ts:510-607`) — spec 04 §2.14.
+    pub fn graph_view(&self) -> Result<Value, AppError> {
+        crate::graph_read::graph_view(self)
+    }
+
+    /// The graph pipeline cost pill (`GET /api/graph/costs`): extraction
+    /// stage totals plus recent runs, folded read-time from the chat and
+    /// notes extraction logs against the startup catalog.
+    /// parity: `graphCosts` (`src/server/graph.ts:34-48`) +
+    /// `graphCostSummary` (`src/core/cost-summary.ts:124-192`).
+    pub fn graph_costs(&self) -> Value {
+        crate::graph_read::graph_costs(self)
+    }
+
+    /// [`Self::graph_costs`] priced against an explicit catalog (test
+    /// seam; production reads the startup catalog).
+    pub fn graph_costs_with_catalog(&self, catalog: &crate::pricing::PriceCatalog) -> Value {
+        crate::graph_read::graph_costs_with_catalog(self, catalog)
+    }
+
+    /// In-flight extraction runs, oldest first (`GET /api/graph/status`):
+    /// `{runs: [{id, chatId, title, phase, startedAt, usage}]}`.
+    /// parity: `app/api/graph/status/route.ts:14-35` — spec 04 §2.12.
+    pub fn graph_status(&self) -> Value {
+        crate::graph_read::graph_status(self)
+    }
+
+    /// The graph version stamp: max mtime (ms) across the ledgers and
+    /// positions. parity: `graphRevision` (`src/server/graph.ts:57-73`).
+    pub fn graph_revision(&self) -> f64 {
+        crate::graph_read::graph_revision(self)
+    }
+}
