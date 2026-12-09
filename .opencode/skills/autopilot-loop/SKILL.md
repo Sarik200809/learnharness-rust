@@ -135,11 +135,43 @@ the owner only via background-result handling — no check-in questions.
 - Heavy builds (lh-app, release, oracle suite) run in Codespace/CI only,
   never two at once.
 
-## Stop protocol
+## Stop function (exact procedure)
 
-On "stop": send STOP follow-ups to live agent sessions (one line: no further
-edits/builds, leave partials uncommitted), make no commits/pushes, record a
-session-end note in `PORT-PLAN.md` (what's partial, what's committed where).
+When the owner says stop (any phrasing: "stop here for now", "we'll stop"),
+execute in this order — no judgment calls, no final tidy-up commits:
+
+1. **Halt every running subagent first.** Send a STOP follow-up to each live
+   session ID **copied verbatim from its launch result** (never guess an ID
+   from memory — a wrong ID either errors "session not found" or, worse,
+   restarts a finished session with the STOP text; if an ID is not found,
+   note it and move on — that agent will idle-finish into uncommitted
+   partial state, which step 3 records). Exact STOP prompt:
+
+   > STOP immediately. Owner is wrapping up. No further edits or builds.
+   > Leave partial work uncommitted exactly as-is and reply with a one-line
+   > status of files touched.
+
+2. **Freeze.** From the stop instruction onward: no commits, no pushes, no
+   rebuilds/reinstalls, no new subagent launches, no "quick verification"
+   builds (the tree may be mid-edit broken by design). The **only** write
+   permitted is step 3's plan note.
+3. **Record state.** Append a session-end note to `PORT-PLAN.md` (what is
+   partial and resumable, what is committed exactly where) — that edit may
+   itself sit uncommitted until the resume commit; that is correct.
+4. **Inventory, read-only.** `git status --short`, `git log --oneline -3`,
+   `git ls-remote fork main loop` (or equivalent). Name precisely: fork
+   branch tips, upstream PR state (frozen — do not update/close it), what
+   the installed app contains vs what is only in the tree (`~/.local/share/lh-rust`
+   is not rebuilt by stopping), and each halted agent's partial files.
+5. **Report once, plainly:** what's committed/pushed where, what's partial
+   and resumable, what's installed, and the one-line resume instruction
+   ("invoke `autopilot-loop` / say restart the loop; next session audits
+   partials first"). Do not ask questions.
+6. **After stopping, stay stopped.** Late background results from halted
+   agents arrive as harness messages: acknowledge each in at most a line
+   (what partial state it left), never integrate, commit, or launch
+   follow-up work from them. A second "stop" is a no-op — already stopped.
+
 Partial state in the tree is the resume point — next session audits and
 finishes it (see Reconcile).
 
