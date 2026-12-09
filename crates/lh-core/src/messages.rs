@@ -367,6 +367,253 @@ pub fn plugin_question_calls_of(messages: &[Value]) -> Vec<PluginQuestionCall> {
     calls
 }
 
+/// TS: `PRACTICE_PROBLEM_TOOL` (`native-messages.ts:305`).
+pub const PRACTICE_PROBLEM_TOOL: &str = "problem";
+/// TS: `PRACTICE_CONCLUDE_TOOL` (`native-messages.ts:306`).
+pub const PRACTICE_CONCLUDE_TOOL: &str = "conclude";
+
+/// The ids of tool calls whose results are CLEAN (not errored) — the only
+/// calls that ever happened, per the honest-activation ruling. TS:
+/// `cleanToolCallIds` (`native-messages.ts:466-474`).
+fn clean_tool_call_ids(messages: &[Value]) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    for m in messages {
+        if role(m) != "toolResult" || truthy(m.get("isError")) {
+            continue;
+        }
+        if let Some(call_id) = m.get("toolCallId").and_then(Value::as_str) {
+            ids.insert(call_id.to_string());
+        }
+    }
+    ids
+}
+
+/// A recognized practice pose at one call occurrence: the pose input
+/// (commentary-free arguments or the plugin snapshot's input) plus the
+/// plugin snapshot when the pose is a plugin problem. TS:
+/// `practiceProblemForCall`'s return (`native-messages.ts:477-484`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PracticeProblem {
+    pub input: Option<Value>,
+    pub plugin_problem: Option<PluginProblemSnapshot>,
+}
+
+/// Common practice pose recognition, independent of the currently
+/// enabled plugins. TS: `practiceProblemForCall`
+/// (`native-messages.ts:477-484`).
+pub fn practice_problem_for_call(
+    messages: &[Value],
+    occurrence: &PluginQuestionOccurrence,
+) -> Option<PracticeProblem> {
+    let owner = messages.iter().find(|m| {
+        id(m) == Some(occurrence.message_id.as_str()) && role(m) == "assistant"
+    })?;
+    let content = owner.get("content")?.as_array()?;
+    let call = content.get(occurrence.content_index)?;
+    if call.get("type").and_then(Value::as_str) != Some("toolCall")
+        || call.get("id").and_then(Value::as_str) != Some(occurrence.tool_call_id.as_str())
+        || call.get("name").and_then(Value::as_str) != Some(occurrence.tool_name.as_str())
+    {
+        return None;
+    }
+    if occurrence.tool_name == PRACTICE_PROBLEM_TOOL {
+        return Some(PracticeProblem {
+            input: call.get("arguments").cloned(),
+            plugin_problem: None,
+        });
+    }
+    let snapshot = plugin_problem_for_call(messages, occurrence)?;
+    Some(PracticeProblem {
+        input: Some(snapshot.input.clone()),
+        plugin_problem: Some(snapshot),
+    })
+}
+
+/// The newest cleanly-posed problem still active: its call id, pose
+/// input, and plugin snapshot when the pose is a plugin problem.
+/// TS: `activeProblemOf` (`native-messages.ts:537-542`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveProblem {
+    pub tool_call_id: String,
+    pub input: Option<Value>,
+    pub plugin_problem: Option<PluginProblemSnapshot>,
+}
+
+fn active_problem_call(
+    messages: &[Value],
+) -> Option<(PluginQuestionOccurrence, PracticeProblem)> {
+    // HONEST ACTIVATION (owner ruling, 2026-10-05): calls count only
+    // through their RESULTS — a problem activates on its clean ack, a
+    // conclude frees on its clean ack; errored and dangling calls are
+    // skipped. TS: `activeProblemCallOf` (`native-messages.ts:549-581`).
+    let clean = clean_tool_call_ids(messages);
+    for m in messages.iter().rev() {
+        match role(m) {
+            "custom" => {
+                if m.get("customType").and_then(Value::as_str) == Some("problem-dismissed") {
+                    return None;
+                }
+                continue;
+            }
+            "assistant" => {
+                let Some(content) = m.get("content").and_then(Value::as_array) else {
+                    continue;
+                };
+                for (bi, block) in content.iter().enumerate().rev() {
+                    if block.get("type").and_then(Value::as_str) != Some("toolCall") {
+                        continue;
+                    }
+                    let Some(block_id) = block.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let block_name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                    if block_name == PRACTICE_CONCLUDE_TOOL {
+                        if clean.contains(block_id) {
+                            return None; // a CLEAN conclude frees
+                        }
+                        continue; // errored/dangling conclude: the free never happened
+                    }
+                    let occurrence = PluginQuestionOccurrence {
+                        message_id: id(m).unwrap_or_default().to_string(),
+                        content_index: bi,
+                        tool_call_id: block_id.to_string(),
+                        tool_name: block_name.to_string(),
+                    };
+                    if let Some(problem) = practice_problem_for_call(messages, &occurrence) {
+                        if clean.contains(block_id) {
+                            return Some((occurrence, problem));
+                        }
+                    }
+                    // errored/dangling pose — it did not go through; keep scanning
+                }
+            }
+            _ => continue,
+        }
+    }
+    None
+}
+
+/// The active practice problem, if any. TS: `activeProblemOf`
+/// (`native-messages.ts:537-542`).
+pub fn active_problem_of(messages: &[Value]) -> Option<ActiveProblem> {
+    let (occurrence, problem) = active_problem_call(messages)?;
+    Some(ActiveProblem {
+        tool_call_id: occurrence.tool_call_id,
+        input: problem.input,
+        plugin_problem: problem.plugin_problem,
+    })
+}
+
+/// Exact source of the same clean activation selected by
+/// [`active_problem_of`]. TS: `activeProblemOccurrenceOf`
+/// (`native-messages.ts:545-547`).
+pub fn active_problem_occurrence_of(messages: &[Value]) -> Option<PluginQuestionOccurrence> {
+    active_problem_call(messages).map(|(occurrence, _)| occurrence)
+}
+
+/// The full pose-side fold for a conclude call: the newest clean pose
+/// BEFORE this physical conclude call (never a later pose in the same
+/// batch); a pose the record never acked folds nothing. TS:
+/// `problemInputForConclude` (`native-messages.ts:503-535`).
+pub fn problem_input_for_conclude(messages: &[Value], conclude_call_id: &str) -> Option<Value> {
+    let conclude_message_index = messages.iter().position(|m| {
+        role(m) == "assistant"
+            && m.get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|content| {
+                    content.iter().any(|b| {
+                        b.get("type").and_then(Value::as_str) == Some("toolCall")
+                            && b.get("id").and_then(Value::as_str) == Some(conclude_call_id)
+                    })
+                })
+    })?;
+    let clean = clean_tool_call_ids(messages);
+    let mut mi = conclude_message_index as i64;
+    while mi >= 0 {
+        let m = &messages[mi as usize];
+        if role(m) == "assistant" {
+            if let Some(content) = m.get("content").and_then(Value::as_array) {
+                let last_index: i64 = if mi as usize == conclude_message_index {
+                    content
+                        .iter()
+                        .position(|b| {
+                            b.get("type").and_then(Value::as_str) == Some("toolCall")
+                                && b.get("id").and_then(Value::as_str) == Some(conclude_call_id)
+                        })
+                        .map(|p| p as i64 - 1)
+                        .unwrap_or(-1)
+                } else {
+                    content.len() as i64 - 1
+                };
+                let mut bi = last_index;
+                while bi >= 0 {
+                    let block = &content[bi as usize];
+                    if block.get("type").and_then(Value::as_str) == Some("toolCall") {
+                        if let Some(block_id) = block.get("id").and_then(Value::as_str) {
+                            if clean.contains(block_id) {
+                                let occurrence = PluginQuestionOccurrence {
+                                    message_id: id(m).unwrap_or_default().to_string(),
+                                    content_index: bi as usize,
+                                    tool_call_id: block_id.to_string(),
+                                    tool_name: block
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                };
+                                if let Some(problem) =
+                                    practice_problem_for_call(messages, &occurrence)
+                                {
+                                    // TS `problem.input ?? undefined`.
+                                    return problem.input.filter(|v| !v.is_null());
+                                }
+                            }
+                        }
+                    }
+                    bi -= 1;
+                }
+            }
+        }
+        mi -= 1;
+    }
+    None
+}
+
+/// Latest response only: never borrow an older process/model's window
+/// when a fresh response has no metadata; compaction invalidates the
+/// old report. TS: `cliContextWindowOf` (`native-messages.ts:118-128`),
+/// Claude Code provider id from `src/core/contracts/claude-code.ts:1`.
+pub fn cli_context_window_of(messages: &[Value]) -> Option<(String, u64)> {
+    for m in messages.iter().rev() {
+        if role(m) == "custom" && m.get("customType").and_then(Value::as_str) == Some("compaction") {
+            return None;
+        }
+        if role(m) != "assistant" {
+            continue;
+        }
+        let provider = m.get("provider").and_then(Value::as_str).unwrap_or("");
+        let model = match m.get("model") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => {
+                crate::question::js_number_string(n.as_f64().unwrap_or_default())
+            }
+            Some(Value::Null) => "null".to_string(),
+            _ => "undefined".to_string(),
+        };
+        let tokens = m
+            .get("cliContextWindow")
+            .and_then(Value::as_f64)
+            .filter(|f| f.is_finite() && f.fract() == 0.0 && *f > 0.0 && *f <= 9_007_199_254_740_991.0);
+        return match (provider, tokens) {
+            ("claude-code", Some(tokens)) => {
+                Some((format!("claude-code:{model}"), tokens as u64))
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
 /// Who authored one input message, from native shapes only. TS:
 /// `NativeInputCause` (`native-messages.ts:984`), `nativeInputCause`
 /// (:986-1010): flattened user roles / id prefixes / prose confer no

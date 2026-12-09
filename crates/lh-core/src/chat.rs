@@ -111,6 +111,113 @@ impl ChatRecord {
             .as_str()
             .map(str::to_string)
     }
+    /// The persisted side-question threads (`sideChats`). Absent reads as
+    /// empty; entries that do not deserialize as a thread are skipped.
+    /// TS: `ChatRecord.sideChats` in `src/core/contracts/chat.ts:111-162`.
+    pub fn side_chats(&self) -> Vec<SideChatThread> {
+        let Some(threads) = self.0.get("sideChats").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        threads
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect()
+    }
+    /// Replace the persisted side-question threads. An empty list removes
+    /// the key (TS `updateSideChats` deletes `sideChats` when empty);
+    /// a non-empty list inserts at the key's existing position, or appends
+    /// as a new last key when absent — the TS assignment order.
+    pub fn set_side_chats(&mut self, threads: Vec<SideChatThread>) {
+        if threads.is_empty() {
+            self.0.shift_remove("sideChats");
+        } else {
+            let value = serde_json::to_value(&threads).unwrap_or(Value::Null);
+            self.0.insert("sideChats".into(), value);
+        }
+    }
+}
+
+/// Where a side thread sits in the transcript. TS: `SideChatAnchor` in
+/// `src/core/contracts/chat.ts:111-121`. Field order is the TS writer's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideChatAnchor {
+    /// The native assistant message carrying the prose.
+    pub message_id: String,
+    /// projectView's text-part identity (`<messageId>-t<n>`).
+    pub part_id: String,
+    /// 0-based block index inside that part's rendered markdown.
+    pub block_index: i64,
+    /// The block's markdown source when the thread was opened.
+    pub block_text: String,
+    /// Fields this build does not know yet; preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One message in a side thread. TS: `SideChatMessage` in
+/// `src/core/contracts/chat.ts:125-148`. Optional fields are omitted on
+/// the wire when absent (`undefined` in TS), never written as `null`.
+/// Field order is the TS writers': the user question is
+/// `{id, role, text, quotes?, at}` (`newSideQuestion`,
+/// `src/core/side-chat.ts:314-316`) with `quoteCitations` assigned
+/// after it (`src/server/side-chat.ts:170`); the settled assistant is
+/// `{id, role, text, at, model, requestId, stopped?|error?}`
+/// (`src/server/side-chat.ts:203-207`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideChatMessage {
+    pub id: String,
+    /// `"user"` or `"assistant"` (kept as the wire string).
+    pub role: String,
+    /// The learner's question, or the side answer (markdown).
+    pub text: String,
+    /// User only: the passages the learner attached to this question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quotes: Option<Vec<String>>,
+    /// ISO time the message was saved.
+    pub at: String,
+    /// Matching canonical Tutor quote links, one per quote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_citations: Option<Vec<String>>,
+    /// Assistant only: provider-qualified model ("provider:id").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Idempotency identity of the ask/retry producing this reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Assistant only: the learner stopped the answer; `text` is partial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<bool>,
+    /// Delivery snapshot only: this reply was still generating at capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<bool>,
+    /// Assistant only: the call failed; `text` is whatever arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Fields this build does not know yet; preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One side thread per explanation and associated question.
+/// TS: `SideChatThread` in `src/core/contracts/chat.ts:152-162`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SideChatThread {
+    pub id: String,
+    pub anchor: SideChatAnchor,
+    /// Saved open/closed state for this thread.
+    pub open: bool,
+    pub created_at: String,
+    pub messages: Vec<SideChatMessage>,
+    /// Compatibility snapshot retained when reading records that use a
+    /// one-shot context cutoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_snapshot: Option<Vec<SideChatMessage>>,
+    /// Fields this build does not know yet; preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Persisted token accounting for one model call.

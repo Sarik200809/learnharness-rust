@@ -21,6 +21,8 @@ pub mod plugin_questions;
 pub mod question;
 pub mod question_layout;
 pub mod settings;
+pub mod session_markdown;
+pub mod side_chat;
 pub mod submission_images;
 pub mod tex_commands;
 pub mod themes;

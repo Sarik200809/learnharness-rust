@@ -7,7 +7,8 @@ use std::sync::{Mutex, PoisonError};
 
 use base64::Engine as _;
 use lh_core::chat::{
-    ChatRecord, ExtractionRunUsage, ImageSnapshot, TurnUsage, CURRENT_CHAT_VERSION,
+    ChatRecord, ExtractionRunUsage, ImageSnapshot, SideChatThread, TurnUsage,
+    CURRENT_CHAT_VERSION,
 };
 use serde_json::Value;
 use sha2::Digest as _;
@@ -257,6 +258,36 @@ impl ChatStore {
         }
         self.save(&record)?;
         Ok(true)
+    }
+
+    /// Read-modify-write the record's side-question threads in one
+    /// synchronous pass, so a concurrent turn's save (which re-reads
+    /// the record) never loses a thread and a thread write never
+    /// loses messages. TS: `updateSideChats` (`src/store/chats.ts:236-244`).
+    ///
+    /// Returns the updated threads (`Some`), or `None` when the chat
+    /// is gone (a side answer finishing after session deletion) — then
+    /// nothing is written. An empty result removes the `sideChats`
+    /// key. `updatedAt` is not bumped, as in TS (`save()` only stamps
+    /// the version). The read-modify-write runs under the process-wide
+    /// write lock, mirroring [`Self::append_turn_usage`].
+    ///
+    /// Errors: [`StoreError::InvalidChatId`] for a malformed id,
+    /// [`StoreError::Serialize`]/[`StoreError::Io`] when the write fails.
+    pub fn update_side_chats(
+        &self,
+        id: &str,
+        update: impl FnOnce(Vec<SideChatThread>) -> Vec<SideChatThread>,
+    ) -> Result<Option<Vec<SideChatThread>>, StoreError> {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        self.file(id)?;
+        let Some(mut record) = self.read(id) else {
+            return Ok(None);
+        };
+        let next = update(record.side_chats());
+        record.set_side_chats(next.clone());
+        self.save(&record)?;
+        Ok(Some(next))
     }
 
     /// Store one learner-image snapshot by content identity.

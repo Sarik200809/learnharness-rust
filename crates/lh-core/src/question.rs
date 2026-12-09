@@ -229,32 +229,37 @@ fn display_correct_answer(v: &Value) -> Option<CorrectAnswer> {
     }
 }
 
-fn quiz_parses(input: &Value) -> bool {
+/// The cleaned display parse of a question call. TS: the `QuizToolInput`
+/// / `AskToolInput` / `ExplainToolInput` values `parseQuestionInput`
+/// returns (`src/core/tool-parts.ts:80-133`) — only the fields the
+/// side-chat lesson document reads are retained: the converted question
+/// text, the cleaned options, and the healed `multiSelect` verdict
+/// (an encoded `"true"` reads as `true`, exactly as the dock sees it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedQuestion {
+    pub question: String,
+    pub options: Vec<ParsedOption>,
+    pub multi_select: bool,
+}
+
+fn quiz_parsed(input: &Value) -> Option<ParsedQuestion> {
     // quizDisplayInputSchema: quizInputBase + optional string `type`.
     let healed = healed(input, &["options"], &["multiSelect"]);
-    let Some(obj) = healed.as_object() else {
-        return false;
-    };
-    if required_string(obj, "question").is_none()
-        || required_string(obj, "explanation").is_none()
+    let obj = healed.as_object()?;
+    let question = required_string(obj, "question")?;
+    if required_string(obj, "explanation").is_none()
         || optional_string(obj, "details").is_none()
         || optional_string(obj, "type").is_none()
     {
-        return false;
+        return None;
     }
-    let Some(multi_select) = optional_bool(obj, "multiSelect") else {
-        return false;
-    };
-    let Some(options) = obj.get("options").and_then(|v| display_options(v, false)) else {
-        return false;
-    };
-    let Some(ca) = obj.get("correctAnswer").and_then(display_correct_answer) else {
-        return false;
-    };
+    let multi_select = optional_bool(obj, "multiSelect")?;
+    let options = display_options(obj.get("options")?, false)?;
+    let ca = display_correct_answer(obj.get("correctAnswer")?)?;
     // quizInputProblems: option sanity + gradeable correctAnswer.
     let (keys, problems) = option_keys(&options);
     if problems {
-        return false;
+        return None;
     }
     let entries = coerce_correct_answer(&ca, &keys);
     let mut unique: Vec<&String> = Vec::new();
@@ -264,54 +269,74 @@ fn quiz_parses(input: &Value) -> bool {
         }
     }
     if unique.is_empty() || unique.iter().any(|e| e.is_empty()) {
-        return false; // "correctAnswer is required"
+        return None; // "correctAnswer is required"
     }
     if unique.iter().any(|e| !keys.contains(*e)) {
-        return false;
+        return None;
     }
     if unique.len() > 1 && !multi_select {
-        return false;
+        return None;
     }
-    true
+    Some(ParsedQuestion {
+        question,
+        options,
+        multi_select,
+    })
 }
 
-fn ask_parses(input: &Value) -> bool {
+fn ask_parsed(input: &Value) -> Option<ParsedQuestion> {
     // askInputSchema + askOptionProblems on `options ?? []`.
     let healed = healed(input, &["options"], &["multiSelect"]);
-    let Some(obj) = healed.as_object() else {
-        return false;
-    };
-    if required_string(obj, "question").is_none() || optional_string(obj, "details").is_none() {
-        return false;
-    }
-    if optional_bool(obj, "multiSelect").is_none() {
-        return false;
-    }
+    let obj = healed.as_object()?;
+    let question = required_string(obj, "question")?;
+    let _ = optional_string(obj, "details")?;
+    let multi_select = optional_bool(obj, "multiSelect")?;
     let options = match obj.get("options") {
         None => Vec::new(),
-        Some(v) => match display_options(v, true) {
-            Some(o) => o,
-            None => return false,
-        },
+        Some(v) => display_options(v, true)?,
     };
-    !option_keys(&options).1
+    if option_keys(&options).1 {
+        return None;
+    }
+    Some(ParsedQuestion {
+        question,
+        options,
+        multi_select,
+    })
 }
 
-fn explain_parses(input: &Value) -> bool {
+fn explain_parsed(input: &Value) -> Option<ParsedQuestion> {
     // explainDisplayInputSchema + explainInputProblems (trimmed
     // correctAnswer non-empty). No healable fields in this schema.
-    let Some(obj) = input.as_object() else {
-        return false;
-    };
-    if required_string(obj, "question").is_none()
-        || optional_string(obj, "details").is_none()
-        || optional_string(obj, "type").is_none()
-    {
-        return false;
+    let obj = input.as_object()?;
+    let question = required_string(obj, "question")?;
+    if optional_string(obj, "details").is_none() || optional_string(obj, "type").is_none() {
+        return None;
     }
-    match required_string(obj, "correctAnswer") {
-        Some(ca) => !ca.trim().is_empty(),
-        None => false,
+    let ca = required_string(obj, "correctAnswer")?;
+    if ca.trim().is_empty() {
+        return None;
+    }
+    Some(ParsedQuestion {
+        question,
+        options: Vec::new(),
+        multi_select: false,
+    })
+}
+
+/// The full display parse of TS `parseQuestionInput`
+/// (`src/core/tool-parts.ts:126-133`): `Some` iff the TS parse returns a
+/// value, carrying the cleaned fields the lesson document and the
+/// answered-letter fold read. The native scans keep the raw recorded
+/// arguments (`QuestionCall.input`), exactly as TS does. A
+/// missing/non-object input never parses.
+pub fn parse_question_input_full(tool: &str, input: Option<&Value>) -> Option<ParsedQuestion> {
+    let input = input?;
+    match tool {
+        "quiz" | "probe" => quiz_parsed(input),
+        "explain" | "recall" => explain_parsed(input),
+        "ask_user_question" => ask_parsed(input),
+        _ => None,
     }
 }
 
@@ -321,12 +346,183 @@ fn explain_parses(input: &Value) -> bool {
 /// keep the raw recorded arguments (`QuestionCall.input`), exactly as TS
 /// does. A missing/non-object input never parses.
 pub fn parse_question_input(tool: &str, input: Option<&Value>) -> bool {
-    let Some(input) = input else { return false };
+    parse_question_input_full(tool, input).is_some()
+}
+
+// ─── display options: deterministic shuffle + letters ─────────────────────
+//
+// TS: `normalizeOptions` / `seededRandom` / `shuffleOptions` /
+// `questionDisplayOptions` / `optionLetterAt` / `displayedOptionLetter`
+// in `src/core/question-core.ts:565-658`, and `toolQuestionKind` in
+// `src/core/pending.ts:64-66`. The shuffle is bit-exact: mulberry32 over
+// an FNV-1a hash of the toolCallId's UTF-16 units (the golden-record
+// order pinned in `lh-agent`'s options tests reproduces here).
+
+/// TS: `toolQuestionKind` (`src/core/pending.ts:64-66`): the probe-phase
+/// names fold onto their teach kinds; anything else reads as `"ask"`.
+pub fn tool_question_kind(tool: &str) -> &'static str {
     match tool {
-        "quiz" | "probe" => quiz_parses(input),
-        "explain" | "recall" => explain_parses(input),
-        "ask_user_question" => ask_parses(input),
-        _ => false,
+        "quiz" | "probe" => "quiz",
+        "explain" | "recall" => "explain",
+        _ => "ask",
+    }
+}
+
+/// One option in display order, value resolved. TS: `QuizOption` as
+/// `normalizeWithPositions` returns it (`question-core.ts:578-592`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayOption {
+    pub label: String,
+    pub value: String,
+    pub description: Option<String>,
+}
+
+/// Display options plus, when lettered, the letter → authored-position
+/// map. TS: the `questionDisplayOptions` return (`question-core.ts:638-648`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionDisplay {
+    pub options: Vec<DisplayOption>,
+    /// `(letter, authored 1-based position)` pairs, in display order.
+    pub option_order: Option<Vec<(char, usize)>>,
+}
+
+const OPTION_LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/// mulberry32 seeded by a string — deterministic shuffle for
+/// hydration-safe rendering. TS: `seededRandom` (`question-core.ts:600-614`):
+/// FNV-1a over the seed's UTF-16 code units, then mulberry32 steps in
+/// wrapping u32 arithmetic (`Math.imul` semantics).
+pub fn seeded_random(seed: &str) -> impl FnMut() -> f64 {
+    let mut h: u32 = 2_166_136_261;
+    for unit in seed.encode_utf16() {
+        h ^= unit as u32;
+        h = h.wrapping_mul(16_777_619);
+    }
+    let mut a = h;
+    move || {
+        a = a.wrapping_add(0x6d2b_79f5);
+        let mut t = (a ^ (a >> 15)).wrapping_mul(1 | a);
+        t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t;
+        (t ^ (t >> 14)) as f64 / 4_294_967_296.0
+    }
+}
+
+/// Fisher–Yates over a copy. TS: `shuffleOptions` (`question-core.ts:622-632`).
+pub fn shuffle_options<T: Clone>(items: &[T], mut rand: impl FnMut() -> f64) -> Vec<T> {
+    let mut out = items.to_vec();
+    for i in (1..out.len()).rev() {
+        let j = (rand() * (i + 1) as f64).floor() as usize;
+        out.swap(i, j);
+    }
+    out
+}
+
+/// Authored options normalized for display, positions retained: labels
+/// trimmed (empty dropped), values resolved (`value?.trim() || label`),
+/// descriptions trimmed-or-absent. TS: `normalizeWithPositions`
+/// (`question-core.ts:569-593`) — except the duplicate-value `throw`
+/// becomes a drop of later duplicates (the display parse has already
+/// rejected duplicates before any lesson/dock consumer reaches here).
+fn normalize_with_positions(raw: &[ParsedOption]) -> Vec<(DisplayOption, usize)> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for (i, opt) in raw.iter().enumerate() {
+        let label = crate::content_reader::trim_js(&opt.label).to_string();
+        if label.is_empty() {
+            continue;
+        }
+        let value = opt
+            .value
+            .as_deref()
+            .map(crate::content_reader::trim_js)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&label)
+            .to_string();
+        if seen.contains(&value) {
+            continue;
+        }
+        seen.push(value.clone());
+        let description = opt
+            .description
+            .as_deref()
+            .map(crate::content_reader::trim_js)
+            .filter(|d| !d.is_empty())
+            .map(str::to_string);
+        out.push((
+            DisplayOption {
+                label,
+                value,
+                description,
+            },
+            i + 1,
+        ));
+    }
+    out
+}
+
+/// The authored options in display order. TS: `normalizeOptions`
+/// (`question-core.ts:565-567`).
+pub fn normalize_options(raw: &[ParsedOption]) -> Vec<DisplayOption> {
+    normalize_with_positions(raw)
+        .into_iter()
+        .map(|(option, _)| option)
+        .collect()
+}
+
+/// Shared by the pending dock and the open side-chat snapshot. Only
+/// quizzes shuffle; the shuffle seed and grading keys are unchanged.
+/// TS: `questionDisplayOptions` (`question-core.ts:638-648`).
+pub fn question_display_options(
+    raw: &[ParsedOption],
+    kind: &str,
+    multi: bool,
+    tool_call_id: &str,
+) -> QuestionDisplay {
+    let authored = normalize_with_positions(raw);
+    let displayed = if kind == "quiz" {
+        shuffle_options(&authored, seeded_random(tool_call_id))
+    } else {
+        authored
+    };
+    let options = displayed.iter().map(|(o, _)| o.clone()).collect();
+    if kind == "explain" || multi || displayed.is_empty() || displayed.len() > OPTION_LETTERS.len() {
+        return QuestionDisplay {
+            options,
+            option_order: None,
+        };
+    }
+    let option_order = OPTION_LETTERS
+        .chars()
+        .zip(displayed.iter().map(|(_, position)| *position))
+        .collect();
+    QuestionDisplay {
+        options,
+        option_order: Some(option_order),
+    }
+}
+
+/// TS: `optionLetterAt` (`question-core.ts:650-652`): the letter for a
+/// 1-based display index, `None` outside `1..=26`.
+pub fn option_letter_at(display_index: usize) -> Option<char> {
+    if display_index == 0 {
+        return None;
+    }
+    OPTION_LETTERS.chars().nth(display_index - 1)
+}
+
+/// Resolve a letter from a mapping. TS: `displayedOptionLetter`
+/// (`question-core.ts:655-658`): the letter exists only when the saved
+/// map carries it.
+pub fn displayed_option_letter(
+    order: Option<&[(char, usize)]>,
+    display_index: usize,
+) -> Option<char> {
+    let letter = option_letter_at(display_index)?;
+    let order = order?;
+    if order.iter().any(|(l, _)| *l == letter) {
+        Some(letter)
+    } else {
+        None
     }
 }
 

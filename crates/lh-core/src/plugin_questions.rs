@@ -771,7 +771,225 @@ pub fn read_plugin_problem_submission(value: &Value) -> Option<PluginProblemSubm
             return None;
         }
     }
-    Some(PluginProblemSubmission { images })
+    Some(PluginProblemSubmission {
+        problem_id: value["problemId"].as_str().unwrap_or_default().to_string(),
+        plugin_id: value["pluginId"].as_str().unwrap_or_default().to_string(),
+        type_id: value["typeId"].as_str().unwrap_or_default().to_string(),
+        contract_version: safe_nonneg_int(value.get("contractVersion")?).unwrap_or(0),
+        submission: value.get("submission").cloned().unwrap_or(Value::Null),
+        thinking: value["thinking"].as_str().unwrap_or_default().to_string(),
+        submitted_at: value["submittedAt"].as_str().unwrap_or_default().to_string(),
+        images,
+    })
+}
+
+/// A readable saved plugin-problem snapshot (the identity + input the
+/// side-chat lesson and session markdown read; schemas are retained
+/// unread). TS: `PluginProblemSnapshot` in
+/// `src/core/plugin-problems.ts:79-91`, read by
+/// `readPluginProblemSnapshot` (:162-196). The TS reader also
+/// re-validates the input against the plugin's prepared problem
+/// schema; that check is the documented structural approximation
+/// here (saved records carry inputs the TS writer already validated):
+/// the common practice fields (`statement`, `mode`, `modelSolution`,
+/// `payload`) must be present with their types.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginProblemSnapshot {
+    pub problem_id: String,
+    pub plugin_id: String,
+    pub type_id: String,
+    pub contract_version: u64,
+    pub label: String,
+    pub input: Value,
+}
+
+/// TS: `readPluginProblemSnapshot` in `src/core/plugin-problems.ts:162-196`
+/// (structural approximation — see the struct doc).
+pub fn read_plugin_problem_snapshot(value: &Value) -> Option<PluginProblemSnapshot> {
+    if !is_record(value) || safe_nonneg_int(value.get("protocolVersion")?) != Some(1) {
+        return None;
+    }
+    let problem_id = value.get("problemId")?.as_str()?;
+    if !text_value(Some(&json!(problem_id))) {
+        return None;
+    }
+    let plugin_id = value.get("pluginId")?.as_str()?;
+    if !plugin_id_ok(plugin_id) {
+        return None;
+    }
+    let type_id = value.get("typeId")?.as_str()?;
+    if !local_id(type_id) {
+        return None;
+    }
+    if !text_value(value.get("label")) {
+        return None;
+    }
+    if !version_ok(value.get("contractVersion")?) {
+        return None;
+    }
+    if !matches!(
+        value.get("requiresSubmissionRefinement"),
+        Some(Value::Bool(_))
+    ) || !matches!(value.get("requiresProcessing"), Some(Value::Bool(_)))
+    {
+        return None;
+    }
+    let schema_ok = |key: &str| {
+        matches!(
+            value.get(key),
+            Some(Value::Object(_)) | Some(Value::Bool(_))
+        )
+    };
+    if !schema_ok("problemSchema") || !schema_ok("submissionSchema") {
+        return None;
+    }
+    let input = value.get("input")?;
+    if !is_record(input) || !input.get("statement").is_some_and(Value::is_string) {
+        return None;
+    }
+    if !matches!(
+        input.get("mode").and_then(Value::as_str),
+        Some("recall" | "discrimination" | "composition")
+    ) || !input.get("modelSolution").is_some_and(Value::is_string)
+    {
+        return None;
+    }
+    if !own(input, "payload") {
+        return None;
+    }
+    if let Some(target) = input.get("target") {
+        if !target
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+        {
+            return None;
+        }
+    }
+    Some(PluginProblemSnapshot {
+        problem_id: problem_id.to_string(),
+        plugin_id: plugin_id.to_string(),
+        type_id: type_id.to_string(),
+        contract_version: safe_nonneg_int(&value["contractVersion"])?,
+        label: value["label"].as_str().unwrap_or_default().to_string(),
+        input: input.clone(),
+    })
+}
+
+/// Associate only the actual result batch belonging to this physical
+/// call occurrence. TS: `pluginProblemForCall`
+/// (`src/core/plugin-problems.ts:242-256`).
+pub fn plugin_problem_for_call(
+    messages: &[Value],
+    occurrence: &PluginQuestionOccurrence,
+) -> Option<PluginProblemSnapshot> {
+    let mi = messages.iter().position(|m| {
+        m.get("id").and_then(Value::as_str) == Some(occurrence.message_id.as_str())
+            && m.get("role").and_then(Value::as_str) == Some("assistant")
+    })?;
+    let owner = &messages[mi];
+    let content = owner.get("content")?.as_array()?;
+    let call = content.get(occurrence.content_index)?;
+    if call.get("type").and_then(Value::as_str) != Some("toolCall")
+        || call.get("id").and_then(Value::as_str) != Some(occurrence.tool_call_id.as_str())
+        || call.get("name").and_then(Value::as_str) != Some(occurrence.tool_name.as_str())
+    {
+        return None;
+    }
+    for result in &messages[mi + 1..] {
+        if result.get("role").and_then(Value::as_str) == Some("assistant") {
+            break;
+        }
+        if result.get("role").and_then(Value::as_str) == Some("toolResult")
+            && result.get("toolCallId").and_then(Value::as_str)
+                == Some(occurrence.tool_call_id.as_str())
+            && result.get("toolName").and_then(Value::as_str)
+                == Some(occurrence.tool_name.as_str())
+        {
+            if result.get("isError") == Some(&Value::Bool(true)) {
+                return None;
+            }
+            let snapshot = result
+                .get("details")
+                .and_then(|d| d.get("pluginProblem"))?;
+            return read_plugin_problem_snapshot(snapshot);
+        }
+    }
+    None
+}
+
+/// The saved snapshot for a problem id, if any call carries it.
+/// TS: `pluginProblemById` (`src/core/plugin-problems.ts:230-237`).
+pub fn plugin_problem_by_id(messages: &[Value], problem_id: &str) -> Option<PluginProblemSnapshot> {
+    for message in messages {
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(content) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for (content_index, call) in content.iter().enumerate() {
+            if call.get("type").and_then(Value::as_str) != Some("toolCall") {
+                continue;
+            }
+            let occurrence = PluginQuestionOccurrence {
+                message_id: message
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                content_index,
+                tool_call_id: call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                tool_name: call
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            if let Some(snapshot) = plugin_problem_for_call(messages, &occurrence) {
+                if snapshot.problem_id == problem_id {
+                    return Some(snapshot);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A readable plugin-question answer's learner-facing fields. TS:
+/// `PluginQuestionAnswer` in `src/core/plugin-questions.ts:104-116`,
+/// read by `readPluginQuestionAnswer` (:170-172); the opaque `answer`
+/// payload rides unread (renderers never print it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginQuestionAnswer {
+    pub answer: Value,
+    pub thinking: Option<String>,
+    pub reading_thinking: Option<String>,
+}
+
+/// TS: `readPluginQuestionAnswer` (`plugin-questions.ts:170-172`) over
+/// the B1-validated [`plugin_question_answer_reads`] verdict.
+pub fn read_plugin_question_answer(
+    value: &Value,
+    snapshot: Option<&PluginQuestionSnapshot>,
+) -> Option<PluginQuestionAnswer> {
+    if !plugin_question_answer_reads(value, snapshot) {
+        return None;
+    }
+    Some(PluginQuestionAnswer {
+        answer: value.get("answer").cloned().unwrap_or(Value::Null),
+        thinking: value
+            .get("thinking")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        reading_thinking: value
+            .get("readingThinking")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
 }
 
 /// Compact answer text is the sole text authority; labels identify

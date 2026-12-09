@@ -113,6 +113,14 @@ pub const RESEARCHER_PROMPT: &str = include_str!("../prompts/researcher/10-resea
 /// segment — the TS const is unconditional).
 pub const PDF_READER_PROMPT: &str = include_str!("../prompts/pdf-reader/10-pdf-reader.md");
 
+/// The side-chat model's base fragment, verbatim (not editable).
+/// parity: learnharness/src/agent/prompts/side-chat/00-base.md — spec 03 §5.1
+pub const SIDE_CHAT_BASE: &str = include_str!("../prompts/side-chat/00-base.md");
+
+/// The side-chat model's final brevity fragment, verbatim (not editable).
+/// parity: learnharness/src/agent/prompts/side-chat/90-style.md — spec 03 §5.1
+pub const SIDE_CHAT_STYLE: &str = include_str!("../prompts/side-chat/90-style.md");
+
 const BASE_PROMPT: &str = include_str!("../prompts/system-prompt.md");
 const PROBER_PROMPTS: &[(&str, &str)] = &[(
     "10-probe-doctrine.md",
@@ -403,6 +411,50 @@ pub fn system_prompt_with(
 /// Byte-identical to the TS switches-less composition.
 pub fn system_prompt(kind: AgentKind) -> String {
     system_prompt_with(kind, false, false, &HashMap::new(), None)
+}
+
+/// The shared appendix the side model composes, in order (keys are the
+/// override paths). parity: `SIDE_SHARED_FRAGMENTS` in
+/// learnharness/src/agent/side-chat.ts:37 — spec 03 §5.1
+const SIDE_SHARED_FRAGMENTS: [&str; 3] = [
+    "shared/10-voice.md",
+    "shared/15-accuracy.md",
+    "shared/40-formatting.md",
+];
+
+/// Compose the side model's system prompt, fresh per call: the fixed
+/// side base, then the curated shared appendix (voice, accuracy,
+/// formatting — honoring the learner's enabled overrides by the same
+/// key the other agents use), then the fixed side-only brevity
+/// fragment last. Neither side-specific fragment is editable; an
+/// enabled empty override contributes nothing and never falls back.
+/// parity: learnharness/src/agent/side-chat.ts:49-60
+/// (`composeSideChatInstructions`) — spec 03 §5.1
+pub fn compose_side_chat_instructions(
+    switches: &HashMap<String, bool>,
+    override_dir: Option<&Path>,
+) -> String {
+    let mut segments: Vec<String> = vec![SIDE_CHAT_BASE.to_string()];
+    for key in SIDE_SHARED_FRAGMENTS {
+        let overridden = if switches.get(key) == Some(&true) {
+            override_dir.and_then(|dir| read_prompt_override(dir, key))
+        } else {
+            None
+        };
+        let source = SHARED_PROMPTS
+            .iter()
+            .find(|(name, _)| format!("shared/{name}") == key)
+            .map(|(_, source)| *source)
+            .unwrap_or("");
+        segments.push(overridden.unwrap_or_else(|| source.to_string()));
+    }
+    segments.push(SIDE_CHAT_STYLE.to_string());
+    segments
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n---\n\n")
 }
 
 #[derive(Debug, Clone)]
@@ -1823,6 +1875,49 @@ mod tests {
             read_prompt_override(&dir, "teacher/20-teaching.md").as_deref(),
             Some("MY TEACHING OVERRIDE")
         );
+    }
+    // parity: learnharness/tests/side-chat.test.ts:316-343 — spec 03 §5.1
+    #[test]
+    fn side_chat_instructions_compose_base_shared_appendix_and_style_last() {
+        let prompt = compose_side_chat_instructions(&HashMap::new(), None);
+        assert!(prompt.contains("## Side questions"));
+        assert!(prompt.contains("OPEN question"));
+        assert!(prompt.contains("## Voice"));
+        assert!(prompt.contains("## Accuracy"));
+        assert!(prompt.contains("## Formatting"));
+        assert!(prompt.contains("normally one or two short sentences in plain prose"));
+        assert!(
+            prompt.rfind("## Side-answer brevity").unwrap()
+                > prompt.rfind("## Formatting").unwrap(),
+            "side-specific brevity wins over the shared appendix"
+        );
+        assert!(prompt.contains(
+            "Use the supplied context; don't claim to have inspected files or images that weren't provided"
+        ));
+        assert!(!prompt.contains("one to three"));
+        assert!(!prompt.contains("You have no tools"));
+        assert!(!prompt.contains("probe_done") && !prompt.contains("plan_init"));
+
+        // An enabled shared override lands, side brevity stays last.
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("prompts");
+        fs::create_dir_all(dir.join("shared")).unwrap();
+        fs::write(
+            dir.join("shared/10-voice.md"),
+            "OVERRIDE VOICE: a deliberately lengthy style.",
+        )
+        .unwrap();
+        let switches: HashMap<String, bool> =
+            [("shared/10-voice.md".to_string(), true)].into_iter().collect();
+        let prompt = compose_side_chat_instructions(&switches, Some(&dir));
+        assert!(prompt.contains("OVERRIDE VOICE"));
+        assert!(
+            prompt.rfind("## Side-answer brevity").unwrap()
+                > prompt.rfind("OVERRIDE VOICE").unwrap()
+        );
+        // Switch off (or no dir): the override never reads.
+        assert!(!compose_side_chat_instructions(&HashMap::new(), Some(&dir)).contains("OVERRIDE VOICE"));
+        assert!(!compose_side_chat_instructions(&switches, None).contains("OVERRIDE VOICE"));
     }
     #[test]
     fn mermaid_and_dag() {
