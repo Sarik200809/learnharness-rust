@@ -1928,6 +1928,54 @@ impl App {
         self.plugin_host().contributions(kind, reserved)
     }
 
+    /// The per-turn contributions snapshot with generation tokens
+    /// (the `requireActive` execution guard; P2b turn wiring).
+    pub(crate) fn plugin_turn_contributions(
+        &self,
+        kind: lh_agent::AgentKind,
+        reserved: &std::collections::HashSet<String>,
+    ) -> crate::plugin_host::PluginTurnContributions {
+        self.plugin_host().contributions_full(kind, reserved)
+    }
+
+    /// Answer the pending synthesized plugin question (TS
+    /// `plugin-question-answer` input, server/plugin-questions.ts):
+    /// validates against the saved answer schema, runs the type's
+    /// `gradeAnswer` when grading was frozen in at pose, appends the
+    /// `plugin-question` answer record, and continues the turn
+    /// unless a sibling question stays open.
+    pub async fn answer_plugin_question(
+        &self,
+        chat_id: &str,
+        tool_call_id: &str,
+        answer: Value,
+        thinking: Option<String>,
+        reading_thinking: Option<String>,
+    ) -> Result<(), AppError> {
+        crate::turn::answer_plugin_question(
+            self,
+            chat_id,
+            tool_call_id,
+            answer,
+            thinking,
+            reading_thinking,
+        )
+        .await
+    }
+
+    /// Dismiss the pending synthesized plugin question (TS
+    /// `dismiss-plugin-question` input): appends the
+    /// `plugin-question-cancelled` record with reason `dismissed`
+    /// (posed or unreadable-with-identity) and continues the turn
+    /// unless a sibling stays open.
+    pub async fn dismiss_plugin_question(
+        &self,
+        chat_id: &str,
+        tool_call_id: &str,
+    ) -> Result<(), AppError> {
+        crate::turn::dismiss_plugin_question(self, chat_id, tool_call_id).await
+    }
+
     /// The host-global worker registry (background-tool seam, P2);
     /// per-plugin registries live on the loaded packages
     /// (`plugin_worker_registry`).
@@ -4846,5 +4894,216 @@ impl App {
             "ok": true,
             "models": models.iter().map(h2_cp_model_value).collect::<Vec<_>>(),
         }))
+    }
+}
+
+// ─── themes catalog (themes service layer) ──────────────────────────────────
+
+/// A theme in the catalog: a preset (`builtin`) or an imported custom
+/// addressed by its slug id. TS `Theme` (`src/core/themes.ts:70-75`) —
+/// the `GET /api/themes` entries and the POST/DELETE single-theme bodies.
+/// parity: app/api/themes/route.ts:17-19,35; app/api/themes/[id]/route.ts:23.
+pub type ThemeInfo = lh_core::themes::Theme;
+
+/// A themes-route refusal. `Invalid` carries the TS 400 `{"error": …}`
+/// string, `NotFound` the DELETE 404; `Store` is a storage failure (the
+/// TS routes throw → 500). `status()`/`message()` are the lh-http mapping.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ThemeError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Store(String),
+}
+
+impl ThemeError {
+    /// HTTP status for the themes routes (TS `app/api/themes/**`).
+    pub fn status(&self) -> u16 {
+        match self {
+            ThemeError::Invalid(_) => 400,
+            ThemeError::NotFound(_) => 404,
+            ThemeError::Store(_) => 500,
+        }
+    }
+
+    /// The TS `{"error": …}` string.
+    pub fn message(&self) -> &str {
+        match self {
+            ThemeError::Invalid(m) | ThemeError::NotFound(m) | ThemeError::Store(m) => m,
+        }
+    }
+}
+
+/// The `<id>.json` file body: `{name, mode, colors}` only, colors in
+/// `THEME_COLOR_KEYS` order. TS store `writeTheme`
+/// (`src/store/themes.ts:51`) over `parseThemeFile`'s rebuilt colors
+/// (`src/core/themes.ts:98-103`); unknown input keys drop.
+fn themes_file_value(
+    name: &str,
+    mode: lh_core::themes::ThemeMode,
+    colors: &lh_core::themes::ThemeColors,
+) -> Value {
+    let mut color_map = serde_json::Map::new();
+    for key in lh_core::themes::THEME_COLOR_KEYS {
+        let v = match key {
+            "background" => &colors.background,
+            "surface" => &colors.surface,
+            "border" => &colors.border,
+            "text" => &colors.text,
+            "textMuted" => &colors.text_muted,
+            "accent" => &colors.accent,
+            "bold" => &colors.bold,
+            "italic" => &colors.italic,
+            "code" => &colors.code,
+            "error" => &colors.error,
+            "success" => &colors.success,
+            _ => &colors.warning,
+        };
+        color_map.insert(key.to_string(), Value::String(v.clone()));
+    }
+    let mut file = serde_json::Map::new();
+    file.insert("name".into(), Value::String(name.to_string()));
+    file.insert(
+        "mode".into(),
+        Value::String(
+            match mode {
+                lh_core::themes::ThemeMode::Dark => "dark",
+                lh_core::themes::ThemeMode::Light => "light",
+            }
+            .into(),
+        ),
+    );
+    file.insert("colors".into(), Value::Object(color_map));
+    Value::Object(file)
+}
+
+impl App {
+    fn themes_dir(&self) -> PathBuf {
+        self.inner.config.data_dir.join("themes")
+    }
+
+    /// TS `GET /api/themes` (app/api/themes/route.ts:17-19): the built-in
+    /// presets in grid order, then the imported customs sorted by id
+    /// (`ThemeStore::list` carries the store's sort).
+    pub fn list_themes(&self) -> Vec<ThemeInfo> {
+        let mut out = lh_core::themes::builtin_themes();
+        out.extend(lh_store::ThemeStore::new(&self.inner.config.data_dir).list());
+        out
+    }
+
+    /// TS `POST /api/themes` (app/api/themes/route.ts:21-36) minus the
+    /// JSON-body parse (the lh-http layer's `body must be JSON` 400):
+    /// validate via `parseThemeFile` (400 naming the first bad field,
+    /// nothing written), slug the name, suffix collisions `-2`, `-3`, …
+    /// (builtin ids are reserved, so a preset's name lands on
+    /// `<builtin>-2`), then write `<id>.json` atomically.
+    pub fn create_theme(&self, theme: &Value) -> Result<ThemeInfo, ThemeError> {
+        let (name, mode, colors) =
+            lh_core::themes::parse_theme_file(theme).map_err(ThemeError::Invalid)?;
+        let base = lh_core::themes::theme_id_from_name(&name);
+        let customs = lh_store::ThemeStore::new(&self.inner.config.data_dir).list();
+        let taken = |id: &str| {
+            lh_core::themes::is_builtin_theme_id(id) || customs.iter().any(|t| t.id == id)
+        };
+        let mut id = base.clone();
+        let mut n = 2u32;
+        while taken(&id) {
+            let suffix = format!("-{n}");
+            let stem: String = base
+                .chars()
+                .take(64usize.saturating_sub(suffix.len()))
+                .collect();
+            id = format!("{}{}", stem.trim_end_matches('-'), suffix);
+            n += 1;
+        }
+        if !lh_core::themes::is_theme_id(&id) {
+            return Err(ThemeError::Invalid(
+                "name must produce a valid theme id".into(),
+            ));
+        }
+        let path = self.themes_dir().join(format!("{id}.json"));
+        lh_store::write_json_atomic(&path, &themes_file_value(&name, mode, &colors), None)
+            .map_err(|e| ThemeError::Store(e.to_string()))?;
+        // TS `writeTheme` appends "\n" after the tab-pretty JSON
+        // (src/store/themes.ts:52; write_json_atomic writes no newline).
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .map_err(|e| ThemeError::Store(e.to_string()))?;
+            f.write_all(b"\n")
+                .map_err(|e| ThemeError::Store(e.to_string()))?;
+        }
+        Ok(ThemeInfo {
+            id,
+            name,
+            mode,
+            colors,
+            builtin: false,
+        })
+    }
+
+    /// TS `DELETE /api/themes/[id]` (app/api/themes/[id]/route.ts:13-23):
+    /// presets refuse 400, an unknown (or invalid-file) id 404s; the file
+    /// is removed and, when the theme was active, `appearance.theme`
+    /// falls back to `"default"` with every override kept (the settings
+    /// record round-trips through the sanitizing store on both sides —
+    /// TS `readSettings`/`writeSettings`, `src/store/settings.ts:112,131`).
+    pub fn delete_theme(&self, id: &str) -> Result<ThemeInfo, ThemeError> {
+        if lh_core::themes::is_builtin_theme_id(id) {
+            return Err(ThemeError::Invalid(format!("\"{id}\" is a built-in theme")));
+        }
+        let customs = lh_store::ThemeStore::new(&self.inner.config.data_dir).list();
+        let Some(theme) = customs.into_iter().find(|t| t.id == id) else {
+            return Err(ThemeError::NotFound(format!("unknown theme \"{id}\"")));
+        };
+        // TS store `deleteTheme` (src/store/themes.ts:55-59): rm force +
+        // leftover-temp sweep. Ids reaching here are valid slugs (the
+        // store list only yields those), so the join cannot escape.
+        let path = self.themes_dir().join(format!("{id}.json"));
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ThemeError::Store(e.to_string())),
+        }
+        if let Ok(entries) = std::fs::read_dir(self.themes_dir()) {
+            let prefix = format!("{id}.json.tmp-");
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let mut settings = self
+            .inner
+            .settings
+            .load()
+            .map_err(|e| ThemeError::Store(e.to_string()))?;
+        let active = settings
+            .0
+            .get("appearance")
+            .and_then(|a| a.get("theme"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if active.as_deref() == Some(id) {
+            if let Some(appearance) = settings
+                .0
+                .get_mut("appearance")
+                .and_then(Value::as_object_mut)
+            {
+                appearance.insert(
+                    "theme".into(),
+                    Value::String(lh_core::themes::DEFAULT_THEME_ID.into()),
+                );
+            }
+            self.inner
+                .settings
+                .save(&settings)
+                .map_err(|e| ThemeError::Store(e.to_string()))?;
+        }
+        Ok(theme)
     }
 }

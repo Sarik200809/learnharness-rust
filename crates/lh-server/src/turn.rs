@@ -18,6 +18,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use lh_agent::plugin_contributions::{
+    PluginToolContribution, QuestionVariant, SynthesizedProblemTool, SynthesizedQuestionTool,
+};
 use lh_agent::{AgentKind, ToolContext, ToolSettings};
 use lh_core::chat::{CallUsage, ChatKind, ChatRecord, TurnUsage};
 use lh_core::ids::{new_id, now_iso, now_ms, uuid_v4};
@@ -112,6 +115,7 @@ pub(crate) async fn send_message_with_images(
     // processed blocks; the locked section re-checks the captured
     // policy key before appending (step 12 stale seam).
     let peek = app.load_chat(chat_id)?;
+    assert_plugin_question_input_allowed(&peek)?;
     let spec = resolve_model(app, Some(&peek))?;
     let policy = submission_policy_for_spec(app, &spec);
     let prepared_images = prepare_submission_images(&images, &policy)?;
@@ -211,6 +215,7 @@ pub(crate) async fn answer_question_with_images(
     // rebuilds and inserts it post-gate exactly as before.
     {
         let peek = app.load_chat(chat_id)?;
+        assert_plugin_question_input_allowed(&peek)?;
         let peek_call = messages::unanswered_tool_calls(peek.messages())
             .into_iter()
             .find(|c| c.get("id").and_then(Value::as_str) == Some(tool_call_id));
@@ -289,6 +294,393 @@ pub(crate) async fn answer_question_with_images(
     Ok(())
 }
 
+// ─── plugin question answer / dismissal (P2b) ─────────────────────────────
+// parity: learnharness/src/server/plugin-questions.ts
+// (`preparePluginQuestionSubmission` :78-157, `preparePluginQuestionDismissal`
+// :189-200, `nativeResult` :35-41, cancellation texts :166-172) — the
+// TS `plugin-question-answer` / `dismiss-plugin-question` input events.
+// Rust binds by toolCallId (the direct-API precedent of
+// `answer_question`); the occurrence-exact input parse belongs to the
+// future lh-http input parser. Image channels are not carried yet.
+
+const ERR_PLUGIN_QUESTION_STALE: &str =
+    "This question is no longer pending. Sync the saved session before trying again.";
+const ERR_PLUGIN_QUESTION_CHANGED: &str =
+    "This question changed. Sync the saved session before trying again.";
+
+/// The raw saved annotation for one occurrence (`lhQuestions[index]`
+/// on its assistant message), for schema reads and the
+/// saved-contract equality check (`JSON.stringify(pending)` compare,
+/// plugin-questions.ts:148).
+fn raw_plugin_annotation(
+    record: &ChatRecord,
+    occurrence: &lh_core::plugin_questions::PluginQuestionOccurrence,
+) -> Option<Value> {
+    record.messages().iter().find_map(|m| {
+        if messages::id(m) != Some(&occurrence.message_id) {
+            return None;
+        }
+        m.pointer(&format!("/lhQuestions/{}", occurrence.content_index))
+            .cloned()
+    })
+}
+
+fn plugin_occurrence_value(
+    occurrence: &lh_core::plugin_questions::PluginQuestionOccurrence,
+) -> Value {
+    json!({
+        "messageId": occurrence.message_id,
+        "contentIndex": occurrence.content_index,
+        "toolCallId": occurrence.tool_call_id,
+        "toolName": occurrence.tool_name,
+    })
+}
+
+/// TS `nativeResult` (plugin-questions.ts:35-41): the toolResult
+/// carrying the plugin answer/cancellation envelope, with the
+/// occurrence stamped (the model-facing `lhQuestionOccurrence` is
+/// stripped by toLlmMessages).
+fn plugin_native_result(
+    occurrence: &lh_core::plugin_questions::PluginQuestionOccurrence,
+    details: Value,
+    text: String,
+) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("id".into(), json!(new_id("msg")));
+    m.insert("role".into(), json!("toolResult"));
+    m.insert("toolCallId".into(), json!(occurrence.tool_call_id));
+    m.insert("toolName".into(), json!(occurrence.tool_name));
+    m.insert(
+        "lhQuestionOccurrence".into(),
+        plugin_occurrence_value(occurrence),
+    );
+    m.insert("details".into(), details);
+    m.insert("content".into(), native_answer_content(&text, None));
+    m.insert("isError".into(), json!(false));
+    m.insert("timestamp".into(), json!(now_ms()));
+    Value::Object(m)
+}
+
+/// TS `cancellation` (plugin-questions.ts:166-172).
+fn plugin_cancellation_result(
+    occurrence: &lh_core::plugin_questions::PluginQuestionOccurrence,
+    question_id: Option<&str>,
+    reason: &str,
+) -> Value {
+    let mut details = serde_json::Map::new();
+    details.insert("kind".into(), json!("plugin-question-cancelled"));
+    if let Some(question_id) = question_id {
+        details.insert("questionId".into(), json!(question_id));
+    }
+    details.insert("occurrence".into(), plugin_occurrence_value(occurrence));
+    details.insert("reason".into(), json!(reason));
+    let text = match reason {
+        "dismissed" => "The learner dismissed this question without submitting an answer.",
+        "incompatible" => {
+            "The host cancelled this question because its plugin explicitly declared the saved contract incompatible."
+        }
+        _ => "The host cancelled this question because its saved host protocol is unreadable.",
+    };
+    plugin_native_result(occurrence, Value::Object(details), text.to_string())
+}
+
+/// Answer the pending synthesized question: validate the answer
+/// against the saved answer schema (+ the live `validateAnswer`
+/// refinement when the snapshot froze one in), run `gradeAnswer`
+/// when the pose froze grading in (protocol v2), then append the
+/// `plugin-question` answer record write-ahead and continue the
+/// turn unless a sibling question stays open. Placement of
+/// compaction gates: the TS gate projection for this input counts
+/// saved history + raw side cargo only (chat-handler.ts:415-429);
+/// this direct-API path (like the native answer sibling path) runs
+/// the grading under the chat lock and skips the gate projection —
+/// suggested deviation, see the batch report.
+pub(crate) async fn answer_plugin_question(
+    app: &App,
+    chat_id: &str,
+    tool_call_id: &str,
+    answer: Value,
+    thinking: Option<String>,
+    reading_thinking: Option<String>,
+) -> Result<(), AppError> {
+    if app.is_running(chat_id) {
+        return Err(AppError::Busy);
+    }
+    let host = app.plugin_host();
+    let peek = app.load_chat(chat_id)?;
+    let call = messages::plugin_question_calls_of(peek.messages())
+        .into_iter()
+        .find(|c| {
+            c.occurrence.tool_call_id == tool_call_id
+                && c.status == messages::PluginQuestionCallStatus::Answerable
+        })
+        .ok_or_else(|| AppError::Invalid(ERR_PLUGIN_QUESTION_STALE.to_string()))?;
+    let snapshot = call
+        .snapshot
+        .clone()
+        .expect("answerable carries a snapshot");
+    let occurrence = call.occurrence.clone();
+    let saved_annotation = raw_plugin_annotation(&peek, &occurrence)
+        .ok_or_else(|| AppError::Invalid(ERR_PLUGIN_QUESTION_STALE.to_string()))?;
+
+    // Resolution + authority (plugin-questions.ts:81-91): anything
+    // less than the exact live registration refuses as unavailable.
+    let (def, generation, token) = match host.resolve_question_type(
+        &snapshot.plugin_id,
+        &snapshot.type_id,
+        snapshot.contract_version,
+    ) {
+        crate::plugin_host::QuestionResolution::Available {
+            def,
+            generation,
+            token,
+        } => (def, generation, token),
+        _ => return Err(AppError::Invalid("Question unavailable".to_string())),
+    };
+    let requires_grading = snapshot.protocol_version == 2 && snapshot.requires_grading;
+    if requires_grading && def.grade_answer.is_none() {
+        return Err(AppError::Invalid("Question unavailable".to_string()));
+    }
+    let require_authority = |host: &crate::plugin_host::PluginHost| {
+        host.question_registration_current(
+            &snapshot.plugin_id,
+            &snapshot.type_id,
+            token,
+            generation,
+        )
+    };
+    if !require_authority(&host) {
+        return Err(AppError::Invalid("Question unavailable".to_string()));
+    }
+
+    // Thinking applicability (plugin-questions.ts:92-103).
+    let reading_applicable = snapshot.variant == "teach"
+        && snapshot.input.get("type").and_then(Value::as_str) == Some("check");
+    if thinking.is_some() && !snapshot.show_thinking {
+        return Err(AppError::Invalid(
+            "Thinking is not applicable to this question".to_string(),
+        ));
+    }
+    if reading_thinking.is_some() && !reading_applicable {
+        return Err(AppError::Invalid(
+            "Reading thinking is not applicable to this question".to_string(),
+        ));
+    }
+
+    // Answer validation (plugin-questions.ts:104-105 +
+    // validatePluginQuestionAnswer, core/plugin-questions.ts:409-420).
+    let mut problems: Vec<String> = Vec::new();
+    let answer_schema = saved_annotation.get("answerSchema").cloned();
+    let schema_ok = match &answer_schema {
+        // The saved schema was prepared at pose time; validate
+        // against it verbatim.
+        Some(schema) => lh_core::plugin_questions::validate_against_schema(schema, &answer).is_ok(),
+        None => false,
+    };
+    if !schema_ok {
+        problems.push("Answer does not satisfy the saved answer contract.".to_string());
+    } else if snapshot.requires_answer_refinement {
+        match &def.validate_answer {
+            None => problems.push(
+                "The required question validation implementation is unavailable.".to_string(),
+            ),
+            Some(hook) => {
+                let context = json!({
+                    "chatId": chat_id,
+                    "questionId": snapshot.question_id,
+                    "variant": snapshot.variant,
+                    "contractVersion": snapshot.contract_version,
+                    "input": snapshot.input,
+                    "answer": answer,
+                });
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(&context))) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(problem)) => problems.push(problem),
+                    Err(_) => problems.push("Plugin question validation failed.".to_string()),
+                }
+            }
+        }
+    }
+    if !problems.is_empty() {
+        return Err(AppError::Invalid(problems.join("\n")));
+    }
+    if !require_authority(&host) {
+        return Err(AppError::Invalid("Question unavailable".to_string()));
+    }
+
+    // Grading (plugin-questions.ts:122-144): runs to completion
+    // under the reply's ownership; a grader throw records
+    // `{error}` (the message, or the generic text for non-Error
+    // throws — Rust hooks fail only with String messages). The TS
+    // context carries the combined AbortSignal; the Rust hook
+    // receives the JSON context without it (P2a hook shape).
+    let grading: Option<Value> = if requires_grading {
+        let hook = def.grade_answer.clone().expect("checked above");
+        let context = json!({
+            "chatId": chat_id,
+            "questionId": snapshot.question_id,
+            "variant": snapshot.variant,
+            "contractVersion": snapshot.contract_version,
+            "input": snapshot.input,
+            "answer": answer,
+        });
+        let outcome = hook(&context).await;
+        if !require_authority(&host) {
+            return Err(AppError::Invalid("Question unavailable".to_string()));
+        }
+        Some(match outcome {
+            Ok(result) => json!({ "result": result }),
+            Err(error) => json!({ "error": error }),
+        })
+    } else {
+        None
+    };
+
+    // finish (plugin-questions.ts:145-155): re-verify the pending
+    // snapshot is byte-identical under the lock, then append.
+    let lock = app.chat_lock(chat_id);
+    let _g = lock.lock().await;
+    if app.is_running(chat_id) {
+        return Err(AppError::Busy);
+    }
+    let mut record = app.load_chat(chat_id)?;
+    let current = messages::plugin_question_calls_of(record.messages())
+        .into_iter()
+        .find(|c| {
+            c.occurrence.tool_call_id == tool_call_id
+                && c.status == messages::PluginQuestionCallStatus::Answerable
+        })
+        .ok_or_else(|| AppError::Invalid(ERR_PLUGIN_QUESTION_STALE.to_string()))?;
+    let current_annotation = raw_plugin_annotation(&record, &current.occurrence)
+        .ok_or_else(|| AppError::Invalid(ERR_PLUGIN_QUESTION_STALE.to_string()))?;
+    if current_annotation != saved_annotation {
+        return Err(AppError::Invalid(ERR_PLUGIN_QUESTION_CHANGED.to_string()));
+    }
+    if !require_authority(&host) {
+        return Err(AppError::Invalid("Question unavailable".to_string()));
+    }
+    // Accepted envelope (plugin-questions.ts:107-117), key order as TS.
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("kind".into(), json!("plugin-question"));
+    envelope.insert("questionId".into(), json!(snapshot.question_id));
+    envelope.insert("pluginId".into(), json!(snapshot.plugin_id));
+    envelope.insert("typeId".into(), json!(snapshot.type_id));
+    envelope.insert("contractVersion".into(), json!(snapshot.contract_version));
+    envelope.insert("answer".into(), answer);
+    if snapshot.show_thinking {
+        envelope.insert("thinking".into(), json!(thinking.unwrap_or_default()));
+    }
+    if reading_applicable {
+        envelope.insert(
+            "readingThinking".into(),
+            json!(reading_thinking.unwrap_or_default()),
+        );
+    }
+    if let Some(grading) = grading {
+        envelope.insert("grading".into(), grading);
+    }
+    envelope.insert("answeredAt".into(), json!(now_iso()));
+    let envelope = Value::Object(envelope);
+    let text = envelope.to_string();
+    let result = plugin_native_result(&occurrence, envelope, text);
+    record.messages_mut().push(result);
+    record.touch(now_iso());
+    save(app, &record)?;
+    app.emit(AppEvent::Updated {
+        chat_id: chat_id.to_string(),
+    });
+    // Parallel-question gate (chat-handler.ts:565-574): siblings
+    // defer the wake.
+    if crate::side_chat::has_unresolved_question(record.messages()) {
+        return Ok(());
+    }
+    claim(app, chat_id)?;
+    if let Err(e) = resolve_model(app, Some(&record)) {
+        release(app, chat_id, None);
+        return Err(e);
+    }
+    spawn_turn(
+        app.clone(),
+        chat_id.to_string(),
+        TurnInput::Continue { retry: false },
+    );
+    Ok(())
+}
+
+/// Dismiss the pending synthesized question (TS
+/// `preparePluginQuestionDismissal`, plugin-questions.ts:189-200):
+/// a posed question or an unreadable one with a recoverable identity
+/// cancels with reason `dismissed`; the turn continues unless a
+/// sibling stays open.
+pub(crate) async fn dismiss_plugin_question(
+    app: &App,
+    chat_id: &str,
+    tool_call_id: &str,
+) -> Result<(), AppError> {
+    let find_target = |messages: &[Value]| -> Option<(
+        lh_core::plugin_questions::PluginQuestionOccurrence,
+        Option<String>,
+    )> {
+        let calls = messages::plugin_question_calls_of(messages);
+        for c in &calls {
+            if c.occurrence.tool_call_id != tool_call_id {
+                continue;
+            }
+            match c.status {
+                messages::PluginQuestionCallStatus::Answerable => {
+                    let question_id = c.snapshot.as_ref().map(|s| s.question_id.clone());
+                    return Some((c.occurrence.clone(), question_id));
+                }
+                messages::PluginQuestionCallStatus::Unreadable => {
+                    let question_id = match &c.annotation {
+                        lh_core::plugin_questions::PluginQuestionAnnotationRead::Unreadable {
+                            identity,
+                        } => identity.as_ref().map(|i| i.question_id.clone()),
+                        _ => None,
+                    };
+                    return Some((c.occurrence.clone(), question_id));
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    {
+        let peek = app.load_chat(chat_id)?;
+        find_target(peek.messages())
+            .ok_or_else(|| AppError::Invalid(ERR_PLUGIN_QUESTION_STALE.to_string()))?;
+    }
+    let lock = app.chat_lock(chat_id);
+    let _g = lock.lock().await;
+    if app.is_running(chat_id) {
+        return Err(AppError::Busy);
+    }
+    let mut record = app.load_chat(chat_id)?;
+    let (occurrence, question_id) = find_target(record.messages())
+        .ok_or_else(|| AppError::Invalid(ERR_PLUGIN_QUESTION_STALE.to_string()))?;
+    let result = plugin_cancellation_result(&occurrence, question_id.as_deref(), "dismissed");
+    record.messages_mut().push(result);
+    record.touch(now_iso());
+    save(app, &record)?;
+    app.emit(AppEvent::Updated {
+        chat_id: chat_id.to_string(),
+    });
+    if crate::side_chat::has_unresolved_question(record.messages()) {
+        return Ok(());
+    }
+    claim(app, chat_id)?;
+    if let Err(e) = resolve_model(app, Some(&record)) {
+        release(app, chat_id, None);
+        return Err(e);
+    }
+    spawn_turn(
+        app.clone(),
+        chat_id.to_string(),
+        TurnInput::Continue { retry: false },
+    );
+    Ok(())
+}
+
 pub(crate) async fn retry(app: &App, chat_id: &str) -> Result<(), AppError> {
     // Admission prelude (TS steps 5-8): peek-load → model refusal →
     // COMPACTION GATE before claim. Projection: saved minus the
@@ -296,6 +688,7 @@ pub(crate) async fn retry(app: &App, chat_id: &str) -> Result<(), AppError> {
     // model context (trailing `stopReason==="error"` assistants pop;
     // they stay on disk either way).
     let peek = app.load_chat(chat_id)?;
+    assert_plugin_question_input_allowed(&peek)?;
     resolve_model(app, Some(&peek))?;
     let before_compaction = peek.messages().to_vec();
     let mut projected = peek.messages().to_vec();
@@ -490,6 +883,29 @@ fn plan_blocks_for(
         },
         "timestamp": now_ms(),
     })]
+}
+
+/// TS `assertPluginQuestionInputAllowed` (`input-events.ts:186-192`):
+/// every non-plugin-answer/dismiss input refuses while a plugin
+/// question is answerable or unreadable-pending. Native inputs (text,
+/// native answer, retry) route here at their peek phase.
+fn assert_plugin_question_input_allowed(record: &ChatRecord) -> Result<(), AppError> {
+    let blocked = messages::plugin_question_calls_of(record.messages())
+        .iter()
+        .any(|c| {
+            matches!(
+                c.status,
+                messages::PluginQuestionCallStatus::Answerable
+                    | messages::PluginQuestionCallStatus::Unreadable
+            )
+        });
+    if blocked {
+        Err(AppError::Invalid(
+            "Answer or dismiss the pending plugin question first".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 fn dismiss_open_questions(record: &mut ChatRecord) {
@@ -945,10 +1361,85 @@ pub(crate) fn custom_effective_key(app: &App) -> Option<String> {
 
 // ─── the run ──────────────────────────────────────────────────────────────
 
+/// One successful synthesized-question pose this run: the descriptor
+/// plus the accepted input and the minted question id. Settlement
+/// stamps it onto the assistant message as the `lhQuestions`
+/// annotation (TS `PluginQuestionLedger.decorate`, agent/
+/// plugin-question-tools.ts:102-125, applied at settle via
+/// ui-stream.ts:238).
+struct PluginPose {
+    question_id: String,
+    input: Value,
+}
+
+/// TS `CONVERSATION_TOOL_NAMES` (`teacher-agent.ts:69-72`): the
+/// reserved builtins = QUESTION_TOOLS (pending.ts:53-59) +
+/// TOGGLEABLE_TOOLS (pending.ts:87) + probe_done/read/ls/find/grep/
+/// plan_init/list_sessions/list_propositions/problem/conclude/
+/// send_to_user. Actual static decls for the kind join these at
+/// snapshot time (teacher-agent.ts:344).
+const RESERVED_CONVERSATION_TOOL_NAMES: &[&str] = &[
+    "quiz",
+    "probe",
+    "ask_user_question",
+    "explain",
+    "recall",
+    "research",
+    "demo",
+    "visual",
+    "pdf",
+    "probe_done",
+    "read",
+    "ls",
+    "find",
+    "grep",
+    "plan_init",
+    "list_sessions",
+    "list_propositions",
+    "problem",
+    "conclude",
+    "send_to_user",
+];
+
+/// TS `questionResult` text (tool-execute.ts:227): the synthesized
+/// question pose acknowledgment (details `{}`, terminate).
+const PLUGIN_QUESTION_POSE_TEXT: &str =
+    "Question posed — the turn ends here; the learner's graded answer arrives as this call's result.";
+/// TS `problemResult` text (tool-execute.ts:245).
+const PLUGIN_PROBLEM_POSE_TEXT: &str =
+    "Problem posed — the turn ends here; the learner's thinking traces and answer commits arrive as labeled messages.";
+
+/// TS `invalidInputResult` (tool-execute.ts:117-131): the shared
+/// authoring-failure shape (mirrors lh-agent's private `invalid`).
+fn plugin_invalid(name: &str, problems: Vec<String>) -> ToolResult {
+    ToolResult::error(
+        format!(
+            "Invalid tool input for tool \"{name}\":\n{}",
+            problems
+                .iter()
+                .map(|p| format!("- {p}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        json!({"tool": name, "problems": problems}),
+    )
+}
+
 struct TurnHandler {
     app: App,
     chat_id: String,
     kind: AgentKind,
+    /// Generic plugin tools admitted for this run (snapshot-wrapped
+    /// executors from the host).
+    plugin_tools: HashMap<String, PluginToolContribution>,
+    /// Synthesized question tools admitted for this run, by tool name.
+    synth_questions: HashMap<String, SynthesizedQuestionTool>,
+    /// Synthesized problem tools admitted for this run (practice).
+    synth_problems: HashMap<String, SynthesizedProblemTool>,
+    /// Tool name → (plugin_id, activation generation) snapshot tokens.
+    generations: HashMap<String, (String, u64)>,
+    /// Successful synthesized poses this run, by toolCallId.
+    plugin_poses: Mutex<HashMap<String, PluginPose>>,
     /// Bound run model (TS `createReadTool(model)`, read.ts:119,135):
     /// the read-image intercept derives its submission policy (vision
     /// support + resize envelope) from this exact spec.
@@ -977,6 +1468,206 @@ struct TurnHandler {
     /// The claim-registered turn log: `on_event` records here FIRST
     /// (TS `send`, ui-stream.ts:169-194), before view filtering.
     turn_log: Option<Arc<crate::turnlog::TurnLog>>,
+}
+
+impl TurnHandler {
+    /// TS `requireActive` (plugin-host.ts:647,674,685): the plugin's
+    /// currently loaded generation must still equal the snapshot's.
+    /// Refusal is the exact 409-shaped text as an error tool result
+    /// (TS throws `PluginHostError(409, ...)`; Pi surfaces the
+    /// message as the tool error).
+    fn require_plugin_active(&self, tool_name: &str) -> Option<ToolResult> {
+        let (plugin_id, generation) = self.generations.get(tool_name)?;
+        if self
+            .app
+            .plugin_host()
+            .generation_current(plugin_id, *generation)
+        {
+            None
+        } else {
+            Some(ToolResult::error(
+                format!("Plugin {plugin_id} is disabled or unavailable"),
+                Value::Null,
+            ))
+        }
+    }
+
+    /// Synthesized question pose. TS: the ledger tool execute
+    /// (`plugin-question-tools.ts:54-69`): requireActive → input
+    /// contract + `validateQuestion` refinement → teach nodeId law →
+    /// record the pose → acknowledgment (`questionResult` with
+    /// details `{}`). The snapshot annotation itself is stamped at
+    /// settlement (`decorate`, :102-125).
+    async fn execute_question_pose(&self, p: &ToolExecuteParams) -> ToolResult {
+        let desc = self.synth_questions[&p.tool_name].clone();
+        if let Some(error) = self.require_plugin_active(&p.tool_name) {
+            return error;
+        }
+        if lh_core::plugin_questions::validate_against_schema(&desc.decl.parameters, &p.args)
+            .is_err()
+        {
+            return plugin_invalid(
+                &p.tool_name,
+                vec!["Question does not satisfy its saved input contract.".to_string()],
+            );
+        }
+        if let Some(hook) = &desc.validate_question {
+            let context = json!({
+                "chatId": self.chat_id,
+                "variant": desc.variant.word(),
+                "contractVersion": desc.contract_version,
+                "input": p.args,
+            });
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(&context))) {
+                Ok(Ok(())) => {}
+                Ok(Err(problem)) => return plugin_invalid(&p.tool_name, vec![problem]),
+                Err(_) => {
+                    return plugin_invalid(
+                        &p.tool_name,
+                        vec!["Plugin question validation failed.".to_string()],
+                    )
+                }
+            }
+        }
+        if desc.variant == QuestionVariant::Teach {
+            let node_id = p.args.get("nodeId").and_then(Value::as_str).unwrap_or("");
+            let live = {
+                let ctx = self.ctx.lock().unwrap();
+                ctx.plan.as_ref().is_some_and(|tree| tree.has_node(node_id))
+            };
+            if !live {
+                return plugin_invalid(
+                    &p.tool_name,
+                    vec![
+                        "nodeId must identify a live node in this session's plan map.".to_string(),
+                    ],
+                );
+            }
+        }
+        if let Some(error) = self.require_plugin_active(&p.tool_name) {
+            return error;
+        }
+        self.plugin_poses.lock().unwrap().insert(
+            p.tool_call_id.clone(),
+            PluginPose {
+                question_id: uuid_v4(),
+                input: p.args.clone(),
+            },
+        );
+        self.posed.lock().unwrap().push(p.tool_call_id.clone());
+        self.ctx.lock().unwrap().question_posed = true;
+        let mut ack = ToolResult::text(PLUGIN_QUESTION_POSE_TEXT);
+        ack.details = json!({});
+        ack.terminate = Some(true);
+        ack
+    }
+
+    /// Synthesized problem pose (practice). TS:
+    /// `pluginProblemTools` execute (`plugin-problem-tools.ts:32-46`):
+    /// requireActive → `validatePluginProblemInput` (parameters
+    /// schema + `validateProblem`) → snapshot into
+    /// `details.pluginProblem` → practice gate admission. The
+    /// prepareArguments heal/target-resolve seam has no Rust
+    /// counterpart yet: targets validate as exact graph node ids
+    /// (name resolution deferred with that seam).
+    async fn execute_problem_pose(&self, p: &ToolExecuteParams) -> ToolResult {
+        let desc = self.synth_problems[&p.tool_name].clone();
+        if let Some(error) = self.require_plugin_active(&p.tool_name) {
+            return error;
+        }
+        if lh_core::plugin_questions::validate_against_schema(&desc.decl.parameters, &p.args)
+            .is_err()
+        {
+            return plugin_invalid(
+                &p.tool_name,
+                vec!["Problem does not satisfy its input contract.".to_string()],
+            );
+        }
+        if let Some(hook) = &desc.validate_problem {
+            let context = json!({
+                "chatId": self.chat_id,
+                "contractVersion": desc.contract_version,
+                "input": p.args,
+            });
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(&context))) {
+                Ok(Ok(())) => {}
+                Ok(Err(problem)) => return plugin_invalid(&p.tool_name, vec![problem]),
+                Err(_) => {
+                    return plugin_invalid(
+                        &p.tool_name,
+                        vec!["Problem validation failed.".to_string()],
+                    )
+                }
+            }
+        }
+        // Snapshot (plugin-problem-tools.ts:37-42) — built before the
+        // gate, exactly as TS positions requireActive after it.
+        let snapshot = {
+            let mut m = serde_json::Map::new();
+            m.insert("protocolVersion".into(), json!(1));
+            m.insert("problemId".into(), json!(uuid_v4()));
+            m.insert("pluginId".into(), json!(desc.plugin_id));
+            m.insert("typeId".into(), json!(desc.type_id));
+            m.insert("label".into(), json!(desc.decl.label));
+            m.insert("contractVersion".into(), json!(desc.contract_version));
+            m.insert("input".into(), p.args.clone());
+            m.insert("problemSchema".into(), desc.problem_schema.clone());
+            m.insert("submissionSchema".into(), desc.submission_schema.clone());
+            m.insert(
+                "requiresSubmissionRefinement".into(),
+                json!(desc.validate_submission.is_some()),
+            );
+            m.insert(
+                "requiresProcessing".into(),
+                json!(desc.process_submission.is_some()),
+            );
+            Value::Object(m)
+        };
+        if let Some(error) = self.require_plugin_active(&p.tool_name) {
+            return error;
+        }
+        // admitPracticeProblem (practice.ts:125-134): one active
+        // problem at a time; targets must be known proposition ids.
+        {
+            let ctx = self.ctx.lock().unwrap();
+            if ctx.active_problem {
+                return plugin_invalid(
+                    &p.tool_name,
+                    vec!["a problem is already active — call conclude on it before posing the next one".to_string()],
+                );
+            }
+        }
+        if let Some(targets) = p.args.get("target").and_then(Value::as_array) {
+            if !targets.is_empty() {
+                let known: HashSet<String> = self
+                    .app
+                    .inner
+                    .graph
+                    .read_nodes()
+                    .map(|nodes| nodes.into_iter().map(|n| n.id).collect())
+                    .unwrap_or_default();
+                let unknown: Vec<Value> = targets
+                    .iter()
+                    .filter(|t| !t.as_str().is_some_and(|s| known.contains(s)))
+                    .cloned()
+                    .collect();
+                if !unknown.is_empty() {
+                    return plugin_invalid(
+                        &p.tool_name,
+                        vec![format!(
+                            "target {} is not a known proposition — targets must be proposition ids from the session context; if the material is not in the map, omit target entirely",
+                            Value::Array(unknown)
+                        )],
+                    );
+                }
+            }
+        }
+        self.ctx.lock().unwrap().active_problem = true;
+        let mut result = ToolResult::text(PLUGIN_PROBLEM_POSE_TEXT);
+        result.details = json!({ "pluginProblem": snapshot });
+        result.terminate = Some(true);
+        result
+    }
 }
 
 #[async_trait]
@@ -1023,6 +1714,34 @@ impl RunHandler for TurnHandler {
             });
             return result;
         }
+        // Plugin execution routing (P2b): after the jobs/show_image/
+        // read intercepts, before lh_agent's static registry. Order
+        // is unreachable-collision-free (the snapshot reserved set
+        // excludes every static name).
+        if self.synth_questions.contains_key(&p.tool_name) {
+            let result = self.execute_question_pose(&p).await;
+            self.app.emit(AppEvent::Updated {
+                chat_id: self.chat_id.clone(),
+            });
+            return result;
+        }
+        if self.synth_problems.contains_key(&p.tool_name) {
+            let result = self.execute_problem_pose(&p).await;
+            self.app.emit(AppEvent::Updated {
+                chat_id: self.chat_id.clone(),
+            });
+            return result;
+        }
+        if let Some(tool) = self.plugin_tools.get(&p.tool_name).cloned() {
+            let result = match self.require_plugin_active(&p.tool_name) {
+                Some(error) => error,
+                None => (tool.execute)(p.tool_call_id.clone(), p.args.clone()).await,
+            };
+            self.app.emit(AppEvent::Updated {
+                chat_id: self.chat_id.clone(),
+            });
+            return result;
+        }
         let result = {
             let mut ctx = self.ctx.lock().unwrap();
             let r = lh_agent::execute_tool(&p.tool_name, &p.tool_call_id, &p.args, &mut ctx);
@@ -1038,9 +1757,31 @@ impl RunHandler for TurnHandler {
     }
 
     async fn finish_turn(&self, p: FinishTurnParams) -> FinishTurnResult {
+        if let Some(action) = lh_agent::finish_turn_action(self.kind, &p.message, &p.tool_results) {
+            return FinishTurnResult {
+                action: Some(action.to_string()),
+            };
+        }
+        // TS finishTurn (teacher-agent.ts:387): a successful
+        // synthesized question pose acknowledgment or problem pose
+        // acknowledgment ends the turn (including mixed batches the
+        // terminate flag alone would let run on).
+        let poses = self.plugin_poses.lock().unwrap();
+        let end = p.tool_results.iter().any(|r| {
+            if r.get("isError") == Some(&Value::Bool(true)) {
+                return false;
+            }
+            let posed = r
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| poses.contains_key(id));
+            let problem_ack = r
+                .pointer("/details/pluginProblem")
+                .is_some_and(|v| !v.is_null());
+            posed || problem_ack
+        });
         FinishTurnResult {
-            action: lh_agent::finish_turn_action(self.kind, &p.message, &p.tool_results)
-                .map(str::to_string),
+            action: end.then(|| "end".to_string()),
         }
     }
 
@@ -1754,6 +2495,74 @@ struct RunOutcome {
     pending_side_budget_error: bool,
 }
 
+/// Stamp synthesized-question annotations onto one settled
+/// assistant message. TS: `PluginQuestionLedger.decorate`
+/// (`plugin-question-tools.ts:102-125`) + `settled` (:145-147),
+/// applied in ui-stream.ts:238 before persist. A posed call carries
+/// the full snapshot (protocol v2 + `requiresGrading` frozen when
+/// the type has a grader, :113); a call whose pose validation
+/// failed carries the attempt only. Historical calls (tool names
+/// the current snapshot did not admit) are never reclassified.
+fn stamp_plugin_question_annotations(m: &mut Value, handler: &TurnHandler) {
+    if handler.synth_questions.is_empty() || messages::role(m) != "assistant" {
+        return;
+    }
+    let Some(message_id) = m.get("id").and_then(Value::as_str).map(str::to_string) else {
+        return;
+    };
+    let Some(content) = m.get("content").and_then(Value::as_array).cloned() else {
+        return;
+    };
+    let poses = handler.plugin_poses.lock().unwrap();
+    let mut annotations = serde_json::Map::new();
+    for (index, part) in content.iter().enumerate() {
+        if part.get("type").and_then(Value::as_str) != Some("toolCall") {
+            continue;
+        }
+        let Some(name) = part.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(desc) = handler.synth_questions.get(name) else {
+            continue;
+        };
+        let grading = desc.grade_answer.is_some();
+        let mut ann = serde_json::Map::new();
+        ann.insert("protocolVersion".into(), json!(if grading { 2 } else { 1 }));
+        if grading {
+            ann.insert("requiresGrading".into(), json!(true));
+        }
+        ann.insert("pluginId".into(), json!(desc.plugin_id));
+        ann.insert("typeId".into(), json!(desc.type_id));
+        ann.insert("label".into(), json!(desc.decl.label));
+        ann.insert("variant".into(), json!(desc.variant.word()));
+        let call_id = part.get("id").and_then(Value::as_str).unwrap_or_default();
+        if let Some(pose) = poses.get(call_id) {
+            ann.insert("questionId".into(), json!(pose.question_id));
+            let mut occurrence = serde_json::Map::new();
+            occurrence.insert("messageId".into(), json!(message_id));
+            occurrence.insert("contentIndex".into(), json!(index));
+            occurrence.insert("toolCallId".into(), json!(call_id));
+            occurrence.insert("toolName".into(), json!(name));
+            ann.insert("occurrence".into(), Value::Object(occurrence));
+            ann.insert("contractVersion".into(), json!(desc.contract_version));
+            ann.insert("input".into(), pose.input.clone());
+            ann.insert("questionSchema".into(), desc.question_schema.clone());
+            ann.insert("answerSchema".into(), desc.answer_schema.clone());
+            ann.insert("showThinking".into(), json!(desc.show_thinking));
+            ann.insert(
+                "requiresAnswerRefinement".into(),
+                json!(desc.validate_answer.is_some()),
+            );
+        }
+        annotations.insert(index.to_string(), Value::Object(ann));
+    }
+    if !annotations.is_empty() {
+        if let Some(obj) = m.as_object_mut() {
+            obj.insert("lhQuestions".into(), Value::Object(annotations));
+        }
+    }
+}
+
 async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutcome, AppError> {
     // Live-registration shape (TS chat-handler.ts:826-827):
     // allowDeferred is false for steers/continue; a steers wake marks
@@ -1864,13 +2673,40 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
     // for declaration gating.
     let prompt_switches = prompt_switches_of(&settings);
     let override_dir = app.config().data_dir.join("prompts");
-    let system_prompt = lh_agent::system_prompt_with(
+    let base_prompt = lh_agent::system_prompt_with(
         kind,
         lh_agent::needs_send_to_user(&model.provider, &model.id),
         false,
         &prompt_switches,
         Some(&override_dir),
     );
+    // Plugin contributions snapshot (teacher-agent.ts:343-353):
+    // reserved = the conversation catalog ∪ this turn's actual
+    // static decl names; instructions append after the composed
+    // builtin prompt joined by "\n\n---\n\n".
+    let static_decls = lh_agent::tool_decls(kind, &tool_settings);
+    let mut reserved: HashSet<String> = RESERVED_CONVERSATION_TOOL_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    for decl in &static_decls {
+        reserved.insert(decl.name.clone());
+    }
+    let turn_contributions = app.plugin_turn_contributions(kind, &reserved);
+    let contributions = turn_contributions.contributions.clone();
+    let system_prompt = if contributions.instructions.is_empty() {
+        base_prompt
+    } else {
+        let mut segments = vec![base_prompt];
+        segments.extend(contributions.instructions.iter().cloned());
+        segments.join("\n\n---\n\n")
+    };
+    // Tool order (teacher-agent.ts:366): builtin, generic plugin,
+    // synthesized question, synthesized problem.
+    let mut turn_tools = static_decls;
+    turn_tools.extend(contributions.tools.iter().map(|t| t.decl.clone()));
+    turn_tools.extend(contributions.questions.iter().map(|t| t.decl.clone()));
+    turn_tools.extend(contributions.problems.iter().map(|t| t.decl.clone()));
     let ctx = ToolContext {
         plan: record.tree(),
         home: dirs_home(),
@@ -1895,10 +2731,30 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         .unwrap()
         .get(chat_id)
         .and_then(|s| s.turn_log.clone());
+    let plugin_tools: HashMap<String, PluginToolContribution> = contributions
+        .tools
+        .iter()
+        .map(|t| (t.decl.name.clone(), t.clone()))
+        .collect();
+    let synth_questions: HashMap<String, SynthesizedQuestionTool> = contributions
+        .questions
+        .iter()
+        .map(|t| (t.tool_name.clone(), t.clone()))
+        .collect();
+    let synth_problems: HashMap<String, SynthesizedProblemTool> = contributions
+        .problems
+        .iter()
+        .map(|t| (t.tool_name.clone(), t.clone()))
+        .collect();
     let handler = Arc::new(TurnHandler {
         app: app.clone(),
         chat_id: chat_id.to_string(),
         kind,
+        plugin_tools,
+        synth_questions,
+        synth_problems,
+        generations: turn_contributions.generations.clone(),
+        plugin_poses: Mutex::new(HashMap::new()),
         model: model.clone(),
         ctx: Mutex::new(ctx),
         posed: Mutex::new(vec![]),
@@ -1916,7 +2772,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         run_id,
         model,
         system_prompt,
-        tools: lh_agent::tool_decls(kind, &tool_settings),
+        tools: turn_tools,
         messages: history,
         prompt,
         hooks: Hooks {
@@ -2023,6 +2879,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
             }
         }
         stamp_id(&mut m);
+        stamp_plugin_question_annotations(&mut m, &handler);
         if first_assistant_id.is_none() && messages::role(&m) == "assistant" {
             first_assistant_id = m.get("id").and_then(Value::as_str).map(str::to_string);
         }

@@ -23,8 +23,12 @@
 //!   synthesized question/problem descriptors, and the
 //!   background-tool job linkage. There is no `documents` field: that
 //!   service is frontend-context-only in TS.
-//! - Question/problem turn execution wiring is P2b; snapshots carry
-//!   instructions + generic tools plus the P2a descriptor types.
+//! - Question/problem turn execution (pose executors, settlement
+//!   stamping, answer grading, dismissal) is wired in `crate::turn`
+//!   (P2b) over the snapshot descriptors built here; problem
+//!   *submissions* (processSubmission on thinking submit) are not
+//!   wired yet — there is no practice-thinking submission entry in
+//!   Rust (TS `plugin-problem-submission` input) — pose-only.
 //! - Native tools are collected at activation (factory-at-activate)
 //!   instead of TS's fresh per-turn factories (structural deviation
 //!   for in-process Rust plugins).
@@ -41,8 +45,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use lh_agent::plugin_contributions::{
-    agent_kind_str, is_valid_plugin_operation_id, is_valid_plugin_tool_name, PluginContributions,
-    PluginToolContribution,
+    agent_kind_str, build_synthesized_problem_tool, build_synthesized_question_tool,
+    is_valid_plugin_operation_id, is_valid_plugin_tool_name, PluginContributions,
+    PluginProblemTypeDef, PluginQuestionTypeDef, PluginToolContribution, QuestionVariant,
+    SynthesizedProblemTool, SynthesizedQuestionTool,
 };
 use lh_agent::AgentKind;
 use lh_core::chat::ChatKind;
@@ -243,6 +249,18 @@ struct HandlerEntry {
     handler: PluginHandler,
 }
 
+#[derive(Clone)]
+struct QuestionEntry {
+    token: u64,
+    def: PluginQuestionTypeDef,
+}
+
+#[derive(Clone)]
+struct ProblemEntry {
+    token: u64,
+    def: PluginProblemTypeDef,
+}
+
 /// Per-activation registration collectors, shared between the context
 /// handed to the plugin and the host's loaded-package record.
 /// TS: `Activation` (plugin-host.ts:75-86).
@@ -251,6 +269,8 @@ pub(crate) struct ActivationState {
     instructions: Mutex<Vec<InstructionEntry>>,
     tools: Mutex<Vec<ToolEntry>>,
     handlers: Mutex<Vec<HandlerEntry>>,
+    questions: Mutex<Vec<QuestionEntry>>,
+    problems: Mutex<Vec<ProblemEntry>>,
     invalidated: AtomicBool,
 }
 
@@ -266,6 +286,8 @@ impl ActivationState {
         self.instructions.lock().unwrap().clear();
         self.tools.lock().unwrap().clear();
         self.handlers.lock().unwrap().clear();
+        self.questions.lock().unwrap().clear();
+        self.problems.lock().unwrap().clear();
     }
 
     fn is_invalidated(&self) -> bool {
@@ -336,6 +358,70 @@ impl ActivationState {
 
     fn tools_snapshot(&self) -> Vec<ToolEntry> {
         self.tools.lock().unwrap().clone()
+    }
+
+    fn add_question(&self, def: PluginQuestionTypeDef) -> u64 {
+        let token = next_token();
+        self.questions
+            .lock()
+            .unwrap()
+            .push(QuestionEntry { token, def });
+        token
+    }
+
+    fn remove_question(&self, token: u64) {
+        self.questions.lock().unwrap().retain(|e| e.token != token);
+    }
+
+    fn has_question(&self, id: &str) -> bool {
+        self.questions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.def.id == id)
+    }
+
+    fn question_by_id(&self, id: &str) -> Option<(u64, PluginQuestionTypeDef)> {
+        self.questions
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.def.id == id)
+            .map(|e| (e.token, e.def.clone()))
+    }
+
+    fn questions_snapshot(&self) -> Vec<QuestionEntry> {
+        self.questions.lock().unwrap().clone()
+    }
+
+    fn add_problem(&self, def: PluginProblemTypeDef) -> u64 {
+        let token = next_token();
+        self.problems
+            .lock()
+            .unwrap()
+            .push(ProblemEntry { token, def });
+        token
+    }
+
+    fn remove_problem(&self, token: u64) {
+        self.problems.lock().unwrap().retain(|e| e.token != token);
+    }
+
+    fn has_problem(&self, id: &str) -> bool {
+        self.problems.lock().unwrap().iter().any(|e| e.def.id == id)
+    }
+
+    fn problem_by_id(&self, id: &str) -> Option<(u64, PluginProblemTypeDef)> {
+        self.problems
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.def.id == id)
+            .map(|e| (e.token, e.def.clone()))
+    }
+
+    fn problems_snapshot(&self) -> Vec<ProblemEntry> {
+        self.problems.lock().unwrap().clone()
     }
 }
 
@@ -1229,9 +1315,67 @@ pub(crate) type TaskListener = Arc<dyn Fn(Value) + Send + Sync>;
 /// every durable save).
 pub(crate) type ChangeListener = Arc<dyn Fn(&Value) + Send + Sync>;
 
-/// One package's admitted contributions mid-snapshot.
-type ContributionOutcome =
-    Result<(Vec<String>, Vec<PluginToolContribution>, HashSet<String>), String>;
+/// One package's admitted contributions mid-snapshot: instruction
+/// texts, generic tools, synthesized question/problem descriptors,
+/// the package's claimed tool names, and `(name) → (plugin_id,
+/// generation)` for every admitted tool.
+type ContributionOutcome = Result<
+    (
+        Vec<String>,
+        Vec<PluginToolContribution>,
+        Vec<SynthesizedQuestionTool>,
+        Vec<SynthesizedProblemTool>,
+        HashSet<String>,
+        Vec<(String, String, u64)>,
+    ),
+    String,
+>;
+
+/// One turn's contributions snapshot plus the activation generation
+/// each admitted tool belongs to (the `requireActive` token: an
+/// execution must refuse when the plugin's current loaded generation
+/// no longer matches). TS: the `requireActive` closures in
+/// `agentContributions` (plugin-host.ts:647,674,685).
+#[derive(Clone, Default)]
+pub struct PluginTurnContributions {
+    pub contributions: PluginContributions,
+    /// Tool name → (plugin_id, activation generation).
+    pub generations: HashMap<String, (String, u64)>,
+}
+
+impl std::fmt::Debug for PluginTurnContributions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginTurnContributions")
+            .field("contributions", &self.contributions)
+            .field("generations", &self.generations.len())
+            .finish()
+    }
+}
+
+/// One saved question type resolved against the live host. TS:
+/// `QuestionTypeResolution` (`src/server/plugin-questions.ts:16-18`,
+/// built by `resolveQuestionType`, plugin-host.ts:717-730).
+pub enum QuestionResolution {
+    Available {
+        def: Box<PluginQuestionTypeDef>,
+        generation: u64,
+        token: u64,
+    },
+    Incompatible,
+    Unavailable,
+}
+
+/// One saved problem type resolved against the live host. TS:
+/// `resolveProblemType` (plugin-host.ts:731-744).
+pub enum ProblemResolution {
+    Available {
+        def: Box<PluginProblemTypeDef>,
+        generation: u64,
+        token: u64,
+    },
+    Incompatible,
+    Unavailable,
+}
 
 /// One live (or settled) task row: the persisted record plus its
 /// runtime slots. TS: `Task` (agent/plugin-workers.ts:67-79).
@@ -3456,6 +3600,95 @@ fn targets_validation(agents: &[AgentKind]) -> Result<(), String> {
     Ok(())
 }
 
+/// TS `localId` (`core/plugin-questions.ts:183`): `^[A-Za-z0-9_-]{1,128}$`.
+fn local_type_id_ok(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// TS `prepareDefinition` (`core/plugin-questions.ts:329-358`):
+/// definition laws with exact error strings, incompatible versions
+/// deduplicated (`[...new Set(...)]`), and both schemas run through
+/// `preparePluginQuestionSchema`. The Rust def carries typed hooks,
+/// so the TS synchronous-function checks (validateQuestion /
+/// validateAnswer must not be async/generator) have no analogue.
+fn prepare_question_def(mut def: PluginQuestionTypeDef) -> Result<PluginQuestionTypeDef, String> {
+    if !local_type_id_ok(&def.id) {
+        return Err("Invalid plugin question type id".to_string());
+    }
+    if def.label.trim().is_empty() || def.contract_version == 0 {
+        return Err("Invalid plugin question label, contractVersion or showThinking".to_string());
+    }
+    if def.probe.is_none() && def.teach.is_none() {
+        return Err("Plugin question requires a probe or teach variant".to_string());
+    }
+    for (variant, spec) in [("probe", &def.probe), ("teach", &def.teach)] {
+        if let Some(tool) = spec {
+            if !is_valid_plugin_tool_name(&tool.tool_name) || tool.description.trim().is_empty() {
+                return Err(format!("Invalid plugin question {variant} tool"));
+            }
+        }
+    }
+    if def
+        .incompatible_contract_versions
+        .iter()
+        .any(|v| *v == 0 || *v == def.contract_version)
+    {
+        return Err("Invalid incompatibleContractVersions".to_string());
+    }
+    let mut seen: Vec<u64> = Vec::with_capacity(def.incompatible_contract_versions.len());
+    def.incompatible_contract_versions.retain(|v| {
+        if seen.contains(v) {
+            false
+        } else {
+            seen.push(*v);
+            true
+        }
+    });
+    lh_core::plugin_questions::prepare_plugin_question_schema(&def.question_schema)?;
+    lh_core::plugin_questions::prepare_plugin_question_schema(&def.answer_schema)?;
+    Ok(def)
+}
+
+/// TS `preparePluginProblemType` (`core/plugin-problems.ts:118-126`)
+/// over the question adapter (`questionAdapter`, :111-117): the
+/// problem definition is validated as a question definition with
+/// `showThinking: true`, `probe: tool`, validate/grade hooks mapped.
+fn prepare_problem_def(mut def: PluginProblemTypeDef) -> Result<PluginProblemTypeDef, String> {
+    let adapter = PluginQuestionTypeDef {
+        id: def.id.clone(),
+        label: def.label.clone(),
+        contract_version: def.contract_version,
+        incompatible_contract_versions: def.incompatible_contract_versions.clone(),
+        show_thinking: true,
+        question_schema: def.problem_schema.clone(),
+        answer_schema: def.submission_schema.clone(),
+        probe: Some(def.tool.clone()),
+        teach: None,
+        validate_question: def.validate_problem.clone(),
+        validate_answer: def.validate_submission.clone(),
+        grade_answer: def.process_submission.clone(),
+    };
+    let prepared = prepare_question_def(adapter)?;
+    let mut seen: Vec<u64> = Vec::with_capacity(prepared.incompatible_contract_versions.len());
+    def.incompatible_contract_versions = prepared
+        .incompatible_contract_versions
+        .into_iter()
+        .filter(|v| {
+            if seen.contains(v) {
+                false
+            } else {
+                seen.push(*v);
+                true
+            }
+        })
+        .collect();
+    Ok(def)
+}
+
 impl PluginCtx {
     fn require_live(&self) -> Result<(), String> {
         if self.signal.is_cancelled() || self.state.is_invalidated() {
@@ -3507,6 +3740,42 @@ impl PluginCtx {
         let token = self.state.add_tools(agents.to_vec(), tools);
         let state = self.state.clone();
         Ok(Arc::new(move || state.remove_tools(token)))
+    }
+
+    /// Register one plugin question type. The definition laws are
+    /// TS `preparePluginQuestionType` (core/plugin-questions.ts:
+    /// 329-358) with its exact error strings; a duplicate id throws
+    /// `Duplicate plugin question type: {id}` (plugin-host.ts:349).
+    /// TS: `registerQuestionType` (plugin-host.ts:346-360).
+    pub fn register_question_type(
+        &self,
+        def: PluginQuestionTypeDef,
+    ) -> Result<UnregisterFn, String> {
+        self.require_live()?;
+        let def = prepare_question_def(def)?;
+        if self.state.has_question(&def.id) {
+            return Err(format!("Duplicate plugin question type: {}", def.id));
+        }
+        let token = self.state.add_question(def);
+        let state = self.state.clone();
+        Ok(Arc::new(move || state.remove_question(token)))
+    }
+
+    /// Register one plugin problem type. TS prepare runs the
+    /// question adapter (`preparePluginProblemType`,
+    /// core/plugin-problems.ts:118-126), so definition errors keep
+    /// the question wording; a duplicate id throws
+    /// `Duplicate plugin problem type: {id}` (plugin-host.ts:364).
+    /// TS: `registerProblemType` (plugin-host.ts:361-375).
+    pub fn register_problem_type(&self, def: PluginProblemTypeDef) -> Result<UnregisterFn, String> {
+        self.require_live()?;
+        let prepared = prepare_problem_def(def)?;
+        if self.state.has_problem(&prepared.id) {
+            return Err(format!("Duplicate plugin problem type: {}", prepared.id));
+        }
+        let token = self.state.add_problem(prepared);
+        let state = self.state.clone();
+        Ok(Arc::new(move || state.remove_problem(token)))
     }
 
     /// Register a named operation for the frontend call bridge.
@@ -4555,17 +4824,32 @@ impl PluginHost {
         })
     }
 
-    /// The per-turn contributions snapshot for one agent kind. TS:
-    /// `agentContributions` (plugin-host.ts:607-712) minus the P2
-    /// question/problem slices: packages in id order, loaded+enabled
-    /// only, whole-package drop on any error (with a visible
-    /// `info.error` warning), reserved-name collisions included.
+    /// The per-turn contributions snapshot for one agent kind (the
+    /// P1b surface; turn execution uses [`Self::contributions_full`]
+    /// for the generation tokens).
     pub fn contributions(
         &self,
         kind: AgentKind,
         reserved: &HashSet<String>,
     ) -> PluginContributions {
+        self.contributions_full(kind, reserved).contributions
+    }
+
+    /// The per-turn contributions snapshot with generation tokens.
+    /// TS: `agentContributions` (plugin-host.ts:607-712): packages in
+    /// id order, loaded+enabled only, whole-package drop on any error
+    /// (with a visible `info.error` warning), reserved-name collisions
+    /// included. Synthesized question tools build for the turn's
+    /// variant only (probe→prober, teach→teacher, plugin-host.ts:
+    /// 664-676) and problem tools for practice (:678-688); a build or
+    /// schema failure drops the WHOLE package, instructions included.
+    pub fn contributions_full(
+        &self,
+        kind: AgentKind,
+        reserved: &HashSet<String>,
+    ) -> PluginTurnContributions {
         let mut result = PluginContributions::default();
+        let mut generations: HashMap<String, (String, u64)> = HashMap::new();
         let mut names: HashSet<String> = reserved.clone();
         let ids: Vec<String> = {
             let packages = self.packages.lock().unwrap();
@@ -4593,10 +4877,20 @@ impl PluginHost {
                     loaded.clone(),
                     loaded.state.instructions_snapshot(),
                     loaded.state.tools_snapshot(),
+                    loaded.state.questions_snapshot(),
+                    loaded.state.problems_snapshot(),
                     pkg.restart.clone(),
                 ))
             };
-            let Some((loaded, instructions, tool_entries, restart)) = snapshot else {
+            let Some((
+                loaded,
+                instructions,
+                tool_entries,
+                question_entries,
+                problem_entries,
+                restart,
+            )) = snapshot
+            else {
                 continue;
             };
             let outcome = (|| -> ContributionOutcome {
@@ -4606,6 +4900,9 @@ impl PluginHost {
                     .map(|e| e.text.clone())
                     .collect();
                 let mut tools: Vec<PluginToolContribution> = Vec::new();
+                let mut questions: Vec<SynthesizedQuestionTool> = Vec::new();
+                let mut problems: Vec<SynthesizedProblemTool> = Vec::new();
+                let mut package_generations: Vec<(String, String, u64)> = Vec::new();
                 let mut package_names: HashSet<String> = HashSet::new();
                 for entry in tool_entries.iter().filter(|e| e.agents.contains(&kind)) {
                     if loaded.signal.is_cancelled() || loaded.state.is_invalidated() {
@@ -4625,25 +4922,31 @@ impl PluginHost {
                             ));
                         }
                         package_names.insert(name.clone());
+                        package_generations.push((name.clone(), id.clone(), loaded.generation));
                         // Wrap execution with the activation-live check
-                        // (plugin-host.ts:647-661).
-                        let live_signal = loaded.signal.clone();
-                        let live_state = loaded.state.clone();
-                        let generation = loaded.generation;
+                        // (plugin-host.ts:647-661): `requireActive`
+                        // throws PluginHostError(409, `Plugin {id} is
+                        // disabled or unavailable`) — as a tool result
+                        // here, the exact TS message.
+                        let live_loaded = loaded.clone();
+                        let plugin_id = id.clone();
                         let execute = tool.execute.clone();
                         let wrapped: lh_agent::PluginToolExecute =
                             Arc::new(move |tool_call_id: String, args: Value| {
-                                let live_signal = live_signal.clone();
-                                let live_state = live_state.clone();
+                                let live_loaded = live_loaded.clone();
+                                let plugin_id = plugin_id.clone();
                                 let execute = execute.clone();
                                 Box::pin(async move {
-                                    if live_signal.is_cancelled() || live_state.is_invalidated() {
+                                    if live_loaded.signal.is_cancelled()
+                                        || live_loaded.state.is_invalidated()
+                                    {
                                         return ToolResult::error(
-                                            "Plugin is disabled or unavailable",
+                                            format!(
+                                                "Plugin {plugin_id} is disabled or unavailable"
+                                            ),
                                             Value::Null,
                                         );
                                     }
-                                    let _ = generation;
                                     execute(tool_call_id, args).await
                                 })
                             });
@@ -4653,19 +4956,83 @@ impl PluginHost {
                         });
                     }
                 }
-                Ok((texts, tools, package_names))
+                // Synthesized question tools (plugin-host.ts:664-676):
+                // the turn's variant only; a missing variant skips.
+                let variant = match kind {
+                    AgentKind::Prober => Some(QuestionVariant::Probe),
+                    AgentKind::Teacher => Some(QuestionVariant::Teach),
+                    AgentKind::Practice => None,
+                };
+                if let Some(variant) = variant {
+                    for entry in &question_entries {
+                        if loaded.signal.is_cancelled() || loaded.state.is_invalidated() {
+                            break;
+                        }
+                        let def = &entry.def;
+                        let spec = match variant {
+                            QuestionVariant::Probe => &def.probe,
+                            QuestionVariant::Teach => &def.teach,
+                        };
+                        let Some(spec) = spec else { continue };
+                        let tool_name = spec.tool_name.clone();
+                        if names.contains(&tool_name) || package_names.contains(&tool_name) {
+                            return Err(format!("Plugin tool name collision: {tool_name}"));
+                        }
+                        let tool = build_synthesized_question_tool(&id, def, variant)?;
+                        lh_agent::plugin_contributions::validate_plugin_schema(
+                            &tool.decl.parameters,
+                        )?;
+                        package_names.insert(tool_name.clone());
+                        package_generations.push((tool_name, id.clone(), loaded.generation));
+                        questions.push(tool);
+                    }
+                }
+                // Synthesized problem tools, practice only
+                // (plugin-host.ts:678-688).
+                if kind == AgentKind::Practice {
+                    for entry in &problem_entries {
+                        if loaded.signal.is_cancelled() || loaded.state.is_invalidated() {
+                            break;
+                        }
+                        let def = &entry.def;
+                        let tool_name = def.tool.tool_name.clone();
+                        if names.contains(&tool_name) || package_names.contains(&tool_name) {
+                            return Err(format!("Plugin tool name collision: {tool_name}"));
+                        }
+                        let tool = build_synthesized_problem_tool(&id, def)?;
+                        lh_agent::plugin_contributions::validate_plugin_schema(
+                            &tool.decl.parameters,
+                        )?;
+                        package_names.insert(tool_name.clone());
+                        package_generations.push((tool_name, id.clone(), loaded.generation));
+                        problems.push(tool);
+                    }
+                }
+                Ok((
+                    texts,
+                    tools,
+                    questions,
+                    problems,
+                    package_names,
+                    package_generations,
+                ))
             })();
             let live = !loaded.signal.is_cancelled() && !loaded.state.is_invalidated();
             match outcome {
-                Ok((texts, tools, package_names)) => {
+                Ok((texts, tools, pkg_questions, pkg_problems, package_names, pkg_generations)) => {
                     if !live {
                         continue;
                     }
                     for name in &package_names {
                         names.insert(name.clone());
                     }
+                    for (tool_name, plugin_id, generation) in pkg_generations {
+                        generations.insert(tool_name, (plugin_id, generation));
+                    }
                     result.instructions.extend(texts);
                     result.tools.extend(tools);
+                    result.questions.extend(pkg_questions);
+                    result.problems.extend(pkg_problems);
                     // Recovered loadout clears any earlier warning
                     // (plugin-host.ts:695-700).
                     let mut packages = self.packages.lock().unwrap();
@@ -4708,7 +5075,160 @@ impl PluginHost {
                 }
             }
         }
-        result
+        PluginTurnContributions {
+            contributions: result,
+            generations,
+        }
+    }
+
+    /// Whether `plugin_id`'s currently loaded activation still has
+    /// `generation` (the `requireActive` token check, plugin-host.ts:
+    /// 647,674,685): disabled, reloaded, or never-loaded packages
+    /// refuse.
+    pub fn generation_current(&self, plugin_id: &str, generation: u64) -> bool {
+        let packages = self.packages.lock().unwrap();
+        match packages.get(plugin_id) {
+            Some(pkg) if pkg.info.enabled => match &pkg.loaded {
+                Some(loaded) => {
+                    loaded.generation == generation
+                        && !loaded.signal.is_cancelled()
+                        && !loaded.state.is_invalidated()
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Resolve one saved question type for the answer path. TS:
+    /// `resolveQuestionType` (plugin-host.ts:717-730): not
+    /// loaded/enabled/live or unknown type → unavailable; the saved
+    /// contract in `incompatibleContractVersions` → incompatible;
+    /// a different current contract → unavailable.
+    pub fn resolve_question_type(
+        &self,
+        plugin_id: &str,
+        type_id: &str,
+        contract_version: u64,
+    ) -> QuestionResolution {
+        let packages = self.packages.lock().unwrap();
+        let Some(pkg) = packages.get(plugin_id) else {
+            return QuestionResolution::Unavailable;
+        };
+        let Some(loaded) = &pkg.loaded else {
+            return QuestionResolution::Unavailable;
+        };
+        if !pkg.info.enabled || loaded.signal.is_cancelled() || loaded.state.is_invalidated() {
+            return QuestionResolution::Unavailable;
+        }
+        let Some((token, def)) = loaded.state.question_by_id(type_id) else {
+            return QuestionResolution::Unavailable;
+        };
+        if def
+            .incompatible_contract_versions
+            .contains(&contract_version)
+        {
+            return QuestionResolution::Incompatible;
+        }
+        if def.contract_version != contract_version {
+            return QuestionResolution::Unavailable;
+        }
+        QuestionResolution::Available {
+            def: Box::new(def),
+            generation: loaded.generation,
+            token,
+        }
+    }
+
+    /// The problem-type twin of [`Self::resolve_question_type`]. TS:
+    /// `resolveProblemType` (plugin-host.ts:731-744).
+    pub fn resolve_problem_type(
+        &self,
+        plugin_id: &str,
+        type_id: &str,
+        contract_version: u64,
+    ) -> ProblemResolution {
+        let packages = self.packages.lock().unwrap();
+        let Some(pkg) = packages.get(plugin_id) else {
+            return ProblemResolution::Unavailable;
+        };
+        let Some(loaded) = &pkg.loaded else {
+            return ProblemResolution::Unavailable;
+        };
+        if !pkg.info.enabled || loaded.signal.is_cancelled() || loaded.state.is_invalidated() {
+            return ProblemResolution::Unavailable;
+        }
+        let Some((token, def)) = loaded.state.problem_by_id(type_id) else {
+            return ProblemResolution::Unavailable;
+        };
+        if def
+            .incompatible_contract_versions
+            .contains(&contract_version)
+        {
+            return ProblemResolution::Incompatible;
+        }
+        if def.contract_version != contract_version {
+            return ProblemResolution::Unavailable;
+        }
+        ProblemResolution::Available {
+            def: Box::new(def),
+            generation: loaded.generation,
+            token,
+        }
+    }
+
+    /// `requireActive` for one resolved question registration:
+    /// same activation generation AND the same registration token
+    /// (plugin-host.ts:727-729 checks `activation.questions.get`
+    /// identity, so an unregister/re-register also refuses).
+    pub fn question_registration_current(
+        &self,
+        plugin_id: &str,
+        type_id: &str,
+        token: u64,
+        generation: u64,
+    ) -> bool {
+        let packages = self.packages.lock().unwrap();
+        let Some(pkg) = packages.get(plugin_id) else {
+            return false;
+        };
+        let Some(loaded) = &pkg.loaded else {
+            return false;
+        };
+        pkg.info.enabled
+            && loaded.generation == generation
+            && !loaded.signal.is_cancelled()
+            && !loaded.state.is_invalidated()
+            && loaded
+                .state
+                .question_by_id(type_id)
+                .is_some_and(|(live_token, _)| live_token == token)
+    }
+
+    /// The problem-twin of [`Self::question_registration_current`]
+    /// (plugin-host.ts:741-743).
+    pub fn problem_registration_current(
+        &self,
+        plugin_id: &str,
+        type_id: &str,
+        token: u64,
+        generation: u64,
+    ) -> bool {
+        let packages = self.packages.lock().unwrap();
+        let Some(pkg) = packages.get(plugin_id) else {
+            return false;
+        };
+        let Some(loaded) = &pkg.loaded else {
+            return false;
+        };
+        pkg.info.enabled
+            && loaded.generation == generation
+            && !loaded.signal.is_cancelled()
+            && !loaded.state.is_invalidated()
+            && loaded
+                .state
+                .problem_by_id(type_id)
+                .is_some_and(|(live_token, _)| live_token == token)
     }
 
     /// Stop every loaded plugin and its workers (host shutdown).
