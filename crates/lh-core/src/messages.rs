@@ -4,9 +4,10 @@
 use serde_json::{json, Value};
 
 use crate::plugin_questions::{
-    plugin_question_answer_reads, plugin_question_result_matches,
+    plugin_problem_for_call, plugin_question_answer_reads, plugin_question_result_matches,
     read_plugin_question_cancellation, read_plugin_question_message_annotation,
     PluginQuestionAnnotationRead, PluginQuestionOccurrence, PluginQuestionSnapshot,
+    PluginProblemSnapshot,
 };
 use crate::question::parse_question_input;
 

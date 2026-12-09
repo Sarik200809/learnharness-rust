@@ -53,7 +53,7 @@ fn convert_string(v: &Value) -> Option<String> {
 
 /// JS `String(number)` for the magnitudes stored tool arguments carry
 /// (exponent forms above 1e21 diverge from Rust's `{}` output).
-fn js_number_string(f: f64) -> String {
+pub(crate) fn js_number_string(f: f64) -> String {
     if f == f.trunc() && f.abs() < 1e21 {
         format!("{}", f as i64)
     } else {
@@ -128,10 +128,18 @@ fn optional_bool(obj: &Map<String, Value>, key: &str) -> Option<bool> {
     }
 }
 
-/// One display option after Convert + Check: `(label, value?)`.
-type DisplayOption = (String, Option<String>);
+/// One option after Convert + Check, before display normalization:
+/// `value`/`description` stay absent (`None`) when the call omitted them,
+/// exactly as the TS cleaned parse carries them. TS: `QuizOption` fields
+/// in `src/core/question-core.ts:27-31`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedOption {
+    pub label: String,
+    pub value: Option<String>,
+    pub description: Option<String>,
+}
 
-fn display_options(v: &Value, allow_description: bool) -> Option<Vec<DisplayOption>> {
+fn display_options(v: &Value, allow_description: bool) -> Option<Vec<ParsedOption>> {
     let items = v.as_array()?;
     if items.len() < 2 {
         return None; // minItems: 2 (quizInputBase / askInputSchema)
@@ -141,10 +149,18 @@ fn display_options(v: &Value, allow_description: bool) -> Option<Vec<DisplayOpti
         let obj = item.as_object()?;
         let label = required_string(obj, "label")?;
         let value = optional_string(obj, "value")?;
-        if allow_description {
-            optional_string(obj, "description")?;
-        }
-        out.push((label, value));
+        // Quiz options carry no `description` (Value.Clean strips it);
+        // ask options keep it.
+        let description = if allow_description {
+            optional_string(obj, "description")?
+        } else {
+            None
+        };
+        out.push(ParsedOption {
+            label,
+            value,
+            description,
+        });
     }
     Some(out)
 }
@@ -152,15 +168,16 @@ fn display_options(v: &Value, allow_description: bool) -> Option<Vec<DisplayOpti
 /// TS `optionProblems` verdict + resolved keys (question-core.ts:87-105):
 /// trimmed labels non-empty, resolved values (`value?.trim() || label`)
 /// distinct. Keys accumulate even for a flagged option.
-fn option_keys(opts: &[DisplayOption]) -> (Vec<String>, bool) {
+fn option_keys(opts: &[ParsedOption]) -> (Vec<String>, bool) {
     let mut keys: Vec<String> = Vec::new();
     let mut problems = false;
-    for (label, value) in opts {
-        let label = label.trim();
+    for opt in opts {
+        let label = opt.label.trim();
         if label.is_empty() {
             problems = true;
         }
-        let key = value
+        let key = opt
+            .value
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())

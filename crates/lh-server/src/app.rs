@@ -228,6 +228,20 @@ pub(crate) struct Inner {
     /// replaces it (tests inject blocking doubles to pin the
     /// audit-gate serialization, abort, and deletion-guard laws).
     pub extraction_auditor: Mutex<Option<Arc<dyn crate::extraction::Auditor>>>,
+    /// Source organization (`<data>/graph/source-organization.json`):
+    /// folders + placements, sharing the graph store (one format
+    /// stamp). Written by the notes import door's admission
+    /// (`register_imported_source`, TS `sourceDirectory.registerImport`)
+    /// and read by `App::source_directory`.
+    pub source_organization: lh_store::SourceOrganizationStore,
+    /// Demo-verifier slot (V3). `None` = the production
+    /// `lh_browser::SystemChromeVerifier`, created once and cached
+    /// back into this slot by `demo_verifier_seam` (the TS
+    /// `realHeadless` singleton, headless.ts:92-94,677);
+    /// `set_demo_verifier` replaces it (tests inject
+    /// `lh_browser::fake::FakeVerifier` — the `headlessOverride`
+    /// seam, headless.ts:89-90).
+    pub demo_verifier: Mutex<Option<Arc<dyn lh_browser::DemoVerifier>>>,
 }
 
 /// The LearnHarness service. Clone freely.
@@ -281,6 +295,8 @@ impl App {
             ));
         let jobs = lh_store::JobStore::new(&config.data_dir);
         let graph = lh_store::GraphStore::new(&config.data_dir);
+        let source_organization =
+            lh_store::SourceOrganizationStore::with_graph_store(graph.clone());
         Ok(App {
             inner: Arc::new(Inner {
                 config,
@@ -305,6 +321,7 @@ impl App {
                 graph,
                 extraction: Arc::new(crate::extraction::ExtractionRuntime::new()),
                 extraction_auditor: Mutex::new(None),
+                source_organization,
                 demo_verifier: Mutex::new(None),
             }),
         })
@@ -755,5 +772,55 @@ impl App {
     /// Raw record access for the CLI and tests.
     pub fn raw_record(&self, chat_id: &str) -> Result<Value, AppError> {
         Ok(Value::Object(self.load_chat(chat_id)?.0))
+    }
+}
+
+// ─── notes import + source directory (F2d) ──────────────────────────────────
+
+impl App {
+    /// Import notes files through the extraction pipeline: per file,
+    /// validate + decode/convert, then claim → prepare → readiness →
+    /// register placement → upsert source → chunked extract/audit/
+    /// merge. One file's refusal or failure never blocks the others;
+    /// results are per-file (`ImportFileResult`, mirroring the TS
+    /// route's wire shape). An empty batch is the one whole-request
+    /// refusal (`"no files"`).
+    /// parity: app/api/graph/import/route.ts (per-file outcomes) +
+    /// extraction.ts:1634-1673 (`importNotes`), spec 04 §2.11/§2.16.
+    /// `graph.enabled` does not gate imports (TS law).
+    pub async fn import_notes(
+        &self,
+        files: Vec<crate::extraction::ImportedFile>,
+    ) -> Result<Vec<crate::extraction::ImportFileResult>, crate::extraction::NotesImportError> {
+        crate::extraction::import_notes_batch(self, files).await
+    }
+
+    /// Import ONE already-decoded notes text (the TS
+    /// `extraction.importNotes({filePath, text})` door): busy,
+    /// readiness, placement registration, and source upsert happen
+    /// under the per-source claim, in TS order. Returns the merged
+    /// stats or the typed `NotesImportError` (busy/aborted/partial/
+    /// failed carries the partial merge stats; readiness refusals
+    /// pass through as `Admission`).
+    pub async fn import_notes_text(
+        &self,
+        file_path: &str,
+        text: &str,
+    ) -> Result<lh_core::graph::EmissionStats, crate::extraction::NotesImportError> {
+        crate::extraction::import_notes_text(self, file_path, text).await
+    }
+
+    /// The source directory: organization folders/placements plus
+    /// every source entry (chats with live titles, notes files with
+    /// placement-or-file labels, and `missing` ghosts for graph
+    /// provenance whose chat record is gone).
+    /// parity: src/server/source-organization.ts:15-28 (`read()`),
+    /// spec 04 §2.17. The `change()` half is deferred: organization
+    /// actions are store-level (`SourceOrganizationStore`), chat
+    /// renames go through `rename_chat`.
+    pub fn source_directory(
+        &self,
+    ) -> Result<lh_store::source_organization::SourceDirectory, String> {
+        crate::extraction::source_directory(self)
     }
 }

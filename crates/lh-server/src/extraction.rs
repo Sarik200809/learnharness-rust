@@ -14,9 +14,10 @@
 //!   does not settle until the d3 port lands in its own batch.
 //! - Admission checks configuration + provider keys only; engine
 //!   resolution (TS's third leg) surfaces at the first stage call
-//!   (delegated F2 default). Notes extraction is not wired this wave
-//!   (chat door only); the prompts/decls for it already live in
-//!   `lh_agent::extraction`.
+//!   (delegated F2 default). Both front doors run here: the chat door
+//!   (`start_extraction`) and the notes import door (`import_notes_*`,
+//!   F2d) — same extract/audit/merge lifecycle, notes prompts and
+//!   `fill_notes_findings` at the submit seam, whole-file checkpoint.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -28,9 +29,10 @@ use async_trait::async_trait;
 use lh_core::chat::{ChatKind, ExtractionRunUsage, ExtractionStageUsage, ExtractionStages};
 use lh_core::coverage::{batch_runs, coverage_of, CoverageEntry, CoverageOf, CoverageSlot};
 use lh_core::graph::{
-    create_proposition_candidate_search, get_graph, merge_findings_plan, mint_prefixed_id,
-    proposition_candidate_batch, source_digest, CandidateProposition, CandidateRequest,
-    EmissionStats, GraphNode, IdentityLink, LedgerOp, PropositionCandidateSearch, SessionFindings,
+    chunk_notes, create_proposition_candidate_search, get_graph, merge_findings_plan,
+    mint_prefixed_id, proposition_candidate_batch, source_digest, CandidateProposition,
+    CandidateRequest, EmissionStats, GraphNode, IdentityLink, LedgerOp, NotesSource,
+    PropositionCandidateSearch, SessionFindings,
 };
 use lh_core::ids::{new_id, now_iso, now_ms, uuid_v4};
 use lh_pi_client::RunHandler;
@@ -88,8 +90,8 @@ impl ExtractionPhase {
     }
 }
 
-/// Which front door a run came through. Chat only this wave (notes land
-/// with the F2 notes door). TS: `kind: "chat" | "notes"` (`extraction.ts:647`).
+/// Which front door a run came through. TS: `kind: "chat" | "notes"`
+/// (`extraction.ts:647`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractionKind {
     Chat,
@@ -362,6 +364,41 @@ fn set_phase(
     phase: ExtractionPhase,
     part: Option<(usize, usize)>,
 ) {
+    set_phase_inner(app, key, chat_id, phase, ExtractionKind::Chat, None, part);
+}
+
+/// The notes door's `setPhase` (kind `notes`, label = the file path).
+/// parity: extraction.ts:1000-1031 + `importNotes`/`runNotesExtraction`
+/// call sites (:1556, :1649).
+fn set_phase_notes(
+    app: &App,
+    key: &str,
+    source_id: &str,
+    phase: ExtractionPhase,
+    file_path: &str,
+    part: Option<(usize, usize)>,
+) {
+    set_phase_inner(
+        app,
+        key,
+        source_id,
+        phase,
+        ExtractionKind::Notes,
+        Some(file_path.to_string()),
+        part,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_phase_inner(
+    app: &App,
+    key: &str,
+    chat_id: &str,
+    phase: ExtractionPhase,
+    kind: ExtractionKind,
+    label: Option<String>,
+    part: Option<(usize, usize)>,
+) {
     let started_at = mint_started_at(app);
     {
         let mut rows = app.inner.extraction.rows.lock().unwrap();
@@ -378,8 +415,8 @@ fn set_phase(
                     RunningExtraction {
                         key: key.to_string(),
                         chat_id: chat_id.to_string(),
-                        kind: ExtractionKind::Chat,
-                        label: None,
+                        kind,
+                        label,
                         part,
                         phase,
                         started_at,
@@ -813,6 +850,46 @@ fn persist_run_usage(
     }
 }
 
+/// The notes half of `persistRunUsage`: the same entry shape lands in
+/// the SOURCE record's log (`appendSourceUsage`, idempotent per
+/// `startedAt`; an unknown source is a store-level no-op). Stats are
+/// absent on failure, exactly as the chat door.
+/// parity: extraction.ts:1185-1208 (`run.kind === "notes"` branch).
+fn persist_source_usage(
+    app: &App,
+    job_key: &str,
+    source_id: &str,
+    duration_ms: i64,
+    stats: Option<EmissionStats>,
+) {
+    let (started_at, usage) = {
+        let rows = app.inner.extraction.rows.lock().unwrap();
+        let Some(row) = rows.get(job_key) else { return };
+        let snapshot = (row.started_at, row.usage.lock().unwrap().clone());
+        snapshot
+    };
+    let unknown = || ExtractionStageUsage {
+        model: "unknown".to_string(),
+        steps: Vec::new(),
+        extra: Default::default(),
+    };
+    let entry = ExtractionRunUsage {
+        started_at,
+        at: now_iso(),
+        duration_ms,
+        stats,
+        stages: ExtractionStages {
+            extractor: usage.extractor.unwrap_or_else(unknown),
+            auditor: usage.auditor.unwrap_or_else(unknown),
+            extra: Default::default(),
+        },
+        extra: Default::default(),
+    };
+    if let Err(e) = app.inner.graph.append_source_usage(source_id, &entry) {
+        tracing::warn!(source_id, error = %e, "notes usage append failed");
+    }
+}
+
 fn mint_random_id(prefix: &str) -> String {
     let hex: Vec<char> = new_id("x")
         .chars()
@@ -829,7 +906,11 @@ fn mint_random_id(prefix: &str) -> String {
 }
 
 /// The extractor stage: digest-aware prompt, one `submit_findings` tool,
-/// no turn cap. parity: extraction.ts:1093-1130 + :495-526, submit-agent.ts.
+/// no turn cap. `notes` selects the notes door's prompt/decl/fill and
+/// drops the session anchor law (batch ids unused).
+/// parity: extraction.ts:1093-1130 + :495-526 (session), :1483-1517
+/// (notes), submit-agent.ts.
+#[allow(clippy::too_many_arguments)]
 async fn extract_stage(
     app: &App,
     job_key: &str,
@@ -837,6 +918,7 @@ async fn extract_stage(
     view: &str,
     batch_ids: &HashSet<String>,
     cancel: &CancellationToken,
+    notes: bool,
 ) -> Result<SessionFindings, BatchFailure> {
     if cancel.is_cancelled() {
         return Err(abort_failure("aborted"));
@@ -868,6 +950,7 @@ async fn extract_stage(
         model_stamp: model_stamp.clone(),
         cancel: cancel.clone(),
         batch_ids: batch_ids.clone(),
+        notes,
         existing_ids: Arc::new(existing_ids),
         captured: Mutex::new(None),
     });
@@ -878,8 +961,16 @@ async fn extract_stage(
     let params = AgentRunParams {
         run_id: run_id.clone(),
         model: engine,
-        system_prompt: lh_agent::extraction::compose_session_instructions(),
-        tools: vec![lh_agent::extraction::submit_findings_session_decl()],
+        system_prompt: if notes {
+            lh_agent::extraction::compose_notes_instructions()
+        } else {
+            lh_agent::extraction::compose_session_instructions()
+        },
+        tools: vec![if notes {
+            lh_agent::extraction::submit_findings_notes_decl()
+        } else {
+            lh_agent::extraction::submit_findings_session_decl()
+        }],
         messages: vec![],
         prompt: Some(vec![lh_core::messages::user_text(
             new_id("msg"),
@@ -949,6 +1040,10 @@ struct ExtractionHandler {
     model_stamp: String,
     cancel: CancellationToken,
     batch_ids: HashSet<String>,
+    /// Notes door: `fill_notes_findings` (stray `messageId` stripped)
+    /// and chain laws only — no session anchors.
+    /// parity: extraction.ts:295-310, :547-550.
+    notes: bool,
     existing_ids: Arc<HashSet<String>>,
     captured: Mutex<Option<SessionFindings>>,
 }
@@ -966,17 +1061,24 @@ impl RunHandler for ExtractionHandler {
             );
         }
         let healed = lh_agent::extraction::heal_stringified_arrays(&p.args);
-        let filled = lh_agent::extraction::fill_findings(&healed);
+        let filled = if self.notes {
+            lh_agent::extraction::fill_notes_findings(&healed)
+        } else {
+            lh_agent::extraction::fill_findings(&healed)
+        };
         let findings: SessionFindings = match serde_json::from_value(filled.clone()) {
             Ok(f) => f,
             Err(e) => {
                 return invalid_submit_result(&e.to_string());
             }
         };
-        let problem = lh_agent::extraction::validate_session_anchors(&findings, &self.batch_ids)
-            .or_else(|| {
-                lh_agent::extraction::validate_findings_chains(&findings, &self.existing_ids)
-            });
+        let problem = if self.notes {
+            lh_agent::extraction::validate_findings_chains(&findings, &self.existing_ids)
+        } else {
+            lh_agent::extraction::validate_session_anchors(&findings, &self.batch_ids).or_else(
+                || lh_agent::extraction::validate_findings_chains(&findings, &self.existing_ids),
+            )
+        };
         if let Some(problem) = problem {
             return invalid_submit_result(&problem);
         }
@@ -1662,7 +1764,7 @@ async fn execute_one_batch(
     }
     set_phase(app, job_key, chat_id, ExtractionPhase::Extracting, part);
     let cancel = row_cancel(app, job_key).ok_or_else(|| abort_failure("aborted"))?;
-    let findings = extract_stage(app, job_key, chat_id, &view, &batch_ids, &cancel).await?;
+    let findings = extract_stage(app, job_key, chat_id, &view, &batch_ids, &cancel, false).await?;
 
     // The audit lock serializes audit + merge process-wide; a waiter
     // aborted while queued leaves without auditing.
@@ -2079,6 +2181,845 @@ impl App {
         }
         true
     }
+}
+
+// ─── the notes import door (F2d) ────────────────────────────────────────────
+
+/// One uploaded notes file at the service seam (no multipart types
+/// here; the HTTP route decomposes its form into these).
+/// TS: a `File` in `app/api/graph/import/route.ts` plus its resolved
+/// relative `filePath` (`:104-111`).
+#[derive(Debug, Clone)]
+pub struct ImportedFile {
+    /// Folder-relative identity path (never a disk path).
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Per-file import outcome. TS: the route's `ImportResult.outcome`
+/// (`app/api/graph/import/route.ts:29-31`), spec 04 §2.11/§2.16.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportOutcome {
+    Completed,
+    Failed,
+    Partial,
+    Aborted,
+    Busy,
+}
+
+impl ImportOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ImportOutcome::Completed => "completed",
+            ImportOutcome::Failed => "failed",
+            ImportOutcome::Partial => "partial",
+            ImportOutcome::Aborted => "aborted",
+            ImportOutcome::Busy => "busy",
+        }
+    }
+}
+
+/// One file's result, mirroring the route's `ImportResult` wire shape
+/// (spec 04 §2.16 step 7): `ok` is exactly `outcome == completed`;
+/// config refusals carry `code` (+ `missing` / `provider`+`slots`);
+/// pipeline (`NotesImportError`) outcomes carry `stats` = the partial
+/// merge stats; pre-pipeline refusals carry neither.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportFileResult {
+    pub request_index: usize,
+    pub file_path: String,
+    pub outcome: ImportOutcome,
+    pub ok: bool,
+    pub stats: Option<EmissionStats>,
+    pub error: Option<String>,
+    pub code: Option<String>,
+    pub missing: Vec<String>,
+    pub provider: Option<String>,
+    pub slots: Vec<String>,
+    pub notice: Option<String>,
+}
+
+impl ImportFileResult {
+    fn refused(request_index: usize, file_path: String, error: String) -> Self {
+        Self {
+            request_index,
+            file_path,
+            outcome: ImportOutcome::Failed,
+            ok: false,
+            stats: None,
+            error: Some(error),
+            code: None,
+            missing: Vec::new(),
+            provider: None,
+            slots: Vec::new(),
+            notice: None,
+        }
+    }
+}
+
+/// The notes door's failure channel. TS: `NotesImportError`
+/// (`extraction.ts:869-883`: outcome + partialStats + message), with
+/// the readiness refusals rethrown as-is beside it (:1659-1670).
+#[derive(Debug, thiserror::Error)]
+pub enum NotesImportError {
+    /// Same `src_` id already in flight. TS message verbatim
+    /// (`extraction.ts:1637`).
+    #[error("This file is already being imported. Try again when it finishes.")]
+    Busy(String),
+    #[error("{message}")]
+    Aborted {
+        stats: Box<EmissionStats>,
+        message: String,
+    },
+    #[error("{message}")]
+    Partial {
+        stats: Box<EmissionStats>,
+        message: String,
+    },
+    #[error("{message}")]
+    Failed {
+        stats: Box<EmissionStats>,
+        message: String,
+    },
+    /// `refuseIfStagesUnready` refusals, passthrough (no source write).
+    #[error(transparent)]
+    Admission(#[from] AdmissionError),
+}
+
+impl NotesImportError {
+    /// The TS outcome discriminator (`busy` carries no stats).
+    pub fn outcome(&self) -> ImportOutcome {
+        match self {
+            NotesImportError::Busy(_) => ImportOutcome::Busy,
+            NotesImportError::Aborted { .. } => ImportOutcome::Aborted,
+            NotesImportError::Partial { .. } => ImportOutcome::Partial,
+            NotesImportError::Failed { .. } | NotesImportError::Admission(_) => {
+                ImportOutcome::Failed
+            }
+        }
+    }
+
+    /// What merged before the failure (zero for busy/admission).
+    pub fn partial_stats(&self) -> EmissionStats {
+        match self {
+            NotesImportError::Aborted { stats, .. }
+            | NotesImportError::Partial { stats, .. }
+            | NotesImportError::Failed { stats, .. } => (**stats).clone(),
+            NotesImportError::Busy(_) | NotesImportError::Admission(_) => zero_stats(),
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            NotesImportError::Busy(m) => m.clone(),
+            NotesImportError::Aborted { message, .. }
+            | NotesImportError::Partial { message, .. }
+            | NotesImportError::Failed { message, .. } => message.clone(),
+            NotesImportError::Admission(e) => e.to_string(),
+        }
+    }
+}
+
+/// The notes view fed to the extractor. parity: extraction.ts:1455-1458
+/// (`notesView` — part suffix only when the file actually chunked).
+fn notes_view(file_path: &str, chunk: &str, part: Option<(usize, usize)>) -> String {
+    let suffix = match part {
+        Some((i, n)) if n > 1 => format!(" (part {i}/{n})"),
+        _ => String::new(),
+    };
+    format!("SOURCE (the author's personal notes): {file_path}{suffix}\n\n{chunk}")
+}
+
+/// One chunk job: extract → (audit gate: audit → merge → settle).
+/// `merged_stats` accumulates BEFORE settle runs, so a settle failure
+/// still reports the committed merge in the partial stats — the
+/// notes-only asymmetry (chat door counts the batch failed wholesale).
+/// parity: extraction.ts:1552-1585 (`runJob` body + `withAuditLock`).
+#[allow(clippy::too_many_arguments)]
+async fn execute_one_notes_chunk(
+    app: &App,
+    job_key: &str,
+    source_id: &str,
+    file_path: &str,
+    chunk: &str,
+    part: Option<(usize, usize)>,
+    imported_at: &str,
+    merged_stats: &mut EmissionStats,
+    chunk_cancel: &mut Option<CancellationToken>,
+) -> Result<EmissionStats, BatchFailure> {
+    let view = notes_view(file_path, chunk, part);
+    set_phase_notes(
+        app,
+        job_key,
+        source_id,
+        ExtractionPhase::Extracting,
+        file_path,
+        part,
+    );
+    let cancel = row_cancel(app, job_key).ok_or_else(|| abort_failure("aborted"))?;
+    *chunk_cancel = Some(cancel.clone());
+    let findings = extract_stage(
+        app,
+        job_key,
+        source_id,
+        &view,
+        &HashSet::new(),
+        &cancel,
+        true,
+    )
+    .await?;
+
+    set_phase_notes(
+        app,
+        job_key,
+        source_id,
+        ExtractionPhase::Waiting,
+        file_path,
+        part,
+    );
+    let rt = app.inner.extraction.clone();
+    let _guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(abort_failure(
+                "extraction aborted while waiting for the audit gate",
+            ));
+        }
+        guard = rt.audit_gate.lock() => guard,
+    };
+    if cancel.is_cancelled() {
+        return Err(abort_failure(
+            "extraction aborted while waiting for the audit gate",
+        ));
+    }
+    set_phase_notes(
+        app,
+        job_key,
+        source_id,
+        ExtractionPhase::Auditing,
+        file_path,
+        part,
+    );
+    let links = effective_auditor(app)
+        .audit(app, job_key, source_id, &findings, &cancel)
+        .await
+        .map_err(|e| match e {
+            AuditorError::Aborted(m) => abort_failure(m),
+            AuditorError::Failed(m) => soft_failure(m),
+        })?;
+    set_phase_notes(
+        app,
+        job_key,
+        source_id,
+        ExtractionPhase::Merging,
+        file_path,
+        part,
+    );
+    if cancel.is_cancelled() {
+        return Err(abort_failure("aborted"));
+    }
+    let now = now_iso();
+    let node_lines = app
+        .inner
+        .graph
+        .read_nodes()
+        .map_err(|e| soft_failure(e.to_string()))?;
+    let chain_lines = app
+        .inner
+        .graph
+        .read_chains()
+        .map_err(|e| soft_failure(e.to_string()))?;
+    let mut id_source = |prefix: &str| mint_random_id(prefix);
+    // Notes path: no coverage entries — the checkpoint is the sessions
+    // row stamped with the import's `imported_at`, not merge time.
+    let plan = merge_findings_plan(
+        &node_lines,
+        &chain_lines,
+        &findings,
+        &links,
+        source_id,
+        imported_at,
+        None,
+        &now,
+        &mut id_source,
+    );
+    for op in &plan.ops {
+        let applied = match op {
+            LedgerOp::AppendNode(node) => app.inner.graph.append_node(node),
+            LedgerOp::AppendChain(chain) => app.inner.graph.append_chain(chain),
+            LedgerOp::RewriteChains(kept) => app.inner.graph.rewrite_chains(kept),
+            // The notes plan never emits coverage ops.
+            LedgerOp::AppendCoverage(entry) => app.inner.graph.append_coverage(entry),
+            LedgerOp::AppendCheckpoint(cp) => app.inner.graph.append_checkpoint(cp),
+        };
+        applied.map_err(|e| soft_failure(e.to_string()))?;
+    }
+    // Capture the committed merge BEFORE layout can fail (see fn doc).
+    merged_stats.nodes += plan.stats.nodes;
+    if let Some(chains) = merged_stats.chains.as_mut() {
+        *chains += plan.stats.chains.unwrap_or(0);
+    }
+    if let Some(dropped) = plan.stats.dropped_chains {
+        merged_stats.dropped_chains = Some(merged_stats.dropped_chains.unwrap_or(0) + dropped);
+    }
+    rt.settler().settle().await.map_err(soft_failure)?;
+    Ok(plan.stats)
+}
+
+/// Serial per-chunk execution with the notes outcome law: an abort
+/// stops the loop (later chunks never start); a non-abort failure is
+/// isolated and the loop goes on; a non-abort failure whose chunk
+/// signal IS aborted (cleanup masked the abort) is wrapped as an
+/// abort so no later chunk starts either. Earlier merges and billed
+/// usage are kept.
+/// parity: extraction.ts:1520-1610 (`runNotesExtraction`).
+#[allow(clippy::too_many_arguments)]
+async fn run_notes_extraction(
+    app: &App,
+    source_id: &str,
+    file_path: &str,
+    text: &str,
+    imported_at: &str,
+) -> Result<EmissionStats, NotesImportError> {
+    let settings = app.inner.settings.load().unwrap_or_default();
+    let chunk_tokens = settings.extraction_chunk_tokens();
+    let chunks = chunk_notes(text, chunk_tokens);
+    let total = chunks.len();
+    let mut merged_stats = zero_stats();
+    let mut settled: Vec<Result<EmissionStats, BatchFailure>> = Vec::new();
+
+    for (index, chunk) in chunks.iter().enumerate() {
+        let part = if total > 1 {
+            Some((index + 1, total))
+        } else {
+            None
+        };
+        let job_key = match part {
+            Some((i, _)) => format!("{source_id}#{i}"),
+            None => source_id.to_string(),
+        };
+        // The preparation row becomes the first real chunk, keeping
+        // its controller/start stamp (extraction.ts:1549-1555).
+        if index == 0 && part.is_some() {
+            let mut rows = app.inner.extraction.rows.lock().unwrap();
+            if let Some(mut row) = rows.remove(source_id) {
+                row.key = job_key.clone();
+                rows.insert(job_key.clone(), row);
+            }
+        }
+        let mut chunk_cancel: Option<CancellationToken> = None;
+        let t0 = Instant::now();
+        let result = execute_one_notes_chunk(
+            app,
+            &job_key,
+            source_id,
+            file_path,
+            chunk,
+            part,
+            imported_at,
+            &mut merged_stats,
+            &mut chunk_cancel,
+        )
+        .await;
+        // Notes-only abort-wrap (extraction.ts:1593-1602).
+        let result = match result {
+            Err(f) if !f.aborted && chunk_cancel.as_ref().is_some_and(|t| t.is_cancelled()) => {
+                Err(abort_failure(format!(
+                    "Notes import aborted; job cleanup failed: {}",
+                    f.message
+                )))
+            }
+            other => other,
+        };
+        persist_source_usage(
+            app,
+            &job_key,
+            source_id,
+            t0.elapsed().as_millis() as i64,
+            result.as_ref().ok().cloned(),
+        );
+        finish_row(app, &job_key, source_id);
+        let aborted = matches!(&result, Err(f) if f.aborted);
+        settled.push(result);
+        if aborted {
+            break;
+        }
+    }
+
+    let rejected: Vec<&BatchFailure> = settled.iter().filter_map(|r| r.as_ref().err()).collect();
+    if !rejected.is_empty() || settled.len() != total {
+        let aborted = rejected.iter().any(|f| f.aborted);
+        let any_ok = settled.iter().any(Result::is_ok);
+        let details = rejected
+            .iter()
+            .map(|f| f.message.clone())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let message = if details.is_empty() {
+            "Notes import did not complete".to_string()
+        } else {
+            details
+        };
+        let stats = Box::new(merged_stats.clone());
+        return Err(if aborted {
+            NotesImportError::Aborted { stats, message }
+        } else if any_ok {
+            NotesImportError::Partial { stats, message }
+        } else {
+            NotesImportError::Failed { stats, message }
+        });
+    }
+    let mut stats = zero_stats();
+    for result in &settled {
+        let Ok(s) = result else {
+            unreachable!("all fulfilled past the rejected check")
+        };
+        stats.nodes += s.nodes;
+        if let Some(chains) = stats.chains.as_mut() {
+            *chains += s.chains.unwrap_or(0);
+        }
+        if let Some(dropped) = s.dropped_chains {
+            stats.dropped_chains = Some(stats.dropped_chains.unwrap_or(0) + dropped);
+        }
+    }
+    Ok(stats)
+}
+
+/// The format-agnostic front door over ONE decoded text.
+/// parity: extraction.ts:1634-1673 (`importNotes`) — claim the
+/// source exclusion FIRST (busy refuses before any write), run
+/// preparation under a queued row (abort → write-free aborted,
+/// preparation failure → failed with the classified line), readiness
+/// (`refuseIfStagesUnready`; `graph.enabled` does NOT gate imports),
+/// then `on_admitted` (source-directory registration), then the
+/// source upsert, then the chunked pipeline. The claim is released
+/// and the source row finished in `finally` on every path.
+pub async fn import_notes_text(
+    app: &App,
+    file_path: &str,
+    text: &str,
+) -> Result<EmissionStats, NotesImportError> {
+    import_notes_text_admit(app, file_path, text, |path| {
+        app.inner
+            .source_organization
+            .register_imported_source(&app.inner.graph, path)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+async fn import_notes_text_admit<F>(
+    app: &App,
+    file_path: &str,
+    text: &str,
+    on_admitted: F,
+) -> Result<EmissionStats, NotesImportError>
+where
+    F: FnOnce(&str) -> Result<(), String>,
+{
+    use lh_core::notes_limits::notes_source_id;
+    let id = notes_source_id(file_path);
+    let rt = app.inner.extraction.clone();
+    {
+        let mut in_flight = rt.in_flight.lock().unwrap();
+        if in_flight.contains(&id) {
+            return Err(NotesImportError::Busy(
+                "This file is already being imported. Try again when it finishes.".to_string(),
+            ));
+        }
+        in_flight.insert(id.clone());
+    }
+    let outcome: Result<EmissionStats, NotesImportError> = async {
+        // Preparation (catalog hydration) inside the SAME exclusion,
+        // advertised by a queued notes row so status/abort see it.
+        let mut preparing = false;
+        if let Some(prepare) = &app.inner.config.prepare_stages {
+            set_phase_notes(app, &id, &id, ExtractionPhase::Queued, file_path, None);
+            preparing = true;
+            let cancel = row_cancel(app, &id).unwrap_or_else(CancellationToken::new);
+            let mut fut = prepare();
+            let prepared = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(Aborted),
+                r = &mut fut => r,
+            };
+            if prepared.is_err() && !cancel.is_cancelled() {
+                // Preparation threw without an abort (extraction.ts:1652-1655):
+                // failed with the classified line, before any write. The
+                // seam's sentinel carries no error text, so the classifier
+                // sees "aborted" and lands on its generic line.
+                return Err(NotesImportError::Failed {
+                    stats: Box::new(zero_stats()),
+                    message: format_extraction_error("aborted"),
+                });
+            }
+            if cancel.is_cancelled() {
+                return Err(NotesImportError::Aborted {
+                    stats: Box::new(zero_stats()),
+                    message: "Notes import cancelled before admission.".to_string(),
+                });
+            }
+        }
+        let _ = preparing;
+        // Readiness refusals precede every persistent write; the
+        // `graph.enabled` master switch is not consulted (TS law —
+        // only the automatic trigger and graph tools read it).
+        refuse_if_unready(app)?;
+        on_admitted(file_path).map_err(|e| NotesImportError::Failed {
+            stats: Box::new(zero_stats()),
+            message: e,
+        })?;
+        let imported_at = now_iso();
+        app.inner
+            .graph
+            .upsert_source(&NotesSource {
+                id: id.clone(),
+                file_path: file_path.to_string(),
+                imported_at: imported_at.clone(),
+                content_fp: None,
+                extractions: None,
+                extra: Default::default(),
+            })
+            .map_err(|e| NotesImportError::Failed {
+                stats: Box::new(zero_stats()),
+                message: e.to_string(),
+            })?;
+        run_notes_extraction(app, &id, file_path, text, &imported_at).await
+    }
+    .await;
+    rt.in_flight.lock().unwrap().remove(&id);
+    finish_row(app, &id, &id);
+    outcome
+}
+
+/// A PDF becomes page-marked Markdown for the chunker; refusals carry
+/// the route's exact strings. The page cap is checked before any page
+/// is read (count probe only). Markdown itself comes from the
+/// lh-media pdfium port (`PdfiumEngine::extract` — the D4 engine; its
+/// divergence from pdfjs text items is deviation D28), re-shaped from
+/// `pdf_extract`'s per-page stream into `joinPages` form (text pages
+/// only, `--- Page N ---\n\n…` joined by blank lines). Image-only
+/// census rides `PdfInfo` (no text glyphs + at least one image).
+/// parity: app/api/graph/import/route.ts:60-82, pdf-markdown.ts:294-296.
+fn pdf_notes_text(bytes: &[u8]) -> Result<(String, String), String> {
+    use lh_core::notes_limits::{
+        check_pdf_page_count, pdf_import_notice, PDF_OCR_UNSUPPORTED_MESSAGE,
+        PDF_UNREADABLE_MESSAGE,
+    };
+    use lh_media::PdfEngine;
+    let unreadable = || PDF_UNREADABLE_MESSAGE.to_string();
+    let page_count = lh_media::PdfiumEngine
+        .page_count(bytes)
+        .map_err(|_| unreadable())?;
+    check_pdf_page_count(page_count)?;
+    let info = lh_media::PdfiumEngine
+        .info(bytes, "import.pdf")
+        .map_err(|_| unreadable())?;
+    let extracted = lh_media::PdfiumEngine
+        .extract(bytes, "all")
+        .map_err(|_| unreadable())?;
+
+    // Split the extract stream back into (page, markdown) pairs.
+    let mut pages: Vec<(usize, Vec<String>)> = Vec::new();
+    for line in extracted.lines() {
+        let header = line
+            .strip_prefix("--- Page ")
+            .and_then(|rest| rest.strip_suffix(" ---"))
+            .and_then(|n| n.parse::<usize>().ok());
+        match header {
+            Some(n) => pages.push((n, Vec::new())),
+            None => {
+                if let Some((_, body)) = pages.last_mut() {
+                    body.push(line.to_string());
+                }
+            }
+        }
+    }
+    let text_length: std::collections::HashMap<usize, usize> =
+        info.pages.iter().map(|p| (p.page, p.text_length)).collect();
+    let parts: Vec<String> = pages
+        .iter()
+        .filter(|(n, _)| text_length.get(n).copied().unwrap_or(0) > 0)
+        .map(|(n, body)| format!("--- Page {n} ---\n\n{}", body.join("\n")))
+        .collect();
+    if parts.is_empty() {
+        return Err(PDF_OCR_UNSUPPORTED_MESSAGE.to_string());
+    }
+    let skipped = info
+        .pages
+        .iter()
+        .filter(|p| p.text_length == 0 && p.image_count > 0)
+        .count();
+    Ok((parts.join("\n\n"), pdf_import_notice(skipped)))
+}
+
+enum PreparedNotes {
+    Ready {
+        text: String,
+        notice: Option<String>,
+    },
+    Refused(String),
+}
+
+/// Per-file pre-pipeline validation + decoding, in TS order: unsafe
+/// path, unsupported extension, per-file size, then PDF-by-magic or
+/// the plain-text zero-byte heuristic + WHATWG decode. Refusals never
+/// register a source or call a model.
+/// parity: app/api/graph/import/route.ts:60-82,109-111 (path check is
+/// whole-request there; at this service seam it is per-file so one
+/// bad path cannot block its siblings — the HTTP route keeps the
+/// pre-flight law), lib/notes-import-limits.ts (lh-core mirror).
+fn prepare_notes_file(file: &ImportedFile) -> PreparedNotes {
+    use lh_core::notes_limits::{
+        check_file_size, check_plain_text_bytes, is_pdf_bytes, supported_import_extension,
+        valid_notes_path, NOT_PLAIN_TEXT_MESSAGE, UNSAFE_IMPORT_PATH_MESSAGE,
+        UNSUPPORTED_TYPE_MESSAGE,
+    };
+    let file_name = file.path.rsplit('/').next().unwrap_or_default();
+    if !valid_notes_path(&file.path, file_name) {
+        return PreparedNotes::Refused(UNSAFE_IMPORT_PATH_MESSAGE.to_string());
+    }
+    if !supported_import_extension(file_name) {
+        return PreparedNotes::Refused(UNSUPPORTED_TYPE_MESSAGE.to_string());
+    }
+    if let Err(e) = check_file_size(file.bytes.len() as u64) {
+        return PreparedNotes::Refused(e);
+    }
+    if is_pdf_bytes(&file.bytes) {
+        return match pdf_notes_text(&file.bytes) {
+            Ok((text, notice)) => PreparedNotes::Ready {
+                text,
+                notice: Some(notice),
+            },
+            Err(e) => PreparedNotes::Refused(e),
+        };
+    }
+    if let Err(e) = check_plain_text_bytes(&file.bytes) {
+        // NOT_PLAIN_TEXT_MESSAGE ("This file isn't plain text.").
+        debug_assert_eq!(e, NOT_PLAIN_TEXT_MESSAGE);
+        return PreparedNotes::Refused(e);
+    }
+    PreparedNotes::Ready {
+        text: lh_core::text_decode::decode(&file.bytes),
+        notice: None,
+    }
+}
+
+/// The batch door behind `App::import_notes`: files are prepared and
+/// imported strictly in order (one file's failure never blocks the
+/// next; the TS route's 3-wide pool is transport concurrency — the
+/// client sends one file per request — and serial service calls keep
+/// faux/extractor queue order deterministic). Results are in request
+/// order (the route's completion order differs; clients key on
+/// `requestIndex` either way). An empty batch is the route's
+/// whole-request `"no files"` refusal, surfaced as the typed error.
+pub async fn import_notes_batch(
+    app: &App,
+    files: Vec<ImportedFile>,
+) -> Result<Vec<ImportFileResult>, NotesImportError> {
+    if files.is_empty() {
+        return Err(NotesImportError::Failed {
+            stats: Box::new(zero_stats()),
+            message: lh_core::notes_limits::NO_FILES_MESSAGE.to_string(),
+        });
+    }
+    let mut results = Vec::with_capacity(files.len());
+    for (request_index, file) in files.into_iter().enumerate() {
+        let file_path = file.path.clone();
+        let prepared = prepare_notes_file(&file);
+        let result = match prepared {
+            PreparedNotes::Refused(error) => {
+                ImportFileResult::refused(request_index, file_path, error)
+            }
+            PreparedNotes::Ready { text, notice } => {
+                match import_notes_text(app, &file_path, &text).await {
+                    Ok(stats) => ImportFileResult {
+                        request_index,
+                        file_path,
+                        outcome: ImportOutcome::Completed,
+                        ok: true,
+                        stats: Some(stats),
+                        error: None,
+                        code: None,
+                        missing: Vec::new(),
+                        provider: None,
+                        slots: Vec::new(),
+                        notice,
+                    },
+                    Err(NotesImportError::Admission(
+                        e @ AdmissionError::ModelsNotConfigured { .. },
+                    )) => {
+                        let AdmissionError::ModelsNotConfigured { missing } = e else {
+                            unreachable!()
+                        };
+                        ImportFileResult {
+                            request_index,
+                            file_path,
+                            outcome: ImportOutcome::Failed,
+                            ok: false,
+                            stats: None,
+                            error: Some(
+                                "No model configured — set up your models first".to_string(),
+                            ),
+                            code: Some("models_not_configured".to_string()),
+                            missing,
+                            provider: None,
+                            slots: Vec::new(),
+                            notice: None,
+                        }
+                    }
+                    Err(NotesImportError::Admission(
+                        e @ AdmissionError::ProviderKeyMissing { .. },
+                    )) => {
+                        let AdmissionError::ProviderKeyMissing {
+                            provider,
+                            slots,
+                            error,
+                        } = e
+                        else {
+                            unreachable!()
+                        };
+                        ImportFileResult {
+                            request_index,
+                            file_path,
+                            outcome: ImportOutcome::Failed,
+                            ok: false,
+                            stats: None,
+                            error: Some(error),
+                            code: Some("provider_key_missing".to_string()),
+                            missing: Vec::new(),
+                            provider: Some(provider),
+                            slots,
+                            notice: None,
+                        }
+                    }
+                    Err(e @ NotesImportError::Admission(_)) => ImportFileResult {
+                        request_index,
+                        file_path,
+                        outcome: ImportOutcome::Failed,
+                        ok: false,
+                        stats: None,
+                        error: Some(e.message()),
+                        code: None,
+                        missing: Vec::new(),
+                        provider: None,
+                        slots: Vec::new(),
+                        notice: None,
+                    },
+                    Err(e) => ImportFileResult {
+                        request_index,
+                        file_path,
+                        outcome: e.outcome(),
+                        ok: false,
+                        stats: Some(e.partial_stats()),
+                        error: Some(e.message()),
+                        code: None,
+                        missing: Vec::new(),
+                        provider: None,
+                        slots: Vec::new(),
+                        notice: None,
+                    },
+                }
+            }
+        };
+        results.push(result);
+    }
+    Ok(results)
+}
+
+/// The source directory read: chats + notes sources + missing
+/// provenance ghosts, over the organization document.
+/// parity: src/server/source-organization.ts:15-28 (`read()`).
+/// `change()` stays deferred (folder/source organization actions are
+/// store-level already; the chat-rename branch routes to
+/// `App::rename_chat`).
+pub fn source_directory(
+    app: &App,
+) -> Result<lh_store::source_organization::SourceDirectory, String> {
+    use lh_store::source_organization::{
+        source_file_label, SourceDirectory, SourceEntry, SourceEntryKind,
+    };
+    let organization = app
+        .inner
+        .source_organization
+        .read()
+        .map_err(|e| e.to_string())?;
+    let mut entries: Vec<SourceEntry> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let put =
+        |entry: SourceEntry, entries: &mut Vec<SourceEntry>, index: &mut HashMap<String, usize>| {
+            // JS Map semantics: rewriting an id keeps its first position.
+            match index.get(&entry.id) {
+                Some(&i) => entries[i] = entry,
+                None => {
+                    index.insert(entry.id.clone(), entries.len());
+                    entries.push(entry);
+                }
+            }
+        };
+    let chats = app.inner.chats.list().map_err(|e| e.to_string())?;
+    for record in &chats {
+        let chat_kind = match record.kind() {
+            ChatKind::Teach => "teach",
+            ChatKind::Practice => "practice",
+        };
+        put(
+            SourceEntry {
+                id: record.id().to_string(),
+                kind: SourceEntryKind::Chat,
+                chat_kind: Some(chat_kind.to_string()),
+                label: Some(record.title().to_string()),
+                created_at: Some(record.created_at().to_string()),
+                file_path: None,
+            },
+            &mut entries,
+            &mut index,
+        );
+    }
+    let sources = app.inner.graph.read_sources().map_err(|e| e.to_string())?;
+    for source in &sources {
+        let label = organization
+            .placement_of(&source.id)
+            .and_then(|p| p.name)
+            .unwrap_or_else(|| source_file_label(&source.file_path));
+        put(
+            SourceEntry {
+                id: source.id.clone(),
+                kind: SourceEntryKind::Notes,
+                chat_kind: None,
+                label: Some(label),
+                created_at: Some(source.imported_at.clone()),
+                file_path: Some(source.file_path.clone()),
+            },
+            &mut entries,
+            &mut index,
+        );
+    }
+    let node_lines = app.inner.graph.read_nodes().map_err(|e| e.to_string())?;
+    let chain_lines = app.inner.graph.read_chains().map_err(|e| e.to_string())?;
+    for node in get_graph(&node_lines, &chain_lines).nodes {
+        for point in node.provenance {
+            if !index.contains_key(&point.chat_id) {
+                put(
+                    SourceEntry {
+                        id: point.chat_id.clone(),
+                        kind: SourceEntryKind::Missing,
+                        chat_kind: None,
+                        label: None,
+                        created_at: None,
+                        file_path: None,
+                    },
+                    &mut entries,
+                    &mut index,
+                );
+            }
+        }
+    }
+    Ok(SourceDirectory {
+        organization,
+        sources: entries,
+    })
 }
 
 /// The graph write channel after a settled turn: fire extraction once

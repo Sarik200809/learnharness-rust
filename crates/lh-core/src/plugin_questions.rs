@@ -715,6 +715,13 @@ pub struct PluginProblemSubmissionImages {
 /// `preparePluginProblemSubmissionImages` (`plugin-submissions.ts:130-139`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginProblemSubmission {
+    pub problem_id: String,
+    pub plugin_id: String,
+    pub type_id: String,
+    pub contract_version: u64,
+    pub submission: Value,
+    pub thinking: String,
+    pub submitted_at: String,
     pub images: Option<PluginProblemSubmissionImages>,
 }
 
