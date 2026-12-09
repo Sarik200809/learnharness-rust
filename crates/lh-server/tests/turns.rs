@@ -29,6 +29,8 @@ async fn app_with(scripts: Vec<FauxScript>) -> (App, tempfile::TempDir) {
         faux_scripts: Some(Arc::new(Mutex::new(VecDeque::from(scripts)))),
         job_faux_scripts: None,
         enable_compaction: true,
+        enable_extraction: true,
+        prepare_stages: None,
     };
     (App::start(config).await.expect("start"), dir)
 }
@@ -240,6 +242,8 @@ async fn no_model_configured_is_refused() {
         faux_scripts: None,
         job_faux_scripts: None,
         enable_compaction: true,
+        enable_extraction: true,
+        prepare_stages: None,
     };
     let app = App::start(config).await.unwrap();
     assert!(matches!(

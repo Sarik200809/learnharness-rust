@@ -884,7 +884,7 @@ async fn execute_show_image(app: &App, chat_id: &str, args: &Value) -> ToolResul
 /// `reasoning ?? 0` persist as explicit 0.
 /// parity: learnharness/src/agent/teacher-agent.ts:432-441,
 /// learnharness/src/server/chat-handler.ts:642-652 — spec 03 §6.2
-fn call_usage_from_message_end(event: &Value) -> Option<CallUsage> {
+pub(crate) fn call_usage_from_message_end(event: &Value) -> Option<CallUsage> {
     if event.get("type").and_then(Value::as_str) != Some("message_end") {
         return None;
     }
@@ -1350,6 +1350,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
     // durability (reloaded record), never replay input.
     let mut settle_failed = pi_threw;
     let mut run_error = error;
+    let mut save_ok = true;
     let persisted: Vec<Value> = match save(app, &record) {
         Ok(()) => {
             let persisted = record.messages().to_vec();
@@ -1358,6 +1359,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         }
         Err(e) => {
             settle_failed = true;
+            save_ok = false;
             if run_error.is_none() {
                 run_error = Some(e.to_string());
             }
@@ -1370,6 +1372,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
     // save and regardless of run error — TS `onFinish`
     // (chat-handler.ts:884-898): aborted steps were never collected,
     // earlier completed steps still append.
+    let mut usage_failed = false;
     if !settle_failed || !pi_threw {
         let steps = std::mem::take(&mut *handler.steps.lock().unwrap());
         if let Some(entry) = turn_usage_entry(
@@ -1381,11 +1384,19 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         ) {
             if let Err(e) = append_turn_usage_entry(&app.inner.chats, chat_id, entry) {
                 settle_failed = true;
+                usage_failed = true;
                 if run_error.is_none() {
                     run_error = Some(e.to_string());
                 }
             }
         }
+    }
+    // THE EXTRACTION TRIGGER (chat-handler.ts:904-909, turn-service.ts:
+    // 109-139): after the canonical save + usage append, fire-and-forget
+    // — never awaited here; every gate (switch, practice, threshold)
+    // lives inside `trigger_extraction`.
+    if save_ok && !usage_failed {
+        crate::extraction::trigger_extraction(app, chat_id);
     }
     let handoff = run_error.is_none() && !settle_failed && probe_done && kind == AgentKind::Prober;
     Ok(RunOutcome {
@@ -1646,7 +1657,12 @@ mod tests {
         .to_string()
     }
 
-    fn custom_auth(auth_mode: &str, binding_id: &str, file_key_base_url: Option<&str>, file_key: Option<&str>) -> String {
+    fn custom_auth(
+        auth_mode: &str,
+        binding_id: &str,
+        file_key_base_url: Option<&str>,
+        file_key: Option<&str>,
+    ) -> String {
         let mut binding = json!({
             "version": 1, "id": binding_id, "baseUrl": CUSTOM_BASE, "authMode": auth_mode
         });
@@ -1662,7 +1678,10 @@ mod tests {
         auth.to_string()
     }
 
-    async fn app_with_custom_files(settings_json: &str, auth_json: &str) -> (App, tempfile::TempDir) {
+    async fn app_with_custom_files(
+        settings_json: &str,
+        auth_json: &str,
+    ) -> (App, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -1676,6 +1695,8 @@ mod tests {
             faux_scripts: None,
             job_faux_scripts: None,
             enable_compaction: true,
+            enable_extraction: true,
+            prepare_stages: None,
         };
         (App::start(config).await.expect("start"), dir)
     }
@@ -1689,7 +1710,12 @@ mod tests {
             CUSTOM_BINDING_ID,
             json!([{"id": "m1", "image": true, "context": 128000}]),
         );
-        let auth = custom_auth("apiKey", CUSTOM_BINDING_ID, Some(CUSTOM_BASE), Some("file-key"));
+        let auth = custom_auth(
+            "apiKey",
+            CUSTOM_BINDING_ID,
+            Some(CUSTOM_BASE),
+            Some("file-key"),
+        );
         let (app, _dir) = app_with_custom_files(&settings, &auth).await;
         let spec = resolve_model(&app, None).expect("ready custom slot resolves");
         assert_eq!(spec.provider, "custom");
@@ -1725,7 +1751,12 @@ mod tests {
             // Binding nonce mismatch.
             (
                 custom_settings("apiKey", CUSTOM_BINDING_ID, json!([{"id": "m1"}])),
-                custom_auth("apiKey", "ffffffffffffffffffffffffffffffff", Some(CUSTOM_BASE), Some("file-key")),
+                custom_auth(
+                    "apiKey",
+                    "ffffffffffffffffffffffffffffffff",
+                    Some(CUSTOM_BASE),
+                    Some("file-key"),
+                ),
                 "binding id mismatch",
             ),
             // No binding record at all.
@@ -1743,7 +1774,12 @@ mod tests {
             // Mode in settings disagrees with the binding's mode.
             (
                 custom_settings("keyless", CUSTOM_BINDING_ID, json!([{"id": "m1"}])),
-                custom_auth("apiKey", CUSTOM_BINDING_ID, Some(CUSTOM_BASE), Some("file-key")),
+                custom_auth(
+                    "apiKey",
+                    CUSTOM_BINDING_ID,
+                    Some(CUSTOM_BASE),
+                    Some("file-key"),
+                ),
                 "mode mismatch",
             ),
         ];

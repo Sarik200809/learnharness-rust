@@ -142,6 +142,9 @@ configured + verified live on the installed app).
 Status: D1 done. D2 done — runner/wake/abort/recovery/dispatch in lh-server,
 FIFO-8 sidecar pool (12 node tests), probe scans, settlement split; interim
 kind runners + admission subset logged as D18/D19 (decls still hidden).
+D4 done (resumed wave) — pdfium engine, pdf tools, driver-loop reader with
+unread gate, researcher pdf tools, pdf decl enabled; D18/D19/D20 discharged
+for pdf (D28 engine divergence). F2b (extraction service) running.
 D3 done — researcher real (5 search providers, web_fetch, research decl
 enabled); deviations D20 (pdf tools deferred), D21 (readability approx),
 D22 (SSRF guard missing, hardening next).
@@ -169,6 +172,9 @@ TS-computed golden values (teach 32 slots/6257 tok, practice 5/758 uncovered on
 empty ledger); SHA-256 via `sha2` crate (central swap from agent's hand-rolled).
 F2a done (resumed wave) — graph core (merge/simplify/BM25/digest/chunk) + ledger
 store byte-identical on all golden files; deviations D24–D27.
+F2b done — extraction service (registry/audit gate/trigger/manual API/coverage/
+abort) + extractor submit loop end-to-end; auditor stub + settler no-op are
+deviations D29/D30 until F2c/layout batches.
 
 F2 design (09 Dec 2026): extraction is NOT a job kind (own registry/audit-lock/
 single-flight in `lh-server::extraction`); prompts/validators in `lh-agent`.

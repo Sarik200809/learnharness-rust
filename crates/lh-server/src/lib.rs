@@ -16,6 +16,7 @@
 //! - `subscribe() -> broadcast::Receiver<AppEvent>`
 
 pub mod compaction;
+pub mod extraction;
 pub mod pricing;
 pub mod search;
 pub mod view;
@@ -32,5 +33,10 @@ mod project;
 mod turn;
 
 pub use app::{App, AppConfig, AppError, AppEvent, SettingsSummary};
+pub use extraction::{
+    Aborted, AdmissionError, Auditor, ExtractionKind, ExtractionPhase, ExtractionRuntime,
+    LayoutSettler, NoopLayoutSettler, PrepareStages, RunExtractionError, RunningExtractionView,
+    SessionCoverage, StartOutcome, StubAuditor,
+};
 pub use lh_pi_protocol::{ModelCost, ModelCostTier, ModelInfo};
 pub use view::*;

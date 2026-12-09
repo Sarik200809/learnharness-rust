@@ -180,6 +180,8 @@ async fn show_image_end_to_end() {
         faux_scripts: Some(Arc::new(Mutex::new(VecDeque::from(scripts)))),
         job_faux_scripts: None,
         enable_compaction: true,
+        enable_extraction: true,
+        prepare_stages: None,
     };
     let app = App::start(config).await.expect("start");
     let mut rx = app.subscribe();

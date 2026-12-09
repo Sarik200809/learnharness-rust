@@ -2,6 +2,7 @@
 //! `src/agent/tools.ts` in the TypeScript reference.
 
 mod decls;
+pub mod extraction;
 pub mod heal;
 pub mod options;
 pub use options::{answer_tool_result, display_options, question_kind, DisplayOption};

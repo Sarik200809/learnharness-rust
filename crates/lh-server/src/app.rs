@@ -33,7 +33,7 @@ pub enum AppError {
 }
 
 /// Where data lives and how to reach Pi.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     /// `LH_DATA_DIR` (chats/, settings.json, …).
     pub data_dir: PathBuf,
@@ -57,6 +57,31 @@ pub struct AppConfig {
     /// shape in `ensureCompacted`, compaction.ts:312) — the service is
     /// pinned directly with injected summarizers in tests.
     pub enable_compaction: bool,
+    /// The extraction master switch for the TURN-SETTLEMENT trigger
+    /// (default `true`). Manual `start_extraction` calls ignore it,
+    /// exactly as TS's manual route ignores `graph.enabled`
+    /// (spec 04 §2.4) — the `NODE_ENV === "test"` trigger skip's Rust
+    /// analogue.
+    pub enable_extraction: bool,
+    /// Test seam: awaited under a `queued` row during extraction
+    /// admission (catalog hydration in production). `None` = no
+    /// preparation await. See `crate::extraction::PrepareStages`.
+    pub prepare_stages: Option<crate::extraction::PrepareStages>,
+}
+
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("data_dir", &self.data_dir)
+            .field("auth_file", &self.auth_file)
+            .field("sidecar", &self.sidecar)
+            .field("faux_scripts", &self.faux_scripts.is_some())
+            .field("job_faux_scripts", &self.job_faux_scripts.is_some())
+            .field("enable_compaction", &self.enable_compaction)
+            .field("enable_extraction", &self.enable_extraction)
+            .field("prepare_stages", &self.prepare_stages.is_some())
+            .finish()
+    }
 }
 
 impl AppConfig {
@@ -71,6 +96,8 @@ impl AppConfig {
             faux_scripts: None,
             job_faux_scripts: None,
             enable_compaction: true,
+            enable_extraction: true,
+            prepare_stages: None,
         }
     }
 }
@@ -110,6 +137,13 @@ pub enum AppEvent {
     /// spec 03 §4.1).
     JobsChanged {
         chat_id: String,
+    },
+    /// An extraction run for a chat changed phase (`running: true`) or
+    /// finished (`false`). TS: `activity-changed` emissions from the
+    /// extraction registry (`extraction.ts:1022,1030,1364`).
+    ExtractionChanged {
+        chat_id: String,
+        running: bool,
     },
 }
 
@@ -183,6 +217,12 @@ pub(crate) struct Inner {
     /// Web-fetch seam slot: `None` = the production reqwest fetcher;
     /// `set_web_fetch` injects a stub in tests.
     pub web_fetch: Mutex<Option<Arc<dyn crate::search::WebFetch>>>,
+    /// The graph ledger store (`<data>/graph`). All graph writes go
+    /// through `crate::extraction` (the sole graph writer).
+    pub graph: lh_store::GraphStore,
+    /// The extraction registry: run rows, single-flight claims,
+    /// stored errors, the audit gate (TS `__lhExtractionRuns`).
+    pub extraction: Arc<crate::extraction::ExtractionRuntime>,
 }
 
 /// The LearnHarness service. Clone freely.
@@ -235,6 +275,7 @@ impl App {
                 config.faux_scripts.clone(),
             ));
         let jobs = lh_store::JobStore::new(&config.data_dir);
+        let graph = lh_store::GraphStore::new(&config.data_dir);
         Ok(App {
             inner: Arc::new(Inner {
                 config,
@@ -256,6 +297,8 @@ impl App {
                 search_provider: Mutex::new(None),
                 search_provider_injected: Mutex::new(false),
                 web_fetch: Mutex::new(None),
+                graph,
+                extraction: Arc::new(crate::extraction::ExtractionRuntime::new()),
             }),
         })
     }
@@ -304,10 +347,7 @@ impl App {
     /// honestly-unavailable). Tests inject stub providers; production
     /// never calls this — the live resolver composes per call. Marked
     /// injected so an explicit `None` means keyless, not "resolve".
-    pub fn set_search_provider(
-        &self,
-        provider: Option<Arc<dyn crate::search::SearchProvider>>,
-    ) {
+    pub fn set_search_provider(&self, provider: Option<Arc<dyn crate::search::SearchProvider>>) {
         *self.inner.search_provider.lock().unwrap() = provider;
         *self.inner.search_provider_injected.lock().unwrap() = true;
     }
@@ -315,9 +355,7 @@ impl App {
     /// The search provider for one tool call: the injected override
     /// when set, else the live settings/keys resolution (fresh).
     /// TS: the runner's `searchProvider` seam (runner.ts:379).
-    pub(crate) fn search_provider_seam(
-        &self,
-    ) -> Option<Arc<dyn crate::search::SearchProvider>> {
+    pub(crate) fn search_provider_seam(&self) -> Option<Arc<dyn crate::search::SearchProvider>> {
         if *self.inner.search_provider_injected.lock().unwrap() {
             self.inner.search_provider.lock().unwrap().clone()
         } else {

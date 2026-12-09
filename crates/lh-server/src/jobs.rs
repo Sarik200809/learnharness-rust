@@ -465,7 +465,8 @@ pub(crate) fn provider_key_present(app: &App, provider: &str) -> bool {
 }
 
 /// TS `providerKeyMissing` envelope error line (settings.ts:172-180).
-fn provider_key_missing_error(provider: &str) -> String {
+/// `pub(crate)`: shared with the extraction admission seam.
+pub(crate) fn provider_key_missing_error(provider: &str) -> String {
     if provider == "claude-code" {
         return "Claude Code is unavailable. Enable and set it up in Settings → Providers."
             .to_string();
@@ -3273,6 +3274,8 @@ mod tests {
             )))),
             job_faux_scripts: Some(Arc::new(Mutex::new(map))),
             enable_compaction: true,
+            enable_extraction: true,
+            prepare_stages: None,
         };
         (App::start(config).await.unwrap(), dir)
     }

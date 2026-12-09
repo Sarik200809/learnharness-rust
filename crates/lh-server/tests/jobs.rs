@@ -46,6 +46,8 @@ async fn app_with(
         faux_scripts: Some(Arc::new(Mutex::new(VecDeque::from(turn_scripts)))),
         job_faux_scripts: Some(Arc::new(Mutex::new(map))),
         enable_compaction: true,
+        enable_extraction: true,
+        prepare_stages: None,
     };
     (App::start(config).await.expect("start"), dir, data_dir)
 }
