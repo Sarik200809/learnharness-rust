@@ -1466,6 +1466,7 @@ mod tests {
             max_tokens: Some(8192),
             thinking_levels: vec![],
             key_present: true,
+            cost: None,
         }
     }
 

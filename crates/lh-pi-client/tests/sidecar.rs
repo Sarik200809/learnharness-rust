@@ -69,7 +69,7 @@ async fn runs_a_scripted_turn_with_a_tool_call() {
         }],
         messages: vec![],
         prompt: Some(vec![json!({"role":"user","content":"start","timestamp":1, "id":"msg_1"})]),
-        hooks: Hooks { finish_turn: true },
+        hooks: Hooks { finish_turn: true, prepare_arguments: false },
         tool_execution: None,
         session_id: None,
     };
@@ -81,6 +81,50 @@ async fn runs_a_scripted_turn_with_a_tool_call() {
     let events = rec.events.lock().unwrap().clone();
     assert!(events.contains(&"agent_start".to_string()));
     assert!(events.contains(&"agent_end".to_string()));
+}
+
+/// A string-encoded enum argument (`"mode": "\"recall\""`) is healed before
+/// Pi validates it, so the tool executes with the decoded value while the
+/// persisted assistant message keeps the raw arguments (spec 02 §2.5, D10).
+/// The sidecar applies the heal synchronously at Pi's prepareArguments seam
+/// (Pi's seam cannot await a host round-trip — see sidecar/pi-host/src/heal.mjs);
+/// with its local mirror of `lh_agent::heal`.
+#[tokio::test]
+async fn string_encoded_enum_arg_heals_before_validation() {
+    let client = PiClient::spawn(SidecarConfig::discover()).await.expect("spawn sidecar");
+    let rec = Arc::new(Recorder { tools: Mutex::new(vec![]), events: Mutex::new(vec![]), end_after_tools: true });
+    let params = AgentRunParams {
+        run_id: "t-heal".into(),
+        model: faux(vec![
+            vec![json!({"type":"toolCall","id":"call_h","name":"problem","arguments":{"mode":"\"recall\""}})],
+            vec![json!({"type":"text","text":"unreachable"})],
+        ]),
+        system_prompt: "sys".into(),
+        tools: vec![ToolDecl {
+            name: "problem".into(),
+            label: "Problem".into(),
+            description: "pose".into(),
+            parameters: json!({"type":"object","properties":{"mode":{"anyOf":[{"type":"string","const":"recall"},{"type":"string","const":"discrimination"}]}},"required":["mode"]}),
+            execution_mode: None,
+        }],
+        messages: vec![],
+        prompt: Some(vec![json!({"role":"user","content":"start","timestamp":1, "id":"msg_1"})]),
+        hooks: Hooks { finish_turn: true, prepare_arguments: true },
+        tool_execution: None,
+        session_id: None,
+    };
+    let result = client.run_agent(params, rec.clone()).await.expect("run");
+    let roles: Vec<_> = result.messages.iter().map(|m| m["role"].as_str().unwrap().to_string()).collect();
+    assert_eq!(roles, ["user", "assistant", "toolResult"]);
+    // Execute received the healed value, and validation passed (not an error result).
+    let tools = rec.tools.lock().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].args, json!({"mode": "recall"}));
+    drop(tools);
+    let tool_result = &result.messages[2];
+    assert_ne!(tool_result["isError"], true);
+    // The persisted raw arguments stay raw (display parses mirror the heal).
+    assert_eq!(result.messages[1]["content"][0]["arguments"], json!({"mode": "\"recall\""}));
 }
 
 #[tokio::test]

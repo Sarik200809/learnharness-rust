@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lh_store::{parse_ts_json, to_ts_json, ChatStore, SettingsStore};
+use lh_store::{parse_ts_json, to_ts_json, ChatStore, JobStore, SettingsStore};
 
 const GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -117,6 +117,106 @@ fn golden_settings_load_and_save_unchanged() {
     assert_same_bytes(
         &fs::read_to_string(tmp.path().join("settings.json")).unwrap(),
         &original,
+        &source,
+    );
+}
+
+// parity: learnharness/tests/fixtures/golden-data/jobs/*.json — spec 01 §2.5
+#[test]
+fn golden_jobs_load_and_reserialize_byte_for_byte() {
+    let tmp = tempfile::tempdir().unwrap();
+    let jobs_dir = tmp.path().join("jobs");
+    fs::create_dir_all(&jobs_dir).unwrap();
+    let fixtures = json_files(&Path::new(GOLDEN).join("jobs"));
+    assert_eq!(fixtures.len(), 5, "all five golden jobs are exercised");
+    let store = JobStore::new(tmp.path());
+    for source in &fixtures {
+        let original = fs::read_to_string(source).unwrap();
+        let copy = jobs_dir.join(source.file_name().unwrap());
+        fs::write(&copy, &original).unwrap();
+        let id = source.file_stem().unwrap().to_str().unwrap();
+        let record = store
+            .get_job(id)
+            .unwrap_or_else(|| panic!("golden job {id} loads"));
+        assert_eq!(record.id(), id);
+        // The bytes write_job would land for this record are the
+        // fixture bytes (tab indent, key order, no trailing newline).
+        let saved = to_ts_json(&serde_json::Value::Object(record.0.clone()));
+        assert_same_bytes(&saved, &original, source);
+    }
+    // The three jobs of the golden chat list newest-updatedAt first.
+    let listed = store.list_jobs("chat_mv27rrra_feff23b6");
+    let ids: Vec<&str> = listed.iter().map(|j| j.id()).collect();
+    assert_eq!(
+        ids,
+        [
+            "job_mv28tfii_2a54290a",
+            "job_mv28p0fs_0a16b76e",
+            "job_mv282vv0_e7b89c9b"
+        ]
+    );
+}
+
+// parity: runner.ts:315-320 finish patch {result, status, activity,
+// delivery} merged into a golden record — key order law (existing keys
+// keep position, new keys append in patch order).
+#[test]
+fn golden_job_patch_merge_keeps_key_positions_and_appends_in_patch_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let jobs_dir = tmp.path().join("jobs");
+    fs::create_dir_all(&jobs_dir).unwrap();
+    // job_mv282vv0 carries usage + error but no result/delivery yet.
+    let source = Path::new(GOLDEN).join("jobs/job_mv282vv0_e7b89c9b.json");
+    let original = fs::read_to_string(&source).unwrap();
+    fs::write(jobs_dir.join("job_mv282vv0_e7b89c9b.json"), &original).unwrap();
+    let store = JobStore::new(tmp.path());
+
+    let mut patch = serde_json::Map::new();
+    patch.insert(
+        "result".into(),
+        serde_json::json!({"brief": "B", "sources": []}),
+    );
+    patch.insert("status".into(), serde_json::json!("done"));
+    patch.insert("activity".into(), serde_json::json!("finished"));
+    patch.insert(
+        "delivery".into(),
+        serde_json::json!({"kind": "result", "status": "pending"}),
+    );
+    patch.insert(
+        "updatedAt".into(),
+        serde_json::json!("2026-10-10T10:00:00.000Z"),
+    );
+    let updated = store
+        .update_job("job_mv282vv0_e7b89c9b", &patch)
+        .unwrap()
+        .expect("golden job patches");
+
+    let keys: Vec<&str> = updated.0.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "id",
+            "kind",
+            "chatId",
+            "toolCallId",
+            "status",
+            "activity",
+            "createdAt",
+            "updatedAt",
+            "usage",
+            "error",
+            "result",
+            "delivery"
+        ],
+        "status/activity/updatedAt keep their slots; result then delivery append in patch order"
+    );
+    assert_eq!(updated.updated_at(), "2026-10-10T10:00:00.000Z");
+    assert_eq!(updated.status(), "done");
+    // The landed file is the TS serialization of exactly that record.
+    let landed = fs::read_to_string(jobs_dir.join("job_mv282vv0_e7b89c9b.json")).unwrap();
+    assert_same_bytes(
+        &landed,
+        &to_ts_json(&serde_json::Value::Object(updated.0.clone())),
         &source,
     );
 }

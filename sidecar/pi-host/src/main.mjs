@@ -9,6 +9,9 @@
 // RULE: no LearnHarness logic lives here. Tools, hook policy (finishTurn,
 // convertToLlm), persistence and ids all belong to Rust. This file only
 // hosts Pi and forwards callbacks. Protocol types: crates/lh-pi-protocol.
+// One deliberate exception: src/heal.mjs — Pi's prepareArguments seam is
+// synchronous, so the argument heal cannot await a host round-trip there
+// (see heal.mjs for the evidence).
 
 import { createInterface } from "node:readline";
 import { Agent } from "@earendil-works/pi-agent-core";
@@ -21,6 +24,7 @@ import {
 	PI_AI_VERSION,
 } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { healEncodedArguments } from "./heal.mjs";
 
 const PROTOCOL_VERSION = 1;
 
@@ -100,6 +104,12 @@ async function agentRun(p) {
 		description: t.description,
 		parameters: t.parameters,
 		executionMode: t.executionMode,
+		// Synchronous by necessity: Pi calls prepareArguments without await
+		// (see heal.mjs). Heals string-encoded argument values against this
+		// tool's own schema before Pi validates them.
+		...(p.hooks?.prepareArguments
+			? { prepareArguments: (args) => healEncodedArguments(args, t.parameters) }
+			: {}),
 		execute: async (toolCallId, args, signal) => {
 			const result = await callHost("tool.execute", { runId: p.runId, toolCallId, toolName: t.name, args });
 			return {
@@ -189,6 +199,7 @@ const methods = {
 			maxTokens: model.maxTokens,
 			thinkingLevels: getSupportedThinkingLevels(model),
 			keyPresent: auth.get(model.provider) ?? false,
+			cost: model.cost,
 		}));
 	},
 	async "agent.run"(params) {

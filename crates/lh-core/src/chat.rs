@@ -68,41 +68,182 @@ impl ChatRecord {
         self.0.get("version").and_then(Value::as_u64).unwrap_or(1)
     }
     pub fn messages(&self) -> &[Value] {
-        self.0.get("messages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+        self.0
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
     pub fn messages_mut(&mut self) -> &mut Vec<Value> {
-        let entry = self.0.entry("messages").or_insert_with(|| Value::Array(vec![]));
+        let entry = self
+            .0
+            .entry("messages")
+            .or_insert_with(|| Value::Array(vec![]));
         if !entry.is_array() {
             *entry = Value::Array(vec![]);
         }
         entry.as_array_mut().expect("messages is an array")
     }
     pub fn tree(&self) -> Option<PlanTree> {
-        self.0.get("tree").and_then(|v| serde_json::from_value(v.clone()).ok())
+        self.0
+            .get("tree")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
     }
     pub fn set_tree(&mut self, tree: &PlanTree) {
-        self.0.insert("tree".into(), serde_json::to_value(tree).unwrap_or(Value::Null));
+        self.0.insert(
+            "tree".into(),
+            serde_json::to_value(tree).unwrap_or(Value::Null),
+        );
     }
     /// Per-chat model override `{provider, id}` and thinking level.
     pub fn model_override(&self) -> Option<(String, String)> {
         let m = self.0.get("settings")?.get("model")?;
-        Some((m.get("provider")?.as_str()?.to_string(), m.get("id")?.as_str()?.to_string()))
+        Some((
+            m.get("provider")?.as_str()?.to_string(),
+            m.get("id")?.as_str()?.to_string(),
+        ))
     }
     pub fn thinking_override(&self) -> Option<String> {
-        self.0.get("settings")?.get("thinkingLevel")?.as_str().map(str::to_string)
+        self.0
+            .get("settings")?
+            .get("thinkingLevel")?
+            .as_str()
+            .map(str::to_string)
     }
+}
+
+/// Persisted token accounting for one model call.
+/// TS: `CallUsage` in `src/core/contracts/chat.ts:166-179`.
+///
+/// The five `number | undefined` fields are `None` when the provider did not
+/// report them: absence must not be read as zero, so `None` serializes as an
+/// omitted key, never `0` or `null` (spec 01 §3.3.3). `cacheWrite1hTokens`
+/// is plain-optional in TS: missing on older logs, `0` on new native
+/// captures (the collector fills it — spec 03 §6.2). Token counts are f64
+/// because TS numbers are; the store's JS formatter prints whole counts as
+/// integers.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CallUsage {
+    /// Pi-normalized fresh input tokens; cache buckets are disjoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<f64>,
+    /// Cached input tokens READ (billed at the cache-read rate, if any).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<f64>,
+    /// Input tokens written to the cache this call; not reported = `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<f64>,
+    /// Subset of `cacheWriteTokens` written with one-hour retention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<f64>,
+    /// The reasoning portion of the output tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<f64>,
+    /// Fields this build does not know yet; preserved verbatim (spec 01 §3.3).
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Usage for one conversation-handler invocation.
+/// TS: `TurnUsage` in `src/core/contracts/chat.ts:185-198`.
+///
+/// One entry per handler invocation in the record's append-only `turns`
+/// log, idempotent per `id`. Cost is never stored: it is inferred from
+/// `model` + `steps` at read time (spec 03 §6.2).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TurnUsage {
+    /// Request identity; the log's idempotency key.
+    pub id: String,
+    /// The first assistant message the turn produced (provenance).
+    pub message_id: String,
+    /// ISO wall-clock when the turn settled.
+    pub at: String,
+    /// Provider-qualified model ("provider:id") for catalog lookup at read time.
+    pub model: String,
+    /// One entry per agent step (model call) in this turn.
+    pub steps: Vec<CallUsage>,
+    /// Fields this build does not know yet; preserved verbatim (spec 01 §3.3).
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
     #[test]
     fn new_record_shape_and_defaults() {
-        let r = ChatRecord::new("chat_x".into(), "t".into(), "2026-01-01T00:00:00.000Z".into());
+        let r = ChatRecord::new(
+            "chat_x".into(),
+            "t".into(),
+            "2026-01-01T00:00:00.000Z".into(),
+        );
         assert_eq!(r.id(), "chat_x");
         assert_eq!(r.kind(), ChatKind::Teach);
         assert_eq!(r.version(), 1);
         let keys: Vec<_> = r.0.keys().cloned().collect();
         assert_eq!(keys, ["id", "title", "createdAt", "updatedAt", "messages"]);
+    }
+
+    // parity: learnharness/src/core/contracts/chat.ts:166-179 — spec 01 §2.4, spec 03 §6.2
+    #[test]
+    fn call_usage_unreported_fields_are_omitted_not_zero() {
+        let usage = CallUsage {
+            input_tokens: Some(6359.0),
+            output_tokens: Some(436.0),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&usage).unwrap();
+        let o = v.as_object().unwrap();
+        assert_eq!(o["inputTokens"].as_f64(), Some(6359.0));
+        assert_eq!(o["outputTokens"].as_f64(), Some(436.0));
+        // number | undefined: absent on the wire, never 0 and never null.
+        for key in [
+            "cacheReadTokens",
+            "cacheWriteTokens",
+            "cacheWrite1hTokens",
+            "reasoningTokens",
+        ] {
+            assert!(!o.contains_key(key), "{key} must be omitted, got {o:?}");
+        }
+
+        // A fully reported step, cacheWrite1hTokens included, reads back exact.
+        let reported: CallUsage = serde_json::from_value(json!({
+            "inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 30,
+            "cacheWriteTokens": 40, "cacheWrite1hTokens": 15, "reasoningTokens": 7
+        }))
+        .unwrap();
+        assert_eq!(reported.input_tokens, Some(100.0));
+        assert_eq!(reported.cache_write_1h_tokens, Some(15.0));
+        assert_eq!(reported.reasoning_tokens, Some(7.0));
+
+        // Older logs lack cacheWrite1hTokens: it reads as None, not zero (spec 03 §6.2).
+        let legacy: CallUsage =
+            serde_json::from_value(json!({"inputTokens": 1, "outputTokens": 2})).unwrap();
+        assert_eq!(legacy.cache_write_1h_tokens, None);
+    }
+
+    // parity: learnharness/src/core/contracts/chat.ts:185-198 — spec 01 §2.4
+    #[test]
+    fn turn_usage_round_trips_and_keeps_unknown_fields() {
+        let text = r#"{"id":"turn_1","messageId":"msg_1","at":"2026-01-02T00:00:00.000Z","model":"openrouter:deepseek/deepseek-v4.1-flash","steps":[{"inputTokens":6359,"outputTokens":436,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":333,"futureCall":true}],"futureTurn":{"keep":1}}"#;
+        let turn: TurnUsage = serde_json::from_str(text).unwrap();
+        assert_eq!(turn.id, "turn_1");
+        assert_eq!(turn.message_id, "msg_1");
+        assert_eq!(turn.model, "openrouter:deepseek/deepseek-v4.1-flash");
+        assert_eq!(turn.steps.len(), 1);
+        assert_eq!(turn.steps[0].reasoning_tokens, Some(333.0));
+        assert_eq!(turn.extra.get("futureTurn"), Some(&json!({"keep": 1})));
+        assert_eq!(turn.steps[0].extra.get("futureCall"), Some(&json!(true)));
+
+        let back = serde_json::to_value(&turn).unwrap();
+        assert_eq!(back["futureTurn"], json!({"keep": 1}));
+        assert_eq!(back["steps"][0]["futureCall"], json!(true));
+        assert_eq!(back["steps"][0]["reasoningTokens"].as_f64(), Some(333.0));
     }
 }

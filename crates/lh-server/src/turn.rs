@@ -1,6 +1,7 @@
 //! Turn lifecycle. TS: `src/server/chat-handler.ts`, `turn-service.ts`,
 //! `turn-runs.ts` (first slice: admission → write-ahead input → Pi run →
-//! settlement; no compaction, jobs or side chats yet).
+//! settlement; compaction gate/kick wired per spec 03 §1.3/§1.6; no jobs
+//! or side chats yet).
 //!
 //! Order (TS admission order, simplified):
 //! 1. refuse a competing turn (`Busy`, TS 409),
@@ -8,15 +9,18 @@
 //! 3. save the learner input BEFORE inference (write-ahead),
 //! 4. run a fresh Pi agent from saved history in the sidecar,
 //! 5. settle: persist new messages (question placeholders dropped, ids
-//!    stamped, partial output kept on abort/failure), plan tree, then
-//!    release liveness and emit `TurnSettled`.
+//!    stamped, partial output kept on abort/failure) plus the turn's
+//!    plan-block marker when it carried a successful `plan_init`
+//!    (TS `planBlocksFor`), plan tree, then release liveness and emit
+//!    `TurnSettled`.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use lh_agent::{AgentKind, ToolContext, ToolSettings};
-use lh_core::chat::{ChatKind, ChatRecord};
-use lh_core::ids::{new_id, now_iso, now_ms};
+use lh_core::chat::{CallUsage, ChatKind, ChatRecord, TurnUsage};
+use lh_core::ids::{new_id, now_iso, now_ms, uuid_v4};
 use lh_core::messages;
 use lh_core::question::QuestionAnswer;
 use lh_pi_client::RunHandler;
@@ -33,16 +37,30 @@ pub(crate) enum TurnInput {
     Continue,
 }
 
-pub(crate) async fn create_chat(app: &App, practice: bool, first_message: String) -> Result<String, AppError> {
+pub(crate) async fn create_chat(
+    app: &App,
+    practice: bool,
+    first_message: String,
+) -> Result<String, AppError> {
     let text = first_message.trim().to_string();
     if text.is_empty() {
-        return Err(AppError::Invalid("write what you want to learn first".into()));
+        return Err(AppError::Invalid(
+            "write what you want to learn first".into(),
+        ));
     }
     // Refuse before creating anything when no model is configured.
     resolve_model(app, None)?;
     let id = new_id("chat");
     let title = lh_core::title::title_from_prompt(&text);
-    let mut record = ChatRecord::new(id.clone(), if title.is_empty() { "Untitled session".into() } else { title }, now_iso());
+    let mut record = ChatRecord::new(
+        id.clone(),
+        if title.is_empty() {
+            "Untitled session".into()
+        } else {
+            title
+        },
+        now_iso(),
+    );
     if practice {
         record.0.insert("kind".into(), json!("practice"));
     }
@@ -57,6 +75,24 @@ pub(crate) async fn send_message(app: &App, chat_id: &str, text: String) -> Resu
     if text.is_empty() {
         return Err(AppError::Invalid("empty message".into()));
     }
+    // Admission prelude (TS chat-handler.ts steps 6+8, spec 03 §1.3):
+    // peek-load (no lock) → BYOK/model refusal → THE COMPACTION GATE,
+    // all BEFORE chat_lock/claim and any durable write. The peek
+    // resolve refuses only; the locked section below re-resolves as
+    // before (faux peek never pops a script). Projection: saved +
+    // the about-to-append user message (side chats not ported yet).
+    let peek = app.load_chat(chat_id)?;
+    resolve_model(app, Some(&peek))?;
+    let msg = messages::user_text(new_id("msg"), &text, now_ms());
+    let projected: Vec<Value> = peek
+        .messages()
+        .iter()
+        .cloned()
+        .chain(std::iter::once(msg.clone()))
+        .collect();
+    if let Some(deps) = crate::compaction::build_compaction_deps(app, chat_id, Some(projected)) {
+        app.ensure_compacted(deps, chat_id).await;
+    }
     let lock = app.chat_lock(chat_id);
     let _g = lock.lock().await;
     claim(app, chat_id)?;
@@ -66,15 +102,18 @@ pub(crate) async fn send_message(app: &App, chat_id: &str, text: String) -> Resu
         // Typing past an open question dismisses it (keeps the transcript valid
         // for the provider: every tool call needs a result).
         dismiss_open_questions(&mut record);
-        let msg = messages::user_text(new_id("msg"), &text, now_ms());
         record.messages_mut().push(msg.clone());
         record.touch(now_iso());
         save(app, &record)?;
-        Ok::<_, AppError>(msg)
+        Ok::<_, AppError>(msg.clone())
     })();
     match prepared {
         Ok(msg) => {
-            spawn_turn(app.clone(), chat_id.to_string(), TurnInput::Prompt(vec![msg]));
+            spawn_turn(
+                app.clone(),
+                chat_id.to_string(),
+                TurnInput::Prompt(vec![msg]),
+            );
             Ok(())
         }
         Err(e) => {
@@ -84,7 +123,35 @@ pub(crate) async fn send_message(app: &App, chat_id: &str, text: String) -> Resu
     }
 }
 
-pub(crate) async fn answer_question(app: &App, chat_id: &str, tool_call_id: &str, answer: QuestionAnswer) -> Result<(), AppError> {
+pub(crate) async fn answer_question(
+    app: &App,
+    chat_id: &str,
+    tool_call_id: &str,
+    answer: QuestionAnswer,
+) -> Result<(), AppError> {
+    // Admission prelude (TS steps 2/6/8): peek-load → answer-target
+    // check → model refusal → COMPACTION GATE, before the chat_lock.
+    // The synthesized answer result is computed pre-gate for the
+    // PROJECTION only (saved + result); the locked section below
+    // rebuilds and inserts it post-gate exactly as before.
+    {
+        let peek = app.load_chat(chat_id)?;
+        let peek_call = messages::unanswered_tool_calls(peek.messages())
+            .into_iter()
+            .find(|c| c.get("id").and_then(Value::as_str) == Some(tool_call_id));
+        let Some(peek_call) = peek_call else {
+            return Err(AppError::Invalid("that question is no longer open".into()));
+        };
+        resolve_model(app, Some(&peek))?;
+        let mut result = lh_agent::answer_tool_result(&peek_call, &answer, &now_iso(), now_ms());
+        stamp_id(&mut result);
+        let mut projected = peek.messages().to_vec();
+        projected.push(result);
+        if let Some(deps) = crate::compaction::build_compaction_deps(app, chat_id, Some(projected))
+        {
+            app.ensure_compacted(deps, chat_id).await;
+        }
+    }
     let lock = app.chat_lock(chat_id);
     let _g = lock.lock().await;
     if app.is_running(chat_id) {
@@ -102,11 +169,17 @@ pub(crate) async fn answer_question(app: &App, chat_id: &str, tool_call_id: &str
     record.messages_mut().push(result);
     record.touch(now_iso());
     save(app, &record)?;
-    app.emit(AppEvent::Updated { chat_id: chat_id.to_string() });
+    app.emit(AppEvent::Updated {
+        chat_id: chat_id.to_string(),
+    });
     // Sibling questions are answered without inference until the last one.
     let still_open = messages::unanswered_tool_calls(record.messages())
         .iter()
-        .any(|c| c.get("name").and_then(Value::as_str).is_some_and(lh_agent::is_question_tool));
+        .any(|c| {
+            c.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(lh_agent::is_question_tool)
+        });
     if still_open {
         return Ok(());
     }
@@ -120,6 +193,23 @@ pub(crate) async fn answer_question(app: &App, chat_id: &str, tool_call_id: &str
 }
 
 pub(crate) async fn retry(app: &App, chat_id: &str) -> Result<(), AppError> {
+    // Admission prelude (TS steps 5-8): peek-load → model refusal →
+    // COMPACTION GATE before claim. Projection: saved minus the
+    // failed error tail — the same walk `run_turn` applies to the
+    // model context (trailing `stopReason==="error"` assistants pop;
+    // they stay on disk either way).
+    let peek = app.load_chat(chat_id)?;
+    resolve_model(app, Some(&peek))?;
+    let mut projected = peek.messages().to_vec();
+    while projected.last().is_some_and(|m| {
+        messages::role(m) == "assistant"
+            && m.get("stopReason").and_then(Value::as_str) == Some("error")
+    }) {
+        projected.pop();
+    }
+    if let Some(deps) = crate::compaction::build_compaction_deps(app, chat_id, Some(projected)) {
+        app.ensure_compacted(deps, chat_id).await;
+    }
     let lock = app.chat_lock(chat_id);
     let _g = lock.lock().await;
     claim(app, chat_id)?;
@@ -136,7 +226,12 @@ pub(crate) async fn retry(app: &App, chat_id: &str) -> Result<(), AppError> {
 
 fn claim(app: &App, chat_id: &str) -> Result<(), AppError> {
     let mut rt = app.inner.runtime.lock().unwrap();
-    let state = rt.entry(chat_id.to_string()).or_insert(ChatRuntime { running: false, streaming: None, error: None, run_id: None });
+    let state = rt.entry(chat_id.to_string()).or_insert(ChatRuntime {
+        running: false,
+        streaming: None,
+        error: None,
+        run_id: None,
+    });
     if state.running {
         return Err(AppError::Busy);
     }
@@ -158,7 +253,10 @@ fn release(app: &App, chat_id: &str, error: Option<String>) {
 }
 
 fn save(app: &App, record: &ChatRecord) -> Result<(), AppError> {
-    app.inner.chats.save(record).map_err(|e| AppError::Store(e.to_string()))
+    app.inner
+        .chats
+        .save(record)
+        .map_err(|e| AppError::Store(e.to_string()))
 }
 
 fn stamp_id(m: &mut Value) {
@@ -169,13 +267,111 @@ fn stamp_id(m: &mut Value) {
     }
 }
 
+/// The frozen snapshot payload at emission time. TS `snapshot`
+/// (`src/core/plan-blocks.ts:37-50`): statuses derive from the
+/// transcript (`derivePlanStatusesLh` over quiz/explain CALLS) and
+/// never re-derive at render; `kind` is always `"full"`.
+fn plan_block_snapshot(tree: &lh_core::plan::PlanTree, transcript: &[Value]) -> Value {
+    let statuses = lh_core::plan::derive_plan_statuses_lh(tree, transcript);
+    json!({
+        "kind": "full",
+        "at": now_iso(),
+        "current": statuses.current,
+        "nodes": tree.nodes.iter().map(|n| json!({
+            "id": n.id,
+            "title": n.title,
+            "status": lh_core::plan::derived_node_status(&statuses, &n.id).as_str(),
+        })).collect::<Vec<_>>(),
+        "edges": tree.edges.iter().map(|e| json!({"from": e.from, "to": e.to})).collect::<Vec<_>>(),
+    })
+}
+
+/// ONE plan-block marker per turn, for the turn's LAST successful
+/// `plan_init` call not already emitted in the record. TS
+/// `planBlocksFor` (`src/core/plan-blocks.ts:75-95`) + the marker
+/// builder `newPlanBlockMessage` (`src/core/native-messages.ts:
+/// 286-299`): role `custom`, `customType: "plan-block"`, empty
+/// content, `display: true`, details `{planCallId, block}`. The
+/// derivation transcript is the pre-turn record plus this turn's
+/// stamped messages (TS `turn-service.ts:83-87`).
+fn plan_blocks_for(
+    record: &[Value],
+    new_messages: &[Value],
+    tree: Option<&lh_core::plan::PlanTree>,
+) -> Vec<Value> {
+    let Some(tree) = tree.filter(|t| !t.nodes.is_empty()) else {
+        return vec![];
+    };
+    // Idempotency set: planCallIds the record already carries a
+    // marker for (TS `emittedPlanBlockCalls`, plan-blocks.ts:54-64).
+    let emitted: HashSet<&str> = record
+        .iter()
+        .filter(|m| {
+            messages::role(m) == "custom"
+                && m.get("customType").and_then(Value::as_str) == Some("plan-block")
+        })
+        .filter_map(|m| m.pointer("/details/planCallId").and_then(Value::as_str))
+        .collect();
+    let mut last: Option<String> = None;
+    for m in new_messages {
+        if messages::role(m) != "toolResult" {
+            continue;
+        }
+        if m.get("toolName").and_then(Value::as_str) != Some("plan_init") {
+            continue;
+        }
+        if m.pointer("/details/ok") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        let Some(call_id) = m.get("toolCallId").and_then(Value::as_str) else {
+            continue;
+        };
+        if emitted.contains(call_id) {
+            continue;
+        }
+        last = Some(call_id.to_string());
+    }
+    let Some(plan_call_id) = last else {
+        return vec![];
+    };
+    let transcript: Vec<Value> = record
+        .iter()
+        .cloned()
+        .chain(new_messages.iter().cloned())
+        .collect();
+    vec![json!({
+        "id": new_id("msg"),
+        "role": "custom",
+        "customType": "plan-block",
+        "content": "",
+        "display": true,
+        "details": {
+            "planCallId": plan_call_id,
+            "block": plan_block_snapshot(tree, &transcript),
+        },
+        "timestamp": now_ms(),
+    })]
+}
+
 fn dismiss_open_questions(record: &mut ChatRecord) {
     let open: Vec<Value> = messages::unanswered_tool_calls(record.messages())
         .into_iter()
-        .filter(|c| c.get("name").and_then(Value::as_str).is_some_and(lh_agent::is_question_tool))
+        .filter(|c| {
+            c.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(lh_agent::is_question_tool)
+        })
         .collect();
     for call in open {
-        let mut r = lh_agent::answer_tool_result(&call, &QuestionAnswer { dismissed: true, ..Default::default() }, &now_iso(), now_ms());
+        let mut r = lh_agent::answer_tool_result(
+            &call,
+            &QuestionAnswer {
+                dismissed: true,
+                ..Default::default()
+            },
+            &now_iso(),
+            now_ms(),
+        );
         stamp_id(&mut r);
         record.messages_mut().push(r);
     }
@@ -184,10 +380,18 @@ fn dismiss_open_questions(record: &mut ChatRecord) {
 // ─── model resolution ─────────────────────────────────────────────────────
 
 /// Session override → Strong slot → refusal. Test seam: queued faux scripts.
-fn resolve_model(app: &App, record: Option<&ChatRecord>) -> Result<ModelSpec, AppError> {
+/// `pub(crate)`: the compaction deps builder peeks through this same
+/// path (front script cloned, never popped — only `next_model` spends
+/// a faux script).
+pub(crate) fn resolve_model(app: &App, record: Option<&ChatRecord>) -> Result<ModelSpec, AppError> {
     if let Some(q) = &app.inner.config.faux_scripts {
         let script = q.lock().unwrap().front().cloned().unwrap_or_default();
-        return Ok(ModelSpec { provider: "faux".into(), id: "faux".into(), thinking_level: None, faux: Some(script) });
+        return Ok(ModelSpec {
+            provider: "faux".into(),
+            id: "faux".into(),
+            thinking_level: None,
+            faux: Some(script),
+        });
     }
     let settings = app.inner.settings.load().unwrap_or_default();
     let slot = settings.model_slot("strong");
@@ -198,14 +402,26 @@ fn resolve_model(app: &App, record: Option<&ChatRecord>) -> Result<ModelSpec, Ap
             None => return Err(AppError::ModelsNotConfigured),
         },
     };
-    let thinking = record.and_then(|r| r.thinking_override()).or_else(|| slot.and_then(|s| s.thinking_level));
-    Ok(ModelSpec { provider, id, thinking_level: thinking, faux: None })
+    let thinking = record
+        .and_then(|r| r.thinking_override())
+        .or_else(|| slot.and_then(|s| s.thinking_level));
+    Ok(ModelSpec {
+        provider,
+        id,
+        thinking_level: thinking,
+        faux: None,
+    })
 }
 
 fn next_model(app: &App, record: &ChatRecord) -> Result<ModelSpec, AppError> {
     if let Some(q) = &app.inner.config.faux_scripts {
         let script = q.lock().unwrap().pop_front().unwrap_or_default();
-        return Ok(ModelSpec { provider: "faux".into(), id: "faux".into(), thinking_level: None, faux: Some(script) });
+        return Ok(ModelSpec {
+            provider: "faux".into(),
+            id: "faux".into(),
+            thinking_level: None,
+            faux: Some(script),
+        });
     }
     resolve_model(app, Some(record))
 }
@@ -219,6 +435,9 @@ struct TurnHandler {
     ctx: Mutex<ToolContext>,
     /// Tool call ids of questions posed in this run (their placeholders are dropped).
     posed: Mutex<Vec<String>>,
+    /// Per-call usage collected from `message_end` events this run
+    /// (TS `collectUsage`, chat-handler.ts:642-652).
+    steps: Mutex<Vec<CallUsage>>,
 }
 
 #[async_trait]
@@ -232,12 +451,17 @@ impl RunHandler for TurnHandler {
             }
             r
         };
-        self.app.emit(AppEvent::Updated { chat_id: self.chat_id.clone() });
+        self.app.emit(AppEvent::Updated {
+            chat_id: self.chat_id.clone(),
+        });
         result
     }
 
     async fn finish_turn(&self, p: FinishTurnParams) -> FinishTurnResult {
-        FinishTurnResult { action: lh_agent::finish_turn_action(self.kind, &p.message, &p.tool_results).map(str::to_string) }
+        FinishTurnResult {
+            action: lh_agent::finish_turn_action(self.kind, &p.message, &p.tool_results)
+                .map(str::to_string),
+        }
     }
 
     async fn convert_to_llm(&self, messages: Vec<Value>) -> Vec<Value> {
@@ -250,30 +474,165 @@ impl RunHandler for TurnHandler {
                 let msg = &event["message"];
                 if messages::role(msg) == "assistant" {
                     let text = messages::text_of(msg);
-                    if let Some(s) = self.app.inner.runtime.lock().unwrap().get_mut(&self.chat_id) {
+                    if let Some(s) = self
+                        .app
+                        .inner
+                        .runtime
+                        .lock()
+                        .unwrap()
+                        .get_mut(&self.chat_id)
+                    {
                         s.streaming = Some(text.clone());
                     }
-                    self.app.emit(AppEvent::Streaming { chat_id: self.chat_id.clone(), text });
+                    self.app.emit(AppEvent::Streaming {
+                        chat_id: self.chat_id.clone(),
+                        text,
+                    });
                 }
             }
-            Some("message_end") | Some("tool_execution_end") => {
-                self.app.emit(AppEvent::Updated { chat_id: self.chat_id.clone() });
+            Some("message_end") => {
+                if let Some(step) = call_usage_from_message_end(&event) {
+                    self.steps.lock().unwrap().push(step);
+                }
+                self.app.emit(AppEvent::Updated {
+                    chat_id: self.chat_id.clone(),
+                });
+            }
+            Some("tool_execution_end") => {
+                self.app.emit(AppEvent::Updated {
+                    chat_id: self.chat_id.clone(),
+                });
             }
             _ => {}
         }
     }
 }
 
+/// Map one Pi `message_end` event to a persisted usage step, or
+/// `None` when TS would not collect it: not an assistant end, no
+/// `usage`, or `stopReason == "aborted"` (a cancelled call is not a
+/// billed step). TS's collector additionally gates on
+/// `usageWasAdmitted` + the subscription request cycle
+/// (teacher-agent.ts:437) — there is no subscription cycle in Rust
+/// yet and usage-object identity cannot cross the JSON wire, so
+/// every usage the sidecar reports is admitted by construction.
+/// Field mapping mirrors the TS collector exactly
+/// (chat-handler.ts:642-652): `cacheWrite1h ?? 0` and
+/// `reasoning ?? 0` persist as explicit 0.
+/// parity: learnharness/src/agent/teacher-agent.ts:432-441,
+/// learnharness/src/server/chat-handler.ts:642-652 — spec 03 §6.2
+fn call_usage_from_message_end(event: &Value) -> Option<CallUsage> {
+    if event.get("type").and_then(Value::as_str) != Some("message_end") {
+        return None;
+    }
+    let message = event.get("message")?;
+    if messages::role(message) != "assistant" {
+        return None;
+    }
+    let usage = message.get("usage")?;
+    if message.get("stopReason").and_then(Value::as_str) == Some("aborted") {
+        return None;
+    }
+    let num = |key: &str| usage.get(key).and_then(Value::as_f64);
+    Some(CallUsage {
+        input_tokens: num("input"),
+        output_tokens: num("output"),
+        cache_read_tokens: num("cacheRead"),
+        cache_write_tokens: num("cacheWrite"),
+        cache_write_1h_tokens: Some(num("cacheWrite1h").unwrap_or(0.0)),
+        reasoning_tokens: Some(num("reasoning").unwrap_or(0.0)),
+        extra: Default::default(),
+    })
+}
+
+/// The entry to append at settlement, or `None` when TS would not
+/// append: no steps collected, or the turn produced no (persisted)
+/// assistant message. TS: chat-handler.ts:889-898 — `messageId` is
+/// the turn's first new assistant message, `model` is
+/// `"provider:id"`, `at` is the settlement instant.
+fn turn_usage_entry(
+    turn_id: &str,
+    model: &str,
+    steps: Vec<CallUsage>,
+    first_assistant_id: Option<&str>,
+    at: String,
+) -> Option<TurnUsage> {
+    let message_id = first_assistant_id?;
+    if steps.is_empty() {
+        return None;
+    }
+    Some(TurnUsage {
+        id: turn_id.to_string(),
+        message_id: message_id.to_string(),
+        at,
+        model: model.to_string(),
+        steps,
+        extra: Default::default(),
+    })
+}
+
+/// Append one usage entry through the store (idempotent per turn
+/// id). Failure mirrors TS: `appendTurnUsage` throwing inside
+/// `onFinish` fails settlement (`ui-stream.ts:234-247`) after the
+/// messages were already persisted — so warn and propagate `Err`,
+/// never swallow. Returns whether the entry was appended.
+fn append_turn_usage_entry(
+    store: &lh_store::ChatStore,
+    chat_id: &str,
+    entry: TurnUsage,
+) -> Result<bool, AppError> {
+    match store.append_turn_usage(chat_id, entry) {
+        Ok(appended) => Ok(appended),
+        Err(e) => {
+            tracing::warn!(chat_id = %chat_id, error = %e, "turn usage append failed");
+            Err(AppError::Store(e.to_string()))
+        }
+    }
+}
+
+/// `agent.prompts` bool entries from the settings record (absent
+/// key = off). TS: `promptSwitches: effective.agent.prompts`
+/// (chat-handler.ts:744), consumed by `composePromptSegments`.
+fn prompt_switches_of(settings: &lh_core::settings::Settings) -> HashMap<String, bool> {
+    let mut switches = HashMap::new();
+    if let Some(prompts) = settings
+        .0
+        .get("agent")
+        .and_then(|agent| agent.get("prompts"))
+        .and_then(Value::as_object)
+    {
+        for (path, value) in prompts {
+            if let Some(enabled) = value.as_bool() {
+                switches.insert(path.clone(), enabled);
+            }
+        }
+    }
+    switches
+}
+
 pub(crate) fn spawn_turn(app: App, chat_id: String, input: TurnInput) {
     tokio::spawn(async move {
-        app.emit(AppEvent::TurnStarted { chat_id: chat_id.clone() });
+        app.emit(AppEvent::TurnStarted {
+            chat_id: chat_id.clone(),
+        });
         let outcome = run_turn(&app, &chat_id, input).await;
         let (error, handoff) = match outcome {
             Ok(handoff) => (None, handoff),
             Err(e) => (Some(e.to_string()), false),
         };
         release(&app, &chat_id, error.clone());
-        app.emit(AppEvent::TurnSettled { chat_id: chat_id.clone(), error });
+        // THE SETTLE KICK (TS chat-handler.ts:942-965, spec 03 §1.6):
+        // after release, before TurnSettled — if the projection is
+        // over threshold the summary starts NOW in the background.
+        // Never awaited; deps are built fresh (record + settings
+        // re-read) inside the builder.
+        app.kick_compaction(&chat_id, |app, chat_id| {
+            crate::compaction::build_compaction_deps(app, chat_id, None)
+        });
+        app.emit(AppEvent::TurnSettled {
+            chat_id: chat_id.clone(),
+            error,
+        });
         app.emit(AppEvent::ChatsChanged);
         // A successful probe_done hands off to the teacher in a fresh turn.
         if handoff {
@@ -296,7 +655,11 @@ async fn start_handoff(app: &App, chat_id: &str) -> Result<(), AppError> {
         release(app, chat_id, None);
         return Err(e);
     }
-    spawn_turn(app.clone(), chat_id.to_string(), TurnInput::Prompt(vec![marker]));
+    spawn_turn(
+        app.clone(),
+        chat_id.to_string(),
+        TurnInput::Prompt(vec![marker]),
+    );
     Ok(())
 }
 
@@ -304,6 +667,10 @@ async fn start_handoff(app: &App, chat_id: &str) -> Result<(), AppError> {
 async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, AppError> {
     let record = app.load_chat(chat_id)?;
     let model = next_model(app, &record)?;
+    // Money channel: one usage-log id per run, minted pre-run, TS shape
+    // `crypto.randomUUID()` (chat-handler.ts:640).
+    let turn_usage_id = uuid_v4();
+    let model_stamp = format!("{}:{}", model.provider, model.id);
     let practice = record.kind() == ChatKind::Practice;
     let all = record.messages().to_vec();
 
@@ -318,7 +685,8 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
     // Retry: omit a failed assistant tail from the model context (it stays on disk).
     if prompt.is_none() {
         while history.last().is_some_and(|m| {
-            messages::role(m) == "assistant" && m.get("stopReason").and_then(Value::as_str) == Some("error")
+            messages::role(m) == "assistant"
+                && m.get("stopReason").and_then(Value::as_str) == Some("error")
         }) {
             history.pop();
         }
@@ -327,8 +695,26 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
     let settings = app.inner.settings.load().unwrap_or_default();
     let tool_settings = ToolSettings {
         explain: settings.explain_mode(),
-        claude_family: model.provider == "claude-code" || model.id.to_lowercase().contains("claude"),
+        claude_family: model.provider == "claude-code"
+            || model.id.to_lowercase().contains("claude"),
     };
+    // Prompt composition (A4/A5): prompt-override switches from
+    // settings, overrides under `<data_dir>/prompts`, and the
+    // Claude-family teacher delivery rule. `tools_overridden` is
+    // false: lh-server always builds declarations via `tool_decls`.
+    // The prompt predicate is `needs_send_to_user` (TS
+    // `needsSendToUser`, send-to-user.ts:10-12); it currently equals
+    // the inline `claude_family` decl flag above, which stays as-is
+    // for declaration gating.
+    let prompt_switches = prompt_switches_of(&settings);
+    let override_dir = app.config().data_dir.join("prompts");
+    let system_prompt = lh_agent::system_prompt_with(
+        kind,
+        lh_agent::needs_send_to_user(&model.provider, &model.id),
+        false,
+        &prompt_switches,
+        Some(&override_dir),
+    );
     let ctx = ToolContext {
         plan: record.tree(),
         home: dirs_home(),
@@ -352,16 +738,20 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
         kind,
         ctx: Mutex::new(ctx),
         posed: Mutex::new(vec![]),
+        steps: Mutex::new(vec![]),
     });
     let passed_len = history.len() + prompt.as_ref().map(Vec::len).unwrap_or(0);
     let params = AgentRunParams {
         run_id,
         model,
-        system_prompt: lh_agent::system_prompt(kind),
+        system_prompt,
         tools: lh_agent::tool_decls(kind, &tool_settings),
         messages: history,
         prompt,
-        hooks: Hooks { finish_turn: true },
+        hooks: Hooks {
+            finish_turn: true,
+            prepare_arguments: true,
+        },
         tool_execution: Some("parallel".into()),
         session_id: Some(chat_id.to_string()),
     };
@@ -374,40 +764,85 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
     let (new_messages, error) = match result {
         Ok(r) => {
             let new: Vec<Value> = r.messages.into_iter().skip(passed_len).collect();
-            let failed = new.iter().rev().find(|m| messages::role(m) == "assistant").and_then(|m| {
-                match m.get("stopReason").and_then(Value::as_str) {
-                    Some("error") => Some(m.get("errorMessage").and_then(Value::as_str).unwrap_or("The model request failed").to_string()),
+            let failed = new
+                .iter()
+                .rev()
+                .find(|m| messages::role(m) == "assistant")
+                .and_then(|m| match m.get("stopReason").and_then(Value::as_str) {
+                    Some("error") => Some(
+                        m.get("errorMessage")
+                            .and_then(Value::as_str)
+                            .unwrap_or("The model request failed")
+                            .to_string(),
+                    ),
                     _ => None,
-                }
-            });
-            (new, failed.or(r.error_message.filter(|e| !e.is_empty() && e != "aborted")))
+                });
+            (
+                new,
+                failed.or(r.error_message.filter(|e| !e.is_empty() && e != "aborted")),
+            )
         }
         Err(e) => (vec![], Some(e.to_string())),
     };
     let posed = handler.posed.lock().unwrap().clone();
+    let mut first_assistant_id: Option<String> = None;
+    let mut stamped: Vec<Value> = Vec::new();
     for mut m in new_messages {
         // Question placeholders are not persisted; the learner's answer becomes the result later.
         if messages::role(&m) == "toolResult" {
-            let call_id = m.get("toolCallId").and_then(Value::as_str).unwrap_or_default();
+            let call_id = m
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             let is_err = m.get("isError").and_then(Value::as_bool).unwrap_or(false);
             if !is_err && posed.iter().any(|p| p == call_id) {
                 continue;
             }
         }
         stamp_id(&mut m);
-        record.messages_mut().push(m);
+        if first_assistant_id.is_none() && messages::role(&m) == "assistant" {
+            first_assistant_id = m.get("id").and_then(Value::as_str).map(str::to_string);
+        }
+        stamped.push(m);
     }
     let (plan, plan_changed, probe_done) = {
         let ctx = handler.ctx.lock().unwrap();
         (ctx.plan.clone(), ctx.plan_changed, ctx.probe_done)
     };
+    // TS `persistMessages` (`src/server/turn-service.ts:82-87`): the
+    // plan-block markers for this turn (ONE, for its last successful
+    // plan_init) append AFTER the stamped messages, keyed against the
+    // pre-turn record, with statuses derived over record + stamped.
+    // The tree is the record's current tree — the plan tool already
+    // saved it into the tool context during the turn.
+    let blocks = {
+        let pre = record.messages().to_vec();
+        let tree = plan.clone().or_else(|| record.tree());
+        plan_blocks_for(&pre, &stamped, tree.as_ref())
+    };
+    record.messages_mut().extend(stamped);
+    record.messages_mut().extend(blocks);
     if plan_changed {
-        if let Some(tree) = plan {
-            record.set_tree(&tree);
+        if let Some(tree) = &plan {
+            record.set_tree(tree);
         }
     }
     record.touch(now_iso());
     save(app, &record)?;
+    // Usage-log append (idempotent per turn id), after the canonical
+    // save and regardless of run error — TS `onFinish`
+    // (chat-handler.ts:884-898): aborted steps were never collected,
+    // earlier completed steps still append.
+    let steps = std::mem::take(&mut *handler.steps.lock().unwrap());
+    if let Some(entry) = turn_usage_entry(
+        &turn_usage_id,
+        &model_stamp,
+        steps,
+        first_assistant_id.as_deref(),
+        now_iso(),
+    ) {
+        append_turn_usage_entry(&app.inner.chats, chat_id, entry)?;
+    }
     if let Some(e) = error {
         return Err(AppError::Pi(e));
     }
@@ -415,5 +850,226 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<bool, Ap
 }
 
 fn dirs_home() -> std::path::PathBuf {
-    std::env::var_os("HOME").map(Into::into).unwrap_or_else(|| std::path::PathBuf::from("/"))
+    std::env::var_os("HOME")
+        .map(Into::into)
+        .unwrap_or_else(|| std::path::PathBuf::from("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message_end(message: Value) -> Value {
+        json!({"type": "message_end", "message": message})
+    }
+
+    // parity: chat-handler.ts:642-652 collector mapping — cacheWrite1h
+    // and reasoning default to persisted 0 when Pi omits them.
+    #[test]
+    fn collector_maps_usage_field_by_field_with_zero_defaults() {
+        let event = message_end(json!({
+            "role": "assistant", "stopReason": "stop",
+            "usage": {"input": 10, "output": 3, "cacheRead": 5, "cacheWrite": 7, "totalTokens": 25}
+        }));
+        let step = call_usage_from_message_end(&event).expect("step");
+        assert_eq!(step.input_tokens, Some(10.0));
+        assert_eq!(step.output_tokens, Some(3.0));
+        assert_eq!(step.cache_read_tokens, Some(5.0));
+        assert_eq!(step.cache_write_tokens, Some(7.0));
+        assert_eq!(step.cache_write_1h_tokens, Some(0.0));
+        assert_eq!(step.reasoning_tokens, Some(0.0));
+
+        let reported = message_end(json!({
+            "role": "assistant", "stopReason": "toolUse",
+            "usage": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 9, "cacheWrite1h": 4, "reasoning": 6}
+        }));
+        let step = call_usage_from_message_end(&reported).expect("step");
+        assert_eq!(step.cache_write_1h_tokens, Some(4.0));
+        assert_eq!(step.reasoning_tokens, Some(6.0));
+    }
+
+    // parity: teacher-agent.ts:434-438 — only assistant message_end
+    // events with usage collect; aborted calls never do.
+    #[test]
+    fn collector_skips_aborted_non_assistant_and_usageless_events() {
+        let aborted = message_end(json!({
+            "role": "assistant", "stopReason": "aborted",
+            "usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0}
+        }));
+        assert_eq!(call_usage_from_message_end(&aborted), None);
+        let user = message_end(json!({"role": "user", "usage": {"input": 1}}));
+        assert_eq!(call_usage_from_message_end(&user), None);
+        let no_usage = message_end(json!({"role": "assistant", "stopReason": "stop"}));
+        assert_eq!(call_usage_from_message_end(&no_usage), None);
+        let other_type = json!({"type": "message_update", "message": {"role": "assistant", "usage": {"input": 1}}});
+        assert_eq!(call_usage_from_message_end(&other_type), None);
+    }
+
+    // parity: chat-handler.ts:889-898 append condition.
+    #[test]
+    fn usage_entry_requires_steps_and_a_first_assistant() {
+        let steps = vec![CallUsage {
+            input_tokens: Some(1.0),
+            ..Default::default()
+        }];
+        assert_eq!(
+            turn_usage_entry("turn_1", "faux:faux", vec![], Some("m1"), "at".into()),
+            None
+        );
+        assert_eq!(
+            turn_usage_entry("turn_1", "faux:faux", steps.clone(), None, "at".into()),
+            None
+        );
+        let entry =
+            turn_usage_entry("turn_1", "faux:faux", steps, Some("m1"), "at".into()).unwrap();
+        assert_eq!(entry.id, "turn_1");
+        assert_eq!(entry.message_id, "m1");
+        assert_eq!(entry.model, "faux:faux");
+        assert_eq!(entry.at, "at");
+        assert_eq!(entry.steps.len(), 1);
+    }
+
+    // Duplicate settlement appends once: the store's per-id
+    // idempotency is the same law TS relies on for replays
+    // (chats.ts:160-167; lh-store tests pin the store itself).
+    #[test]
+    fn duplicate_settlement_does_not_double_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = lh_store::ChatStore::new(dir.path());
+        let record = ChatRecord::new("chat_dup".into(), "t".into(), now_iso());
+        store.save(&record).unwrap();
+        let entry = || TurnUsage {
+            id: "turn_dup".into(),
+            message_id: "m1".into(),
+            at: "x".into(),
+            model: "faux:faux".into(),
+            steps: vec![CallUsage {
+                input_tokens: Some(1.0),
+                ..Default::default()
+            }],
+            extra: Default::default(),
+        };
+        assert!(append_turn_usage_entry(&store, "chat_dup", entry()).unwrap());
+        assert!(!append_turn_usage_entry(&store, "chat_dup", entry()).unwrap());
+        let saved = store.load("chat_dup").unwrap().unwrap();
+        assert_eq!(saved.0["turns"].as_array().unwrap().len(), 1);
+    }
+
+    // parity: learnharness/src/core/plan-blocks.ts:75-95 +
+    // native-messages.ts:286-299 + turn-service.ts:83-87 — ONE marker
+    // per turn for the LAST successful plan_init not already emitted,
+    // statuses derived over record + stamped turn messages.
+    #[test]
+    fn plan_blocks_for_emits_one_idempotent_marker_with_frozen_snapshot() {
+        use lh_core::plan::{PlanEdge, PlanNode, PlanTree};
+        let tree = PlanTree {
+            nodes: vec![
+                PlanNode {
+                    id: "a".into(),
+                    title: "Alpha".into(),
+                    summary: None,
+                },
+                PlanNode {
+                    id: "b".into(),
+                    title: "Beta".into(),
+                    summary: None,
+                },
+            ],
+            edges: vec![PlanEdge {
+                from: "a".into(),
+                to: "b".into(),
+            }],
+            version: 1,
+        };
+        let result = |call: &str, ok: bool| {
+            json!({"role": "toolResult", "toolCallId": call, "toolName": "plan_init",
+                   "isError": false, "details": {"ok": ok, "tree": tree_json()}})
+        };
+        fn tree_json() -> Value {
+            json!({"nodes": [{"id": "a", "title": "Alpha"}, {"id": "b", "title": "Beta"}],
+                   "edges": [{"from": "a", "to": "b"}], "version": 1})
+        }
+        let record = vec![json!({
+            "id": "pb_old", "role": "custom", "customType": "plan-block",
+            "content": "", "display": true, "timestamp": 1,
+            "details": {"planCallId": "call_old", "block": {
+                "kind": "full", "at": "x", "current": null, "nodes": [], "edges": []}},
+        })];
+        let stamped = vec![
+            result("call_old", true),
+            result("call_new", true),
+            result("call_bad", false),
+            json!({"id": "m9", "role": "assistant", "timestamp": 9, "content": [
+                {"type": "toolCall", "id": "call_quiz", "name": "quiz", "arguments": {"nodeId": "b"}},
+            ]}),
+        ];
+        let blocks = plan_blocks_for(&record, &stamped, Some(&tree));
+        assert_eq!(
+            blocks.len(),
+            1,
+            "one marker for the turn's last unemitted plan_init"
+        );
+        let m = &blocks[0];
+        assert_eq!(m["role"], "custom");
+        assert_eq!(m["customType"], "plan-block");
+        assert_eq!(m["content"], "");
+        assert_eq!(m["display"], true);
+        assert!(m["id"].as_str().unwrap().starts_with("msg_"));
+        assert!(m["timestamp"].is_number());
+        let details = m["details"].as_object().unwrap();
+        let mut detail_keys: Vec<&str> = details.keys().map(String::as_str).collect();
+        detail_keys.sort_unstable();
+        assert_eq!(
+            detail_keys,
+            vec!["block", "planCallId"],
+            "marker details keys exactly (native-messages.ts:296)"
+        );
+        assert_eq!(details["planCallId"], "call_new");
+        let block = details["block"].as_object().unwrap();
+        let mut block_keys: Vec<&str> = block.keys().map(String::as_str).collect();
+        block_keys.sort_unstable();
+        assert_eq!(
+            block_keys,
+            vec!["at", "current", "edges", "kind", "nodes"],
+            "snapshot keys exactly (plan-blocks.ts:39-49)"
+        );
+        assert_eq!(block["kind"], "full");
+        assert!(block["at"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(block["current"], "b", "the turn's later quiz tags position");
+        assert_eq!(
+            block["nodes"],
+            json!([
+                {"id": "a", "title": "Alpha", "status": "upcoming"},
+                {"id": "b", "title": "Beta", "status": "current"},
+            ])
+        );
+        assert_eq!(block["edges"], json!([{"from": "a", "to": "b"}]));
+
+        // Idempotent: once the marker is in the record, no re-emission.
+        let mut record2 = record.clone();
+        record2.push(m.clone());
+        assert!(plan_blocks_for(&record2, &stamped, Some(&tree)).is_empty());
+
+        // Empty/absent tree emits nothing (plan-blocks.ts:81).
+        let empty = PlanTree::default();
+        assert!(plan_blocks_for(&record, &stamped, Some(&empty)).is_empty());
+        assert!(plan_blocks_for(&record, &stamped, None).is_empty());
+    }
+
+    // parity: chat-handler.ts:744 promptSwitches from agent.prompts.
+    #[test]
+    fn prompt_switches_read_bool_entries_only() {
+        let settings: lh_core::settings::Settings = serde_json::from_value(json!({
+            "agent": {"prompts": {"teacher/10-voice.md": true, "shared/40-formatting.md": false, "bad": "yes", "num": 1}}
+        }))
+        .unwrap();
+        let switches = prompt_switches_of(&settings);
+        assert_eq!(switches.get("teacher/10-voice.md"), Some(&true));
+        assert_eq!(switches.get("shared/40-formatting.md"), Some(&false));
+        assert!(!switches.contains_key("bad"));
+        assert!(!switches.contains_key("num"));
+        let empty: lh_core::settings::Settings =
+            serde_json::from_value(json!({"version": 1})).unwrap();
+        assert!(prompt_switches_of(&empty).is_empty());
+    }
 }

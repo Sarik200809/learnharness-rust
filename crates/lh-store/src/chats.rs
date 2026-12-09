@@ -3,13 +3,21 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
-use lh_core::chat::{ChatRecord, CURRENT_CHAT_VERSION};
+use lh_core::chat::{ChatRecord, TurnUsage, CURRENT_CHAT_VERSION};
 use serde_json::Value;
 
 use crate::atomic::{create_parent, remove_leftover_temps, write_text_atomic};
 use crate::error::StoreError;
 use crate::json::{parse_ts_json, to_ts_json};
+
+/// TS runs every chat read-modify-write synchronously on one thread; this
+/// does the same job for Rust threads (spec 01 §3.3.6). Static, like the
+/// auth store's write lock, so separate `ChatStore` instances for the same
+/// data dir still exclude each other. Cross-process races stay last-rename-
+/// wins, exactly as in TS.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// The chat record files.
 #[derive(Debug, Clone)]
@@ -129,6 +137,58 @@ impl ChatStore {
         create_parent(&file)
             .and_then(|()| write_text_atomic(&file, &text, None, true))
             .map_err(|e| StoreError::io(&file, e))
+    }
+
+    /// Append one entry to the record's `turns` usage log, idempotent per
+    /// entry id. TS: `appendTurnUsage` (`src/store/chats.ts:160-167`).
+    ///
+    /// Returns `true` when the entry was appended and saved, `false` when
+    /// the log already holds this id — then nothing is written. (TS still
+    /// rewrites the record on a duplicate, to the same bytes.) A record with
+    /// no `turns` field (legacy) starts a fresh log. `updatedAt` is not
+    /// bumped, as in TS. The read-modify-write runs under a process-wide
+    /// lock so concurrent threads cannot lose each other's entries.
+    ///
+    /// Errors: [`StoreError::NotFound`] when the chat is missing (TS throws
+    /// `Chat not found: <id>`), [`StoreError::InvalidChatId`] for a malformed
+    /// id, [`StoreError::Io`] when the write fails.
+    pub fn append_turn_usage(&self, id: &str, entry: TurnUsage) -> Result<bool, StoreError> {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        self.file(id)?;
+        let mut record = self
+            .read(id)
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        let duplicate = record
+            .0
+            .get("turns")
+            .and_then(Value::as_array)
+            .is_some_and(|turns| {
+                turns
+                    .iter()
+                    .any(|t| t.get("id").and_then(Value::as_str) == Some(entry.id.as_str()))
+            });
+        if duplicate {
+            return Ok(false);
+        }
+        let value =
+            serde_json::to_value(&entry).map_err(|e| StoreError::Serialize(e.to_string()))?;
+        let turns = record
+            .0
+            .entry("turns")
+            .or_insert_with(|| Value::Array(vec![]));
+        if !turns.is_array() {
+            // Corrupt log value: TS would throw spreading it; start fresh.
+            tracing::warn!(
+                chat_id = id,
+                "chat record has a non-array turns log; replacing it"
+            );
+            *turns = Value::Array(vec![]);
+        }
+        if let Some(turns) = turns.as_array_mut() {
+            turns.push(value);
+        }
+        self.save(&record)?;
+        Ok(true)
     }
 
     /// Remove the record and any temp files beside it. [`StoreError::NotFound`]

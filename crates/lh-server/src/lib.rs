@@ -15,15 +15,18 @@
 //! - `models()`, `settings_summary()`, `set_model_slot(..)`, `set_api_key(..)`
 //! - `subscribe() -> broadcast::Receiver<AppEvent>`
 
+pub mod compaction;
+pub mod pricing;
 pub mod view;
 
 mod app;
 mod appearance;
-pub use appearance::{Appearance, load_appearance};
+pub use appearance::{load_appearance, Appearance};
+pub use compaction::{CompactionDeps, CompactionKind, Summarize};
 pub use lh_core::themes::{ThemeColors, ThemeMode};
 mod project;
 mod turn;
 
 pub use app::{App, AppConfig, AppError, AppEvent, SettingsSummary};
-pub use lh_pi_protocol::ModelInfo;
+pub use lh_pi_protocol::{ModelCost, ModelCostTier, ModelInfo};
 pub use view::*;

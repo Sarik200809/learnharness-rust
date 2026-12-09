@@ -16,6 +16,9 @@ rand.workspace = true
 dirs.workspace = true
 # ECMAScript number formatting.
 ryu-js = "1"
+# WHATWG URL parsing/canonicalization for normalize_base_url
+# (TS `new URL(...)`, src/core/settings.ts:295-307); locked at 2.5.9.
+url = "2"
 
 [dev-dependencies]
 tempfile.workspace = true

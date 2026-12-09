@@ -137,6 +137,10 @@ fn print_view(v: &SessionView) {
             ViewItem::User { text, .. } => println!("\n> {text}"),
             ViewItem::Assistant { markdown, .. } => println!("\n{markdown}"),
             ViewItem::Notice { text } => println!("\n  ({text})"),
+            ViewItem::CompactionCut { content, details, .. } => {
+                println!("\n  ── context compacted ({} tokens before) ──\n{content}", details.tokens_before)
+            }
+            ViewItem::CompactionMoment { .. } => println!("\n  (context compacted)"),
             ViewItem::UserThinking { text } => println!("  (your thinking: {text})"),
             ViewItem::Problem { statement } => println!("\n  PROBLEM\n  {statement}"),
             ViewItem::Conclude { outcome, verdict, model_solution } => {
@@ -150,12 +154,22 @@ fn print_view(v: &SessionView) {
                 None => println!("\n  ── {phase} ──"),
             },
             ViewItem::Tool { name, summary, is_error, .. } => println!("  [{name}{}] {summary}", if *is_error { " ✗" } else { "" }),
-            ViewItem::Plan { nodes, edges } => {
-                println!("\n  Plan:");
-                for (id, title) in nodes {
-                    println!("    - {title} ({id})");
+            ViewItem::Plan { block } => {
+                // Frozen snapshot (TS `PlanBlockData`): status per node,
+                // current node marked; edges as authored.
+                println!(
+                    "\n  Plan (current: {}):",
+                    block.current.as_deref().unwrap_or("—")
+                );
+                for node in &block.nodes {
+                    let mark = if block.current.as_deref() == Some(node.id.as_str()) {
+                        " ← current"
+                    } else {
+                        ""
+                    };
+                    println!("    - {} ({}) [{}]{mark}", node.title, node.id, node.status);
                 }
-                for (a, b) in edges {
+                for (a, b) in &block.edges {
                     println!("      {a} → {b}");
                 }
             }

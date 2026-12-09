@@ -17,6 +17,17 @@ pub const CURRENT_SETTINGS_VERSION: u64 = 1;
 /// TS: `MODEL_SLOTS` in `src/core/settings.ts`.
 pub const MODEL_SLOTS: [&str; 3] = ["strong", "cheap", "vision"];
 
+/// TS: `BACKGROUND_MODEL_ROLES` in `src/core/settings.ts` — the roles whose
+/// per-role overrides `agent.models` may carry.
+pub const BACKGROUND_MODEL_ROLES: [&str; 6] = [
+    "researcher",
+    "demoBuilder",
+    "visualMaker",
+    "extractor",
+    "auditor",
+    "sideQuestion",
+];
+
 /// TS: `THINKING_LEVELS` in `src/core/settings.ts`.
 pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -135,6 +146,18 @@ impl Settings {
     /// `compaction.thresholdTokens`: a positive number is floored and clamped
     /// up to [`COMPACTION_THRESHOLD_FLOOR`]; anything else resolves to the
     /// factory default. TS: `sanitizeCompaction` + `resolveSettings`.
+    /// `compaction.includeReasoning`: only a declared JSON `true`
+    /// counts (the TS sanitizer's bool-or-drop, then `?? false`).
+    /// TS: `sanitizeCompaction`/`resolveSettings` in
+    /// `src/core/settings.ts:928-937`, `settings-resolution.ts:256`.
+    pub fn compaction_include_reasoning(&self) -> bool {
+        self.0
+            .get("compaction")
+            .and_then(|c| c.get("includeReasoning"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
     pub fn compaction_threshold(&self) -> u64 {
         self.0
             .get("compaction")
@@ -233,6 +256,21 @@ mod tests {
         assert!(s.tool_enabled("pdf"));
         assert!(s.explain_mode());
         assert!(!settings(json!({"agent": {"tools": {"explain": false}}})).explain_mode());
+    }
+
+    // parity: learnharness/src/core/settings.ts:928-937,
+    // settings-resolution.ts:256 — spec 03 §6.1
+    #[test]
+    fn compaction_include_reasoning_is_declared_true_only() {
+        let r = |v: Value| {
+            settings(json!({"compaction": {"includeReasoning": v}})).compaction_include_reasoning()
+        };
+        assert!(r(json!(true)));
+        assert!(!r(json!(false)));
+        assert!(!r(json!("true")));
+        assert!(!r(json!(1)));
+        assert!(!settings(json!({})).compaction_include_reasoning());
+        assert!(!settings(json!({"compaction": {}})).compaction_include_reasoning());
     }
 
     // parity: learnharness/src/core/settings.ts:911-922

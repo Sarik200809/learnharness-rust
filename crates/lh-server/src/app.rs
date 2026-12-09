@@ -11,6 +11,7 @@ use lh_pi_protocol::{FauxScript, ModelInfo};
 use serde_json::Value;
 use tokio::sync::broadcast;
 
+use crate::pricing::PriceCatalog;
 use crate::view::{ChatSummary, SessionView};
 
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +43,13 @@ pub struct AppConfig {
     /// Test seam: when set, every turn uses Pi's faux provider with the next
     /// script from this queue instead of the configured model.
     pub faux_scripts: Option<Arc<Mutex<std::collections::VecDeque<FauxScript>>>>,
+    /// The compaction master switch (default `true`). Mirrors TS's
+    /// `NODE_ENV !== "test"` service skip: production gate/kick are
+    /// inert while it is `false`, but an *injected* summarizer still
+    /// runs (TS's `process.env.NODE_ENV === "test" && !deps.summarize`
+    /// shape in `ensureCompacted`, compaction.ts:312) — the service is
+    /// pinned directly with injected summarizers in tests.
+    pub enable_compaction: bool,
 }
 
 impl AppConfig {
@@ -49,7 +57,13 @@ impl AppConfig {
     /// locations so existing users' data is found.
     pub fn from_env() -> Self {
         let paths = lh_store::Paths::from_env();
-        Self { data_dir: paths.data_dir, auth_file: paths.auth_file, sidecar: SidecarConfig::discover(), faux_scripts: None }
+        Self {
+            data_dir: paths.data_dir,
+            auth_file: paths.auth_file,
+            sidecar: SidecarConfig::discover(),
+            faux_scripts: None,
+            enable_compaction: true,
+        }
     }
 }
 
@@ -58,13 +72,30 @@ impl AppConfig {
 pub enum AppEvent {
     /// The chat list changed (created, renamed, deleted, updated).
     ChatsChanged,
-    TurnStarted { chat_id: String },
+    TurnStarted {
+        chat_id: String,
+    },
     /// Partial assistant text while streaming (full text so far, not a delta).
-    Streaming { chat_id: String, text: String },
+    Streaming {
+        chat_id: String,
+        text: String,
+    },
     /// A message was added or a tool ran; re-read the view.
-    Updated { chat_id: String },
+    Updated {
+        chat_id: String,
+    },
     /// The turn ended. `error` is set when it failed.
-    TurnSettled { chat_id: String, error: Option<String> },
+    TurnSettled {
+        chat_id: String,
+        error: Option<String>,
+    },
+    /// A compaction summary run started (`running: true`) or ended
+    /// (`false`) for a chat. TS: `compaction-changed {chatId, running}`
+    /// (src/core/events.ts; emitted by src/server/compaction.ts:248,298).
+    CompactionChanged {
+        chat_id: String,
+        running: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -94,6 +125,26 @@ pub(crate) struct Inner {
     pub runtime: Mutex<HashMap<String, ChatRuntime>>,
     /// Serializes read-modify-write of one chat file.
     pub chat_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Pi catalog rates (from one `models.list` fetch at startup),
+    /// `None` until that fetch lands; reads never call the sidecar.
+    pub catalog: Arc<Mutex<Option<Arc<PriceCatalog>>>>,
+    /// Compaction registry: chat_id → in-flight run entry (TS
+    /// `__lhCompaction.inFlight`, compaction.ts:129-135). The mutex is
+    /// held only to clone/insert/remove entries — never across awaits.
+    pub compactions: Mutex<HashMap<String, Arc<crate::compaction::CompactionEntry>>>,
+    /// Compaction summarizer slot. `App::start` wires the production
+    /// Pi-backed one here; `set_compaction_summarizer` replaces it
+    /// with an injected override (tests). A `None` slot means
+    /// compaction runs are safe no-ops (logged) — see
+    /// `crate::compaction`.
+    pub compaction_summarizer: Mutex<Option<Arc<dyn crate::compaction::Summarize>>>,
+    /// Whether the slot holds an explicit override set via
+    /// `set_compaction_summarizer`, as opposed to the production
+    /// summarizer wired at start. The deps builder attaches the
+    /// production summarizer only while `enable_compaction` is on,
+    /// but an injected override still runs with the switch off
+    /// (the B2 injected-bypass law).
+    pub compaction_summarizer_injected: Mutex<bool>,
 }
 
 /// The LearnHarness service. Clone freely.
@@ -110,8 +161,41 @@ impl App {
         let auth = lh_store::AuthStore::new(&config.auth_file);
         let mut sidecar = config.sidecar.clone();
         sidecar.env.extend(auth.env_for_providers());
-        let pi = PiClient::spawn(sidecar).await.map_err(|e| AppError::Pi(e.to_string()))?;
+        let pi = PiClient::spawn(sidecar)
+            .await
+            .map_err(|e| AppError::Pi(e.to_string()))?;
         let (events, _) = broadcast::channel(1024);
+        // Fetch the Pi price catalog once, in the background: the
+        // stats path (`view`) is synchronous and must never make a
+        // per-request sidecar call. Until it lands (or if it fails),
+        // costs price as unpriced (`None` in the view), never wrong.
+        let catalog: Arc<Mutex<Option<Arc<PriceCatalog>>>> = Arc::new(Mutex::new(None));
+        {
+            let slot = catalog.clone();
+            let pi = pi.clone();
+            tokio::spawn(async move {
+                match pi.list_models().await {
+                    Ok(models) => {
+                        let priced = Arc::new(PriceCatalog::from_models(&models));
+                        *slot.lock().unwrap() = Some(priced);
+                    }
+                    Err(e) => {
+                        tracing::warn!("model catalog fetch failed; costs stay unpriced: {e}")
+                    }
+                }
+            });
+        }
+        // B3 production wiring: the compaction slot carries the
+        // Pi-backed summarizer from the start (the seam the deps
+        // builder reads). Direct slot initialization — not via
+        // `set_compaction_summarizer` — so the slot is NOT marked
+        // injected: the production summarizer stays subject to the
+        // `enable_compaction` switch, an explicit override does not.
+        let production_summarizer: Arc<dyn crate::compaction::Summarize> =
+            Arc::new(crate::compaction::PiSummarizer::with_faux_scripts(
+                pi.clone(),
+                config.faux_scripts.clone(),
+            ));
         Ok(App {
             inner: Arc::new(Inner {
                 config,
@@ -122,6 +206,10 @@ impl App {
                 events,
                 runtime: Mutex::new(HashMap::new()),
                 chat_locks: Mutex::new(HashMap::new()),
+                catalog,
+                compactions: Mutex::new(HashMap::new()),
+                compaction_summarizer: Mutex::new(Some(production_summarizer)),
+                compaction_summarizer_injected: Mutex::new(false),
             }),
         })
     }
@@ -138,9 +226,41 @@ impl App {
         &self.inner.config
     }
 
+    /// Inject the compaction summarizer (the one-shot summary call),
+    /// replacing the production Pi-backed summarizer wired at
+    /// `App::start`. Tests inject scripted summarizers; an explicit
+    /// injection is honored by the deps builder even with
+    /// `enable_compaction` off (marked injected — see the slot
+    /// fields). Setting `None` makes compaction runs safe no-ops
+    /// (logged) — see `crate::compaction`.
+    pub fn set_compaction_summarizer(
+        &self,
+        summarizer: Option<Arc<dyn crate::compaction::Summarize>>,
+    ) {
+        *self.inner.compaction_summarizer.lock().unwrap() = summarizer;
+        *self.inner.compaction_summarizer_injected.lock().unwrap() = true;
+    }
+
+    /// The compaction summarizer currently in the slot, if any
+    /// (production by default; an injected override after
+    /// `set_compaction_summarizer`).
+    pub(crate) fn compaction_summarizer(&self) -> Option<Arc<dyn crate::compaction::Summarize>> {
+        self.inner.compaction_summarizer.lock().unwrap().clone()
+    }
+
+    /// Whether the slot holds an explicit injection (vs the
+    /// production default) — the deps builder's enable-switch seam.
+    pub(crate) fn compaction_summarizer_injected(&self) -> bool {
+        *self.inner.compaction_summarizer_injected.lock().unwrap()
+    }
+
     /// Newest first.
     pub fn list_chats(&self) -> Result<Vec<ChatSummary>, AppError> {
-        let records = self.inner.chats.list().map_err(|e| AppError::Store(e.to_string()))?;
+        let records = self
+            .inner
+            .chats
+            .list()
+            .map_err(|e| AppError::Store(e.to_string()))?;
         Ok(records
             .iter()
             .map(|r| {
@@ -159,23 +279,46 @@ impl App {
     }
 
     pub fn load_chat(&self, chat_id: &str) -> Result<ChatRecord, AppError> {
-        self.inner.chats.load(chat_id).map_err(|e| AppError::Store(e.to_string()))?.ok_or(AppError::NotFound)
+        self.inner
+            .chats
+            .load(chat_id)
+            .map_err(|e| AppError::Store(e.to_string()))?
+            .ok_or(AppError::NotFound)
     }
 
     pub fn view(&self, chat_id: &str) -> Result<SessionView, AppError> {
         let record = self.load_chat(chat_id)?;
+        let catalog = self.price_catalog();
         let rt = self.inner.runtime.lock().unwrap();
         let state = rt.get(chat_id);
         Ok(crate::project::project_view(
             &record,
+            &catalog,
             state.map(|s| s.running).unwrap_or(false),
             state.and_then(|s| s.streaming.clone()),
             state.and_then(|s| s.error.clone()),
         ))
     }
 
+    /// The cached Pi price catalog (empty until the startup fetch
+    /// lands). Reading it never calls the sidecar.
+    pub(crate) fn price_catalog(&self) -> Arc<PriceCatalog> {
+        self.inner
+            .catalog
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Arc::new(PriceCatalog::empty()))
+    }
+
     pub fn is_running(&self, chat_id: &str) -> bool {
-        self.inner.runtime.lock().unwrap().get(chat_id).map(|s| s.running).unwrap_or(false)
+        self.inner
+            .runtime
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .map(|s| s.running)
+            .unwrap_or(false)
     }
 
     pub fn delete_chat(&self, chat_id: &str) -> Result<(), AppError> {
@@ -201,10 +344,17 @@ impl App {
         let lock = self.chat_lock(chat_id);
         let _g = lock.lock().await;
         let mut record = self.load_chat(chat_id)?;
-        record.0.insert("title".to_string(), Value::String(trimmed.to_string()));
-        self.inner.chats.save(&record).map_err(|e| AppError::Store(e.to_string()))?;
+        record
+            .0
+            .insert("title".to_string(), Value::String(trimmed.to_string()));
+        self.inner
+            .chats
+            .save(&record)
+            .map_err(|e| AppError::Store(e.to_string()))?;
         self.emit(AppEvent::ChatsChanged);
-        self.emit(AppEvent::Updated { chat_id: chat_id.to_string() });
+        self.emit(AppEvent::Updated {
+            chat_id: chat_id.to_string(),
+        });
         Ok(())
     }
 
@@ -227,17 +377,29 @@ impl App {
             serde_json::json!({ "provider": provider, "id": id }),
         );
         if let Some(level) = thinking_level {
-            obj.insert("thinkingLevel".to_string(), Value::String(level.to_string()));
+            obj.insert(
+                "thinkingLevel".to_string(),
+                Value::String(level.to_string()),
+            );
         }
         record.0.insert("settings".to_string(), Value::Object(obj));
-        self.inner.chats.save(&record).map_err(|e| AppError::Store(e.to_string()))?;
-        self.emit(AppEvent::Updated { chat_id: chat_id.to_string() });
+        self.inner
+            .chats
+            .save(&record)
+            .map_err(|e| AppError::Store(e.to_string()))?;
+        self.emit(AppEvent::Updated {
+            chat_id: chat_id.to_string(),
+        });
         Ok(())
     }
 
     /// Create a session and start its first turn with `first_message`.
     /// Returns the new chat id immediately; the turn runs in the background.
-    pub async fn create_chat(&self, practice: bool, first_message: String) -> Result<String, AppError> {
+    pub async fn create_chat(
+        &self,
+        practice: bool,
+        first_message: String,
+    ) -> Result<String, AppError> {
         crate::turn::create_chat(self, practice, first_message).await
     }
 
@@ -247,7 +409,12 @@ impl App {
     }
 
     /// Answer a pending question; when no other question is pending, the turn continues.
-    pub async fn answer_question(&self, chat_id: &str, tool_call_id: &str, answer: QuestionAnswer) -> Result<(), AppError> {
+    pub async fn answer_question(
+        &self,
+        chat_id: &str,
+        tool_call_id: &str,
+        answer: QuestionAnswer,
+    ) -> Result<(), AppError> {
         crate::turn::answer_question(self, chat_id, tool_call_id, answer).await
     }
 
@@ -258,16 +425,30 @@ impl App {
 
     /// Stop the running turn (partial output is kept).
     pub async fn abort(&self, chat_id: &str) -> Result<(), AppError> {
-        let run_id = self.inner.runtime.lock().unwrap().get(chat_id).and_then(|s| s.run_id.clone());
+        let run_id = self
+            .inner
+            .runtime
+            .lock()
+            .unwrap()
+            .get(chat_id)
+            .and_then(|s| s.run_id.clone());
         if let Some(run_id) = run_id {
-            self.inner.pi.abort(&run_id).await.map_err(|e| AppError::Pi(e.to_string()))?;
+            self.inner
+                .pi
+                .abort(&run_id)
+                .await
+                .map_err(|e| AppError::Pi(e.to_string()))?;
         }
         Ok(())
     }
 
     /// The Pi model catalog with key presence.
     pub async fn models(&self) -> Result<Vec<ModelInfo>, AppError> {
-        self.inner.pi.list_models().await.map_err(|e| AppError::Pi(e.to_string()))
+        self.inner
+            .pi
+            .list_models()
+            .await
+            .map_err(|e| AppError::Pi(e.to_string()))
     }
 
     /// The active theme (built-in or `<data>/themes/<id>.json`) with the
@@ -280,7 +461,10 @@ impl App {
 
     pub fn settings_summary(&self) -> SettingsSummary {
         let s = self.inner.settings.load().unwrap_or_default();
-        let slot = |name: &str| s.model_slot(name).map(|m| (m.provider, m.id, m.thinking_level));
+        let slot = |name: &str| {
+            s.model_slot(name)
+                .map(|m| (m.provider, m.id, m.thinking_level))
+        };
         SettingsSummary {
             strong: slot("strong"),
             cheap: slot("cheap"),
@@ -290,27 +474,55 @@ impl App {
     }
 
     /// Set a model slot (`"strong"`, `"cheap"`, `"vision"`).
-    pub fn set_model_slot(&self, slot: &str, provider: &str, id: &str, thinking_level: Option<&str>) -> Result<(), AppError> {
-        let mut s = self.inner.settings.load().map_err(|e| AppError::Store(e.to_string()))?;
+    pub fn set_model_slot(
+        &self,
+        slot: &str,
+        provider: &str,
+        id: &str,
+        thinking_level: Option<&str>,
+    ) -> Result<(), AppError> {
+        let mut s = self
+            .inner
+            .settings
+            .load()
+            .map_err(|e| AppError::Store(e.to_string()))?;
         s.set_model_slot(slot, provider, id, thinking_level);
-        self.inner.settings.save(&s).map_err(|e| AppError::Store(e.to_string()))
+        self.inner
+            .settings
+            .save(&s)
+            .map_err(|e| AppError::Store(e.to_string()))
     }
 
     /// Save (or with `None`, remove) a provider key, e.g. `("OPENROUTER_API_KEY", Some(..))`,
     /// and pass it to the sidecar.
     pub async fn set_api_key(&self, env_var: &str, value: Option<String>) -> Result<(), AppError> {
         // TS `saveKey`: trim; empty means delete.
-        let value = value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        self.inner.auth.set(env_var, value.clone()).map_err(|e| AppError::Store(e.to_string()))?;
+        let value = value
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        self.inner
+            .auth
+            .set(env_var, value.clone())
+            .map_err(|e| AppError::Store(e.to_string()))?;
         // A real environment variable wins over the file: saving or deleting never touches it.
         if std::env::var_os(env_var).is_some_and(|v| !v.is_empty()) {
             return Ok(());
         }
-        self.inner.pi.set_env(&[(env_var.to_string(), value)]).await.map_err(|e| AppError::Pi(e.to_string()))
+        self.inner
+            .pi
+            .set_env(&[(env_var.to_string(), value)])
+            .await
+            .map_err(|e| AppError::Pi(e.to_string()))
     }
 
     pub(crate) fn chat_lock(&self, chat_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.inner.chat_locks.lock().unwrap().entry(chat_id.to_string()).or_default().clone()
+        self.inner
+            .chat_locks
+            .lock()
+            .unwrap()
+            .entry(chat_id.to_string())
+            .or_default()
+            .clone()
     }
 
     /// Raw record access for the CLI and tests.

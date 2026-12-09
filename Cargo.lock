@@ -3923,6 +3923,7 @@ name = "lh-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "gpui-kit",
  "lh-core",
@@ -3955,7 +3956,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3983,7 +3983,6 @@ dependencies = [
 name = "lh-server"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "lh-agent",
  "lh-core",
@@ -4010,6 +4009,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "url",
 ]
 
 [[package]]

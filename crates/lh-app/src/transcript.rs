@@ -419,8 +419,16 @@ pub fn render_transcript(
             ViewItem::PhaseDivider { phase, node_count } => {
                 content = content.child(render_phase_divider(phase, *node_count, cx));
             }
-            ViewItem::Plan { nodes, edges } => {
-                content = content.child(render_inline_plan_card(nodes, edges, cx));
+            ViewItem::Plan { block } => {
+                // Minimal adaptation (compile-unverified): the inline
+                // card keeps its (id, title) tuple signature this wave;
+                // statuses/`current` ride the block for the DAG wave.
+                let nodes: Vec<(String, String)> = block
+                    .nodes
+                    .iter()
+                    .map(|n| (n.id.clone(), n.title.clone()))
+                    .collect();
+                content = content.child(render_inline_plan_card(&nodes, &block.edges, cx));
             }
             ViewItem::Tool {
                 tool_call_id: _,
@@ -434,6 +442,14 @@ pub fn render_transcript(
             }
             ViewItem::Notice { text } => {
                 content = content.child(render_notice_row(text, cx));
+            }
+            // TS cut/moment dividers carry {content, details} (click opens
+            // the summary); full interaction lands with Batch C polish.
+            ViewItem::CompactionCut { .. } => {
+                content = content.child(render_notice_row("Context compacted — earlier history summarized", cx));
+            }
+            ViewItem::CompactionMoment { .. } => {
+                content = content.child(render_notice_row("Context compacted", cx));
             }
         }
     }

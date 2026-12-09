@@ -4,11 +4,18 @@
 //! maps a TS contract names its source file.
 
 pub mod chat;
+pub mod citations;
+pub mod compaction;
+pub mod content_reader;
 pub mod ids;
+pub mod jobs;
+pub mod math_delims;
 pub mod messages;
 pub mod plan;
+pub mod plugin_questions;
 pub mod question;
+pub mod settings;
+pub mod tex_commands;
 pub mod themes;
 pub mod time;
 pub mod title;
-pub mod settings;

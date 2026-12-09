@@ -3,7 +3,9 @@
 //! [`PiClient::spawn`] starts `node sidecar/pi-host/src/main.mjs` and keeps one
 //! long-lived process. Every `agent.run` gets a [`RunHandler`] that answers the
 //! sidecar's callbacks (tool execution, `finishTurn`, `convertToLlm`) and
-//! receives the run's streamed Pi events.
+//! receives the run's streamed Pi events. (Argument healing at Pi's
+//! synchronous `prepareArguments` seam runs in the sidecar itself — see
+//! `sidecar/pi-host/src/heal.mjs` and deviation D10.)
 
 use std::collections::HashMap;
 use std::path::PathBuf;

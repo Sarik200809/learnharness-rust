@@ -9,6 +9,9 @@ pub enum StoreError {
     /// TS: `chatFile` in `src/store/chats.ts`.
     #[error("Invalid chat id: {0}")]
     InvalidChatId(String),
+    /// TS: `jobFile` in `src/store/jobs.ts`.
+    #[error("Invalid job id: {0}")]
+    InvalidJobId(String),
     /// TS: `Chat not found: <id>` (`src/store/chats.ts`).
     #[error("Chat not found: {0}")]
     NotFound(String),
@@ -18,6 +21,10 @@ pub enum StoreError {
         #[source]
         source: io::Error,
     },
+    /// A typed record could not be serialized for storage. Not reachable for
+    /// the plain-data types this crate writes; kept honest over panicking.
+    #[error("could not serialize record: {0}")]
+    Serialize(String),
     /// TS: `AuthStorageError` (`src/store/auth.ts`). Deliberately carries no
     /// file contents, location or filesystem message.
     #[error("Authorization storage unavailable")]

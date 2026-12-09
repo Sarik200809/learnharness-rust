@@ -109,6 +109,13 @@ pub struct ToolDecl {
 pub struct Hooks {
     /// When true the sidecar calls `hook.finishTurn` after every assistant turn.
     pub finish_turn: bool,
+    /// When true the sidecar heals every tool call's arguments before Pi
+    /// validates them, at Pi's synchronous `prepareArguments` seam, with the
+    /// sidecar's local mirror of `lh_agent::heal` (spec 02 §2.5, D10). The
+    /// seam cannot await a host round-trip in Pi 1.7, so no
+    /// `hook.prepareArguments` callback exists.
+    #[serde(default)]
+    pub prepare_arguments: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +169,39 @@ pub struct ModelInfo {
     pub thinking_levels: Vec<String>,
     #[serde(default)]
     pub key_present: bool,
+    /// Pi catalog rates verbatim (`model.cost`), USD per 1M tokens.
+    /// Absent when the sidecar omits it (older sidecars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ModelCost>,
+}
+
+/// Pi `Model.cost` rates (USD per 1M tokens), mirrored field-for-field
+/// from pi-ai's model schema (`ModelCostSchema`): base rates plus
+/// optional tiered rates and an optional image-output rate.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCost {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tiers: Option<Vec<ModelCostTier>>,
+}
+
+/// One Pi cost tier: applies when the call's tier-token count
+/// (input + cacheRead + cacheWrite) is strictly above
+/// `inputTokensAbove` (pi-ai `calculateCost`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCostTier {
+    pub input: f64,
+    pub output: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub input_tokens_above: f64,
 }
 
 // ─── sidecar → host callbacks ─────────────────────────────────────────────
@@ -255,7 +295,7 @@ mod tests {
             tools: vec![],
             messages: vec![],
             prompt: None,
-            hooks: Hooks { finish_turn: true },
+            hooks: Hooks { finish_turn: true, prepare_arguments: true },
             tool_execution: None,
             session_id: None,
         };
@@ -263,7 +303,36 @@ mod tests {
         assert_eq!(v["runId"], "r");
         assert_eq!(v["systemPrompt"], "s");
         assert_eq!(v["hooks"]["finishTurn"], true);
+        assert_eq!(v["hooks"]["prepareArguments"], true);
         assert!(v.get("prompt").is_none());
+        // Older hosts that never set prepareArguments deserialize as false.
+        let old: Hooks = serde_json::from_str(r#"{"finishTurn":true}"#).unwrap();
+        assert!(!old.prepare_arguments);
+    }
+
+    #[test]
+    fn model_info_cost_round_trips_pi_shape() {
+        // Pi `model.cost` verbatim (sidecar models.list): base rates,
+        // imageOutput, and one tier. Older payloads without cost read None.
+        let info: ModelInfo = serde_json::from_str(
+            r#"{"provider":"openrouter","id":"openai/gpt-6.1-sol","name":"GPT-6.1 Sol","api":"openai-completions","reasoning":true,"input":["text"],"contextWindow":1047576,"maxTokens":128000,"thinkingLevels":["off","medium"],"keyPresent":true,"cost":{"input":2,"output":10,"cacheRead":0.1,"cacheWrite":2.5,"tiers":[{"input":4,"output":15,"cacheRead":0.2,"cacheWrite":5,"inputTokensAbove":272000}]}}"#,
+        )
+        .unwrap();
+        let cost = info.cost.clone().expect("cost");
+        assert_eq!(cost.input, 2.0);
+        assert_eq!(cost.cache_read, 0.1);
+        assert_eq!(cost.image_output, None);
+        let tier = &cost.tiers.clone().expect("tiers")[0];
+        assert_eq!(tier.input_tokens_above, 272_000.0);
+        assert_eq!(tier.cache_write, 5.0);
+
+        let v = serde_json::to_value(&info).unwrap();
+        assert_eq!(v["cost"]["tiers"][0]["inputTokensAbove"].as_f64(), Some(272_000.0));
+        assert!(v["cost"].get("imageOutput").is_none());
+
+        let bare: ModelInfo =
+            serde_json::from_str(r#"{"provider":"x","id":"y","keyPresent":false}"#).unwrap();
+        assert_eq!(bare.cost, None);
     }
 
     #[test]

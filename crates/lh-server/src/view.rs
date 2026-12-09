@@ -10,23 +10,64 @@ pub enum ViewItem {
     /// Learner text.
     User { id: String, text: String },
     /// Tutor prose (Markdown + `$…$`/`\(…\)` math).
-    Assistant { id: String, markdown: String, thinking: Option<String> },
+    Assistant {
+        id: String,
+        markdown: String,
+        thinking: Option<String>,
+    },
     /// A question the tutor posed (probe/quiz/recall/explain/ask_user_question).
     Question(QuestionView),
     /// Practice: a posed problem statement (TS `ProblemCard`).
     Problem { statement: String },
     /// Practice: concluded problem outcome, verdict, and model solution reveal (TS `ConcludeCard`).
-    Conclude { outcome: String, verdict: String, model_solution: String },
+    Conclude {
+        outcome: String,
+        verdict: String,
+        model_solution: String,
+    },
     /// Practice: learner's working thinking trace (TS `ThinkingCard` / `ThinkingBlock`).
     UserThinking { text: String },
     /// Phase transition boundary divider (TS `PhaseDivider`).
-    PhaseDivider { phase: String, node_count: Option<usize> },
-    /// The plan map was created or replaced.
-    Plan { nodes: Vec<(String, String)>, edges: Vec<(String, String)> },
+    PhaseDivider {
+        phase: String,
+        node_count: Option<usize>,
+    },
+    /// The plan map presentation block, spliced in flow after the last
+    /// successful `plan_init` call of the preceding assistant group.
+    /// TS `data-plan-block` part (`src/core/view.ts:521-530`), carrying
+    /// the frozen `PlanBlockData` snapshot from the plan-block marker
+    /// (`src/core/contracts/chat.ts:277-290`): statuses never re-derive
+    /// at render.
+    Plan { block: PlanBlockView },
     /// Any other tool call (file reads, etc.), shown compactly.
-    Tool { tool_call_id: String, name: String, summary: String, is_error: bool },
-    /// A system notice (compaction, background job delivery, errors).
+    Tool {
+        tool_call_id: String,
+        name: String,
+        summary: String,
+        is_error: bool,
+    },
+    /// A system notice (background job delivery, errors).
     Notice { text: String },
+    /// THE CUT DIVIDER (TS `data-compaction-cut`, view.ts:190-201):
+    /// emitted immediately BEFORE the first kept message of the active
+    /// compaction; `id` is `cut_<marker id>` as TS mints it. Carries the
+    /// marker's full model-facing `content` and typed `details` (click
+    /// opens the summary in TS).
+    CompactionCut {
+        id: String,
+        content: String,
+        details: lh_core::compaction::CompactionDetails,
+    },
+    /// THE MOMENT DIVIDER (TS `data-compaction`, view.ts:502-519):
+    /// minimal centered text at a compaction marker's own position in
+    /// the transcript. `details` is the marker's raw details value
+    /// (TS casts it; malformed legacy details ride along verbatim
+    /// instead of being dropped).
+    CompactionMoment {
+        id: String,
+        content: String,
+        details: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,6 +131,34 @@ pub struct AnswerView {
     pub other: Option<String>,
 }
 
+/// One node of a frozen plan-block snapshot. TS `PlanBlockData.nodes`
+/// element (`src/core/contracts/chat.ts:288`); `status` is one of
+/// `"current" | "visited" | "upcoming"` (TS `PlanNodeStatus`,
+/// `src/core/contracts/plan.ts:43`), frozen at emission time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanNodeView {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+}
+
+/// The frozen plan snapshot carried by a plan-block marker. TS
+/// `PlanBlockData` (`src/core/contracts/chat.ts:277-290`): only
+/// `kind: "full"` survives; `current` is the node current at snapshot
+/// time (`null` = none); `edges` are `(from, to)` prerequisite pairs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanBlockView {
+    pub kind: String,
+    pub at: String,
+    #[serde(default)]
+    pub current: Option<String>,
+    pub nodes: Vec<PlanNodeView>,
+    #[serde(default)]
+    pub edges: Vec<(String, String)>,
+}
+
 pub use lh_core::question::QuestionAnswer;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,7 +176,12 @@ pub struct SessionView {
     pub error: Option<String>,
     /// `"probe"`, `"plan"` or `"teach"`. TS `phaseAt3Lh` (`src/core/phases.ts:148`).
     pub phase: &'static str,
-    /// Latest plan tree nodes `(id, title)` if the session has a plan.
+    /// Latest plan tree nodes `(id, title)` if the session has a plan,
+    /// from the latest `plan_init` tool output (TS popup seam,
+    /// `src/core/contracts/plan.ts:111-113`). Carries no statuses —
+    /// TS derives those live in the popup component, which this tuple
+    /// shape cannot express yet; the in-flow block carries the frozen
+    /// snapshot instead.
     #[serde(default)]
     pub plan_nodes: Vec<(String, String)>,
     /// Latest plan tree edges `(from, to)` if the session has a plan.
@@ -116,7 +190,10 @@ pub struct SessionView {
     /// Context tokens of the last completed assistant call (TS `lastTurnContextTokens`).
     #[serde(default)]
     pub context_tokens: Option<u64>,
-    /// Total USD cost across recorded turns when priced (TS `StatsBar`).
+    /// Read-time USD cost (`sessionCost` over the `turns` log) shown
+    /// only when at least one turn priced; `None` renders "—"
+    /// (no turns, or all unpriced/subscription). TS `StatsBar`
+    /// (`components/stats-bar.tsx:100-106`).
     #[serde(default)]
     pub total_cost: Option<f64>,
     /// Session-bound `(provider, model_id, thinking_level)` from `chat.settings`.
