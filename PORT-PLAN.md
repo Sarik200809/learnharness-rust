@@ -128,6 +128,11 @@ TS recovery triggers only (no startup sweep); JobsChanged emitted by lh-server
 wrappers; per-kind faux script queues; practice research/pdf unfiltered exactly
 as TS; App APIs only (lh-http routes later batch).
 
+**Session-end (09 Dec 2026):** owner stopped the loop. D4 (pdf) and F2a (graph
+core/store) were halted mid-flight; their partial edits remain uncommitted in
+the local tree and are NOT part of the PR. Resume from D4/F2a partial state or
+discard it (`git status` shows the files).
+
 Status: D1 done. D2 done — runner/wake/abort/recovery/dispatch in lh-server,
 FIFO-8 sidecar pool (12 node tests), probe scans, settlement split; interim
 kind runners + admission subset logged as D18/D19 (decls still hidden).
@@ -156,6 +161,15 @@ chats must show zero uncovered where TS shows zero), then extractor/auditor suba
 Status: F1 coverage core done (09 Dec 2026) — byte-exact fingerprints pinned vs
 TS-computed golden values (teach 32 slots/6257 tok, practice 5/758 uncovered on
 empty ledger); SHA-256 via `sha2` crate (central swap from agent's hand-rolled).
+
+F2 design (09 Dec 2026): extraction is NOT a job kind (own registry/audit-lock/
+single-flight in `lh-server::extraction`); prompts/validators in `lh-agent`.
+Delegated defaults: layout settler = trait + no-op for F2 (real d3 port own
+batch, deviation); audit lock = tokio Mutex + cancellation select; no turn cap
+(TS parity); admission = config+key only (engine-missing surfaces at first
+stage call); corrupt `sources.json` wipe kept (TS parity); torn JSONL tail gets
+inserted `\n`; `localeCompare` = byte cmp; sources typed+flatten; F2d text-only
+until D4 lands pdf ops.
 
 **Batch G — side chats / HTTP / plugins (G4/G6/G8).** Side chats need D's delivery
 watermark machinery; HTTP adapter (`lh-http`) only if a consumer appears — desktop
