@@ -35,6 +35,13 @@ pub enum StoreError {
     /// TS: `assertOrdinaryVar` (`src/store/auth.ts`).
     #[error("Use the custom endpoint editor")]
     ReservedAuthVar,
+    /// TS: `assertGraphFormat` (`src/store/graph-format.ts:48-51`) — the
+    /// exact refusal wording for a newer-stamped graph data dir.
+    #[error(
+        "Graph data is stamped with format version {0}, but this build understands only 1. \
+         The app is older than its data — upgrade the app before touching the knowledge map."
+    )]
+    GraphFormatVersion(i64),
 }
 
 impl StoreError {

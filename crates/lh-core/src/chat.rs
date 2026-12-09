@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::graph::EmissionStats;
 use crate::plan::PlanTree;
 
 /// The chat record format this build writes and understands.
@@ -171,6 +172,60 @@ pub struct TurnUsage {
     pub extra: Map<String, Value>,
 }
 
+/// One pipeline stage's model usage — the stage's model + every step it
+/// billed (`CallUsage` per agent step). Steps, not a sum: the cost fold
+/// happens at read time. TS: `ExtractionStageUsage` in
+/// `src/core/contracts/chat.ts:78-83`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtractionStageUsage {
+    /// The model that ran this stage, provider-qualified ("provider:id").
+    pub model: String,
+    /// One entry per agent step (model call) in this stage.
+    pub steps: Vec<CallUsage>,
+    /// Fields this build does not know yet; preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The two extraction stages' usage, in pipeline order (the merger is
+/// deterministic — no model call, no entry). TS: the inline `stages`
+/// object of `ExtractionRunUsage` (`src/core/contracts/chat.ts:98-101`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExtractionStages {
+    pub extractor: ExtractionStageUsage,
+    pub auditor: ExtractionStageUsage,
+    /// Fields this build does not know yet; preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// One finished (or failed mid-flight) extraction run's usage record,
+/// appended to the chat's (or notes source's) `extractions` log when the
+/// run ends — success or failure, because money was spent either way;
+/// `stats` is present only when the merger actually ran.
+/// TS: `ExtractionRunUsage` in `src/core/contracts/chat.ts:89-102`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExtractionRunUsage {
+    /// The run's registry startedAt (`Date.now()`, minted monotonic) —
+    /// the idempotency key.
+    pub started_at: i64,
+    /// ISO wall-clock when the run finished.
+    pub at: String,
+    /// `Math.round(performance.now() - t0)` at the persist seam.
+    pub duration_ms: i64,
+    /// What the run merged into the graph; absent when it failed first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats: Option<EmissionStats>,
+    /// Model usage per stage (extractor, then auditor).
+    pub stages: ExtractionStages,
+    /// Fields this build does not know yet; preserved verbatim.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
 /// One upright, metadata-free picture, stored once per session.
 /// TS: `ImageSnapshot` in `src/core/contracts/chat.ts:328-333`.
 /// Field order (`mimeType`, `data`, `width`, `height`) is the stored
@@ -258,6 +313,56 @@ mod tests {
         assert_eq!(back["futureTurn"], json!({"keep": 1}));
         assert_eq!(back["steps"][0]["futureCall"], json!(true));
         assert_eq!(back["steps"][0]["reasoningTokens"].as_f64(), Some(333.0));
+    }
+
+    // parity: learnharness/src/core/contracts/chat.ts:78-102 — spec 04 §2.6.
+    // Field order is the TS writer's: startedAt, at, durationMs, stats,
+    // stages{extractor, auditor}; a stage is {model, steps}.
+    #[test]
+    fn extraction_run_usage_round_trips_in_ts_key_order() {
+        let text = r#"{"startedAt":1790779691113,"at":"2026-09-30T14:51:12.468Z","durationMs":181354,"stats":{"nodes":30,"chains":14},"stages":{"extractor":{"model":"openrouter:deepseek/deepseek-v4.1-flash","steps":[{"inputTokens":9299,"outputTokens":12570,"cacheReadTokens":0,"cacheWriteTokens":0,"reasoningTokens":10182}]},"auditor":{"model":"unknown","steps":[]}},"futureRun":true}"#;
+        let usage: ExtractionRunUsage = serde_json::from_str(text).unwrap();
+        assert_eq!(usage.started_at, 1_790_779_691_113);
+        assert_eq!(usage.duration_ms, 181_354);
+        assert_eq!(
+            usage.stats,
+            Some(crate::graph::EmissionStats {
+                nodes: 30,
+                chains: Some(14),
+                dropped_chains: None,
+                extra: Default::default(),
+            })
+        );
+        assert_eq!(
+            usage.stages.extractor.steps[0].reasoning_tokens,
+            Some(10182.0)
+        );
+        // Older steps lack cacheWrite1hTokens: reads as None, not zero.
+        assert_eq!(usage.stages.extractor.steps[0].cache_write_1h_tokens, None);
+        assert_eq!(usage.extra.get("futureRun"), Some(&json!(true)));
+
+        // Serializing a fresh record writes the TS key order; the absent
+        // stats key is omitted (failed runs), extra keys ride last.
+        let fresh = ExtractionRunUsage {
+            started_at: 7,
+            at: "2026-01-01T00:00:00.000Z".into(),
+            duration_ms: 3,
+            stats: None,
+            stages: ExtractionStages {
+                extractor: ExtractionStageUsage {
+                    model: "p:m".into(),
+                    steps: vec![],
+                    extra: Default::default(),
+                },
+                auditor: ExtractionStageUsage::default(),
+                extra: Default::default(),
+            },
+            extra: Default::default(),
+        };
+        assert_eq!(
+            serde_json::to_string(&fresh).unwrap(),
+            r#"{"startedAt":7,"at":"2026-01-01T00:00:00.000Z","durationMs":3,"stages":{"extractor":{"model":"p:m","steps":[]},"auditor":{"model":"","steps":[]}}}"#
+        );
     }
 
     // parity: learnharness/src/core/contracts/chat.ts:328-333 — spec 04

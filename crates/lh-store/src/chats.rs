@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use base64::Engine as _;
-use lh_core::chat::{ChatRecord, ImageSnapshot, TurnUsage, CURRENT_CHAT_VERSION};
+use lh_core::chat::{
+    ChatRecord, ExtractionRunUsage, ImageSnapshot, TurnUsage, CURRENT_CHAT_VERSION,
+};
 use serde_json::Value;
 use sha2::Digest as _;
 
@@ -188,6 +190,70 @@ impl ChatStore {
         }
         if let Some(turns) = turns.as_array_mut() {
             turns.push(value);
+        }
+        self.save(&record)?;
+        Ok(true)
+    }
+
+    /// Append one entry to the record's `extractions` usage log,
+    /// idempotent per `startedAt`. TS: `appendExtractionUsage`
+    /// (`src/store/chats.ts:172-179`).
+    ///
+    /// Returns `true` when the entry was appended and saved, `false`
+    /// when the log already holds this `startedAt` — then nothing is
+    /// written. (TS still rewrites the record on a duplicate, to the
+    /// same bytes; the `appendTurnUsage` precedent above follows the
+    /// no-write shape.) A record with no `extractions` field (legacy)
+    /// starts a fresh log. `updatedAt` is not bumped, as in TS. The
+    /// read-modify-write runs under the process-wide write lock.
+    ///
+    /// Errors: [`StoreError::NotFound`] when the chat is missing (TS
+    /// throws `Chat not found: <id>`), [`StoreError::InvalidChatId`]
+    /// for a malformed id, [`StoreError::Io`] when the write fails.
+    pub fn append_extraction_usage(
+        &self,
+        id: &str,
+        entry: &ExtractionRunUsage,
+    ) -> Result<bool, StoreError> {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        self.file(id)?;
+        let mut record = self
+            .read(id)
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        let duplicate = record
+            .0
+            .get("extractions")
+            .and_then(Value::as_array)
+            .is_some_and(|runs| {
+                // JS `===` on numbers: an integral float spelling (100.0)
+                // in a hand-edited record still matches the integer key.
+                runs.iter().any(|r| {
+                    let started_at = r.get("startedAt");
+                    started_at.and_then(Value::as_i64) == Some(entry.started_at)
+                        || started_at
+                            .and_then(Value::as_f64)
+                            .is_some_and(|f| f == entry.started_at as f64)
+                })
+            });
+        if duplicate {
+            return Ok(false);
+        }
+        let value =
+            serde_json::to_value(entry).map_err(|e| StoreError::Serialize(e.to_string()))?;
+        let runs = record
+            .0
+            .entry("extractions")
+            .or_insert_with(|| Value::Array(vec![]));
+        if !runs.is_array() {
+            // Corrupt log value: TS would throw spreading it; start fresh.
+            tracing::warn!(
+                chat_id = id,
+                "chat record has a non-array extractions log; replacing it"
+            );
+            *runs = Value::Array(vec![]);
+        }
+        if let Some(runs) = runs.as_array_mut() {
+            runs.push(value);
         }
         self.save(&record)?;
         Ok(true)

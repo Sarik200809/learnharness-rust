@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lh_store::{parse_ts_json, to_ts_json, ChatStore, JobStore, SettingsStore};
+use lh_store::{
+    parse_ts_json, to_ts_json, to_ts_json_compact, ChatStore, GraphStore, JobStore, SettingsStore,
+};
 
 const GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -155,6 +157,63 @@ fn golden_jobs_load_and_reserialize_byte_for_byte() {
             "job_mv282vv0_e7b89c9b"
         ]
     );
+}
+
+// parity: learnharness/tests/fixtures/golden-data/graph/*.jsonl — spec 04
+// §2.13. Typed ledger lines reserialize (compact) to the fixture bytes;
+// reads are over the read-only oracle (no stamp exists there, and the
+// legacy purge finds nothing to delete).
+#[test]
+fn golden_graph_ledgers_round_trip_typed() {
+    let cases: Vec<(&str, usize)> = [
+        ("nodes.jsonl", 298),
+        ("chains.jsonl", 173),
+        ("coverage.jsonl", 105),
+        ("sessions.jsonl", 8),
+    ]
+    .into_iter()
+    .collect();
+    let store = GraphStore::new(Path::new(GOLDEN));
+    for (name, expected_len) in &cases {
+        let serialized = match *name {
+            "nodes.jsonl" => {
+                let rows = store.read_nodes().unwrap();
+                assert_eq!(rows.len(), *expected_len, "{name}");
+                rows.iter()
+                    .map(|r| to_ts_json_compact(&serde_json::to_value(r).unwrap()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            "chains.jsonl" => {
+                let rows = store.read_chains().unwrap();
+                assert_eq!(rows.len(), *expected_len, "{name}");
+                rows.iter()
+                    .map(|r| to_ts_json_compact(&serde_json::to_value(r).unwrap()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            "coverage.jsonl" => {
+                let rows = store.read_coverage().unwrap();
+                assert_eq!(rows.len(), *expected_len, "{name}");
+                rows.iter()
+                    .map(|r| to_ts_json_compact(&serde_json::to_value(r).unwrap()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            _ => {
+                let rows = store.read_checkpoints().unwrap();
+                assert_eq!(rows.len(), *expected_len, "{name}");
+                rows.iter()
+                    .map(|r| to_ts_json_compact(&serde_json::to_value(r).unwrap()))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        };
+        let original = fs::read_to_string(Path::new(GOLDEN).join("graph").join(name)).unwrap();
+        assert_same_bytes(&format!("{serialized}\n"), &original, Path::new(name));
+    }
+    assert_eq!(store.read_sources().unwrap().len(), 4);
+    assert_eq!(store.read_positions().len(), 371);
 }
 
 // parity: runner.ts:315-320 finish patch {result, status, activity,

@@ -9,6 +9,13 @@ license.workspace = true
 image.workspace = true
 sha2.workspace = true
 base64.workspace = true
+# Pinned: pdfium-bundled embeds chromium/8066 libpdfium; pdfium-render
+# >= 0.9.5's pdfium_latest bindings (8125) require symbols absent from that
+# lib (FPDF_StructElement_GetRawType). 0.9.4's latest = 7881 bindings.
+pdfium-render = "=0.9.4"
+pdfium-bundled = { version = "0.2", features = ["bundled"] }
+regex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+image.workspace = true

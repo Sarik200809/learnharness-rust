@@ -81,6 +81,71 @@ fn stand_in_lone_surrogates(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Byte-identical to `JSON.stringify(value)` — the compact form the
+/// JSONL ledgers are written with (`store/graph.ts` `appendLine`).
+/// Same JS string escaping, number formatting, and property order as
+/// [`to_ts_json`] (array-index keys first, then insertion order —
+/// `JSON.stringify` enumerates object keys exactly that way); no
+/// spaces anywhere. Ledger records carry non-numeric keys, so for them
+/// the order is simply the record's own field order.
+pub fn to_ts_json_compact(value: &Value) -> String {
+    let mut out = String::new();
+    write_compact_value(&mut out, value);
+    out
+}
+
+fn write_compact_value(out: &mut String, value: &Value) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(n) => write_number(out, n),
+        Value::String(s) => write_string(out, s),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_compact_value(out, item);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            for (i, (key, value)) in ordered_object_entries(map).iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_string(out, key);
+                out.push(':');
+                write_compact_value(out, value);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Object entries in JS enumeration order: canonical array-index keys
+/// first (numeric ascending), then the rest in insertion (Map) order.
+/// Mirrors the ordering `write_object` applies for the pretty form.
+fn ordered_object_entries(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
+    let mut indexed: Vec<(u32, &String, &Value)> = Vec::new();
+    let mut rest: Vec<(&String, &Value)> = Vec::new();
+    for (key, value) in map {
+        match array_index(key) {
+            Some(n) => indexed.push((n, key, value)),
+            None => rest.push((key, value)),
+        }
+    }
+    indexed.sort_unstable_by_key(|(n, _, _)| *n);
+    indexed
+        .into_iter()
+        .map(|(_, k, v)| (k, v))
+        .chain(rest)
+        .collect()
+}
+
 /// Byte-identical to `JSON.stringify(value, null, "\t")`.
 pub fn to_ts_json(value: &Value) -> String {
     let mut out = String::new();
@@ -301,6 +366,27 @@ mod tests {
         );
         assert_eq!(to_ts_json(&json!([])), "[]");
         assert_eq!(to_ts_json(&json!({})), "{}");
+    }
+
+    // parity: JSON.stringify(value) compact — ledger line bytes.
+    #[test]
+    fn compact_form_matches_json_stringify() {
+        let v = json!({"id": "n_1", "aliases": ["a", "b"], "provenance": [{"chatId": "c", "messageId": ""}], "n": 1.0, "e": 1e21, "s": "q\"\\\u{1}é", "empty": [], "obj": {}});
+        assert_eq!(
+            to_ts_json_compact(&v),
+            r#"{"id":"n_1","aliases":["a","b"],"provenance":[{"chatId":"c","messageId":""}],"n":1,"e":1e+21,"s":"q\"\\\u0001é","empty":[],"obj":{}}"#
+        );
+        // JS key order: array-index keys first numerically, then insertion.
+        let v = parse_ts_json(r#"{"b":1,"10":2,"01":3,"2":4,"a":5}"#).unwrap();
+        assert_eq!(
+            to_ts_json_compact(&v),
+            r#"{"2":4,"10":2,"b":1,"01":3,"a":5}"#
+        );
+        // Compact and pretty parse to the same value, always.
+        for text in [r#"{"a":[1,2.5,null,true]}"#, r#"[1e21,"x"]"#, r#""s""#] {
+            let v = parse_ts_json(text).unwrap();
+            assert_eq!(parse_ts_json(&to_ts_json_compact(&v)).unwrap(), v);
+        }
     }
 
     #[test]

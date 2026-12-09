@@ -4,22 +4,23 @@
 //! (dispatch/admission/acks), `src/agent/subagents/pi-run.ts` (usage fold),
 //! `src/agent/subagents/aborts.ts` (live registry). Spec 03 §4, design D2.
 //!
-//! INTERIM (D2/D3, documented deviations — the pdf/demo/visual decls
-//! stay `NOT_YET_EXECUTABLE` in `lh-agent`, so production models cannot
-//! dispatch them; the paths below are reached by tests and by
+//! INTERIM (D5 remaining, documented deviations — the demo/visual
+//! decls stay `NOT_YET_EXECUTABLE` in `lh-agent`, so production models
+//! cannot dispatch them; the paths below are reached by tests and by
 //! crash-recovery of seeded jobs):
-//! - The research kind runner (D3) carries the real
-//!   `web_search`/`web_fetch` tool set with the verbatim researcher
-//!   prompt. The PDF tools (`web_fetch_pdf`, `pdf_*`) are DEFERRED to
-//!   D4: no per-job temp dir is created, and the prompt's PDF step
-//!   (`researcher.ts:36-39`) has no tools behind it yet.
-//! - The pdf/demo/visual kind runners likewise run `tools: []` and
-//!   shape the result from the final text (empty text yields the TS
-//!   failure shapes, delivered as failure steers — never a fabricated
-//!   artifact). D4/D5 replace these loops.
-//! - Visual/pdf admission is a subset (D4): both-set rejection and
-//!   regular-file + image extension/size checks; PDF page-count checks
-//!   wait for the PDF reader.
+//! - The research kind runner (D3 + D4 pdf tools) carries the real
+//!   `web_search`/`web_fetch` + `web_fetch_pdf`/`pdf_*` tool set with
+//!   the verbatim researcher prompt, behind a per-job temp dir.
+//! - The pdf kind runner (D4) is the real driver loop over
+//!   `PiClient::run_agent` (finish_turn=end per turn, real tool
+//!   execution between calls, unread-finish gate) — see
+//!   `run_pdf_reader_driver`.
+//! - The demo/visual kind runners still run `tools: []` and shape the
+//!   result from the final text (empty text yields the TS failure
+//!   shapes, delivered as failure steers — never a fabricated
+//!   artifact). D5 replaces these loops.
+//! - Visual/pdf admission (D4 deepened): both-set rejection, image
+//!   magic-byte sniff + size, PDF page-count check for visual.
 //!
 //! D2a contract: job runs set `AgentRunParams.worker_concurrency`
 //! (fresh settings value) and `bypass_worker_admission: false`;
@@ -40,7 +41,10 @@ use lh_core::jobs::{
 use lh_core::messages;
 use lh_core::settings::Settings;
 use lh_pi_client::RunHandler;
-use lh_pi_protocol::{AgentRunParams, FauxScript, Hooks, ModelSpec, ToolExecuteParams, ToolResult};
+use lh_pi_protocol::{
+    AgentRunParams, FauxScript, FinishTurnParams, FinishTurnResult, Hooks, ModelSpec,
+    ToolExecuteParams, ToolResult,
+};
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -688,6 +692,15 @@ struct JobHandler {
     /// Fetched-URL tracking for the research fallback sources
     /// (runner.ts:386-392); `None` for the other kinds.
     fetched_urls: Option<Arc<Mutex<Vec<String>>>>,
+    /// The researcher's per-job PDF temp dir (runner.ts:373): scopes
+    /// `web_fetch_pdf` downloads and every `pdf_*` path (pdf-read.ts).
+    /// `None` unless this is a research run.
+    pdf_dir: Option<PathBuf>,
+    /// Pdf-reader driver mode (D4): `execute_tool` returns stubs for the
+    /// four pdf tools and `finish_turn` ends each Pi turn, so the driver
+    /// loop regains control between calls and executes the real tools
+    /// itself (pdf-reader.ts hand loop).
+    pdf_stub: bool,
 }
 
 fn dirs_home() -> PathBuf {
@@ -713,11 +726,86 @@ fn activity_line(tool_name: &str, args: &Value) -> String {
     }
 }
 
+/// JS `String(v)` for the scalar shapes a tool argument can carry here
+/// (pdf-reader.ts `String(args.pages ?? \"all\")` and friends).
+fn js_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_string(),
+        Value::Array(items) => items
+            .iter()
+            .map(js_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".to_string(),
+    }
+}
+
+/// TS `numOr` (pdf-reader.ts:407-409): finite numbers pass, else default.
+fn num_or(v: Option<&Value>, dflt: f64) -> f64 {
+    v.and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .unwrap_or(dflt)
+}
+
+/// Lexical absolute normalization (`.`/`..` resolved without touching the
+/// filesystem) — the `path.resolve` half of TS `scopedPath`.
+fn lexical_abs(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::RootDir => out.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s),
+            Component::Prefix(pr) => out.push(pr.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// TS `scopedPath` (pdf-read.ts:49-54): the resolved path must live
+/// INSIDE the job's pdf dir (strictly: the dir itself fails the prefix).
+fn scoped_pdf_path(dir: &Path, file_path: &str) -> Option<PathBuf> {
+    let root = lexical_abs(dir);
+    let joined = if Path::new(file_path).is_absolute() {
+        PathBuf::from(file_path)
+    } else {
+        dir.join(file_path)
+    };
+    let resolved = lexical_abs(&joined);
+    let root_prefix = format!("{}/", root.to_string_lossy().trim_end_matches('/'));
+    if resolved.to_string_lossy().starts_with(&root_prefix) {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
 #[async_trait]
 impl RunHandler for JobHandler {
     async fn execute_tool(&self, p: ToolExecuteParams) -> ToolResult {
         if self.cancel.is_cancelled() {
             return ToolResult::error("Operation aborted", json!({}));
+        }
+        // Pdf-reader driver mode: the driver executes the real tools
+        // between Pi turns; Pi gets an instant stub result (replaced by
+        // the driver via history truncation — see run_pdf_reader_driver).
+        if self.pdf_stub
+            && matches!(
+                p.tool_name.as_str(),
+                "pdf_info" | "pdf_extract" | "pdf_search" | "pdf_render"
+            )
+        {
+            return ToolResult::text("");
         }
         // TS activity law (runner.ts:386-392): research names the tool
         // call; the other kinds' loops emit their own lines in D4/D5 —
@@ -732,7 +820,7 @@ impl RunHandler for JobHandler {
         // Fetched tracking (runner.ts:386-392): recorded at tool start,
         // BEFORE the fetch tool validates the scheme; `parse_sources`
         // gates http(s) when it falls back to fetched URLs.
-        if p.tool_name == "web_fetch" {
+        if matches!(p.tool_name.as_str(), "web_fetch" | "web_fetch_pdf") {
             if let Some(url) = p.args.get("url").and_then(Value::as_str) {
                 if let Some(fetched) = &self.fetched_urls {
                     fetched.lock().unwrap().push(url.to_string());
@@ -769,10 +857,41 @@ impl RunHandler for JobHandler {
                 let fetcher = self.app.web_fetch_seam();
                 crate::search::execute_web_fetch(&*fetcher, &url).await
             }
+            // The researcher PDF tools (pdf-read.ts): downloads land in
+            // the per-job dir; every path-taking tool is scoped to it.
+            // Failures are result strings, never error results.
+            "web_fetch_pdf" if self.pdf_dir.is_some() => {
+                let url = p
+                    .args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let dir = self.pdf_dir.clone().unwrap();
+                let fetcher = self.app.web_fetch_seam();
+                crate::search::execute_web_fetch_pdf(&*fetcher, &url, &dir).await
+            }
+            "pdf_info" | "pdf_extract" | "pdf_search" if self.pdf_dir.is_some() => {
+                let dir = self.pdf_dir.clone().unwrap();
+                researcher_pdf_tool(&p.tool_name, &p.args, &dir)
+            }
             _ => {
                 let mut ctx = self.ctx.lock().unwrap();
                 lh_agent::execute_tool(&p.tool_name, &p.tool_call_id, &p.args, &mut ctx)
             }
+        }
+    }
+
+    async fn finish_turn(&self, _params: FinishTurnParams) -> FinishTurnResult {
+        // Driver mode: end EVERY Pi turn so the driver loop regains
+        // control between calls (pdf-reader.ts hand loop; TS's
+        // streamOnce returns after one assistant message).
+        if self.pdf_stub {
+            FinishTurnResult {
+                action: Some("end".to_string()),
+            }
+        } else {
+            FinishTurnResult::default()
         }
     }
 
@@ -810,29 +929,77 @@ impl RunHandler for JobHandler {
     }
 }
 
-/// One sub-agent run (tool-less interim for demo/visual/pdf; the
-/// researcher passes its web tool set, prompt, and fetched tracker);
+/// The researcher-scoped pdf tools (pdf-read.ts:156-214). Every failure
+/// path is a result STRING the researcher can adapt to (never throw):
+/// `{tool} failed: path must stay inside this job's download dir` for
+/// scope breaks, `{tool} failed: {e}` for engine errors.
+fn researcher_pdf_tool(name: &str, args: &Value, dir: &Path) -> ToolResult {
+    use crate::search::{pdf_object_result, pdf_size_class, pdf_text_result};
+    let file_path = args.get("path").and_then(Value::as_str).unwrap_or_default();
+    let Some(scoped) = scoped_pdf_path(dir, file_path) else {
+        return pdf_text_result(format!(
+            "{name} failed: path must stay inside this job's download dir"
+        ));
+    };
+    match name {
+        "pdf_info" => match lh_media::pdf_info(&scoped) {
+            Ok(info) => pdf_object_result(json!({
+                "page_count": info.page_count,
+                "mean_text_length": info.mean_text_length,
+                "size_class": pdf_size_class(info.page_count),
+                "pages": info.pages.iter().map(|p| json!({
+                    "page": p.page,
+                    "text_length": p.text_length,
+                    "image_count": p.image_count,
+                    "math_density": p.math_density,
+                })).collect::<Vec<_>>(),
+            })),
+            Err(e) => pdf_text_result(format!("pdf_info failed: {e}")),
+        },
+        "pdf_extract" => {
+            let pages = args.get("pages").and_then(Value::as_str).unwrap_or_default();
+            match lh_media::pdf_extract(&scoped, pages) {
+                Ok(text) => pdf_text_result(text),
+                Err(e) => pdf_text_result(format!("pdf_extract failed: {e}")),
+            }
+        }
+        "pdf_search" => {
+            let query = args.get("query").and_then(Value::as_str).unwrap_or_default();
+            match lh_media::pdf_search(&scoped, query, 3, true) {
+                Ok(hits) => pdf_object_result(json!({
+                    "hits": hits.iter().map(|h| json!({
+                        "page": h.page,
+                        "line": h.line,
+                        "context": h.context,
+                    })).collect::<Vec<_>>(),
+                })),
+                Err(e) => pdf_text_result(format!("pdf_search failed: {e}")),
+            }
+        }
+        _ => pdf_text_result(format!("{name} failed: path must stay inside this job's download dir")),
+    }
+}
+
+/// One sub-agent run (tool-less interim for demo/visual; the researcher
+/// passes its web+pdf tool set, prompt, pdf dir, and fetched tracker);
 /// returns the final assistant text (pi-run.ts:179-187 text law), or
 /// the thrown-reason string.
 #[allow(clippy::too_many_arguments)]
-async fn run_subagent_loop(
+fn make_job_handler(
     app: &App,
     job: &JobRecord,
     engine: &ModelSpec,
-    user_prompt: &str,
     cancel: &CancellationToken,
     usage: Arc<Mutex<Option<JobUsage>>>,
-    run_id: &str,
-    system_prompt: &str,
-    tools: Vec<lh_pi_protocol::ToolDecl>,
     fetched_urls: Option<Arc<Mutex<Vec<String>>>>,
-) -> Result<String, String> {
-    let model_stamp = format!("{}:{}", engine.provider, engine.id);
-    let handler = Arc::new(JobHandler {
+    pdf_dir: Option<PathBuf>,
+    pdf_stub: bool,
+) -> Arc<JobHandler> {
+    Arc::new(JobHandler {
         app: app.clone(),
         job_id: job.id().to_string(),
         kind: job.kind().to_string(),
-        model_stamp,
+        model_stamp: format!("{}:{}", engine.provider, engine.id),
         cancel: cancel.clone(),
         usage,
         ctx: Mutex::new(lh_agent::ToolContext {
@@ -845,7 +1012,26 @@ async fn run_subagent_loop(
             active_problem: false,
         }),
         fetched_urls,
-    });
+        pdf_dir,
+        pdf_stub,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_subagent_loop(
+    app: &App,
+    job: &JobRecord,
+    engine: &ModelSpec,
+    user_prompt: &str,
+    cancel: &CancellationToken,
+    usage: Arc<Mutex<Option<JobUsage>>>,
+    run_id: &str,
+    system_prompt: &str,
+    tools: Vec<lh_pi_protocol::ToolDecl>,
+    fetched_urls: Option<Arc<Mutex<Vec<String>>>>,
+    pdf_dir: Option<PathBuf>,
+) -> Result<String, String> {
+    let handler = make_job_handler(app, job, engine, cancel, usage, fetched_urls, pdf_dir, false);
     let settings = app.inner.settings.load().unwrap_or_default();
     // Job runs carry the fresh-settings worker limit (D2a protocol:
     // `workerConcurrency` present only on worker runs; TS wraps only
@@ -973,11 +1159,14 @@ impl KindRunner for InterimKindRunner {
                 }
                 prompt.push_str("\n\nProduce your final brief in the required format.");
                 app.job_update(&job_id, &patch(vec![("activity", json!("researching"))]));
-                // D3: the real researcher — verbatim prompt + the web
-                // tool set (web_search/web_fetch). No PDF temp dir
-                // (pdfDir is D4); fetched URLs tracked by the handler.
+                // D3+D4: the real researcher — verbatim prompt + the web
+                // tool set + the pdf-read tools behind the per-job temp
+                // dir (runner.ts:373 mkdtemp, :405-407 rm in finally).
+                let pdf_dir = make_research_pdf_dir().map_err(|e| e.to_string())?;
                 let fetched_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-                let text = run_subagent_loop(
+                let mut tools = lh_agent::web_tool_decls();
+                tools.extend(lh_agent::researcher_pdf_tool_decls());
+                let run_result = run_subagent_loop(
                     app,
                     job,
                     engine,
@@ -986,10 +1175,13 @@ impl KindRunner for InterimKindRunner {
                     usage,
                     run_id,
                     lh_agent::RESEARCHER_PROMPT,
-                    lh_agent::web_tool_decls(),
+                    tools,
                     Some(fetched_urls.clone()),
+                    Some(pdf_dir.clone()),
                 )
-                .await?;
+                .await;
+                let _ = std::fs::remove_dir_all(&pdf_dir);
+                let text = run_result?;
                 // parity: runner.ts:394 — empty text is a thrown failure
                 if text.trim().is_empty() {
                     return Err("the researcher produced no text".to_string());
@@ -1015,7 +1207,7 @@ impl KindRunner for InterimKindRunner {
                 app.job_update(&job_id, &patch(vec![("activity", json!("building demo"))]));
                 let prompt = format!("Title: {title}\n\nBrief: {brief}");
                 let text = run_subagent_loop(
-                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None,
+                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None, None,
                 )
                 .await?;
                 Ok(json!({"title": title, "html": text.trim(), "tested": true}))
@@ -1056,43 +1248,553 @@ impl KindRunner for InterimKindRunner {
                     ));
                 }
                 let text = run_subagent_loop(
-                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None,
+                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None, None,
                 )
                 .await?;
                 Ok(json!({"svg": text.trim()}))
             }
             _ => {
-                // pdf (interim)
-                let path_str = input
-                    .as_ref()
-                    .and_then(|i| i.get("path"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                let question = input
-                    .as_ref()
-                    .and_then(|i| i.get("question"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
+                // pdf (D4): the real driver loop (pdf-reader.ts hand
+                // loop over one-turn run_agent calls; see
+                // run_pdf_reader_driver). TS runner: activity first
+                // (runner.ts:528), failure-brief normalization happens
+                // in run_job's pre-finish law.
                 app.job_update(&job_id, &patch(vec![("activity", json!("reading pdf"))]));
-                let prompt = format!("PDF path: {path_str}\n\nQuestion: {question}");
-                let text = run_subagent_loop(
-                    app, job, engine, &prompt, cancel, usage, run_id, "", vec![], None,
-                )
-                .await?;
-                if text.trim().is_empty() {
-                    return Err("the pdf reader produced no text".to_string());
-                }
-                Ok(json!({
-                    "path": path_str,
-                    "question": question,
-                    "brief": text.trim(),
-                    "pagesRead": [],
-                    "pagesConsulted": [],
-                }))
+                run_pdf_reader_driver(app, job, engine, input.as_ref(), cancel, usage, run_id)
+                    .await
             }
+        }
+    }
+}
+
+/// TS `fs.mkdtemp(path.join(os.tmpdir(), "lh-research-"))` (runner.ts:373):
+/// a fresh per-job dir the pdf tools are scoped to; removed in the
+/// runner's finally (runner.ts:405-407) — never enters the record.
+fn make_research_pdf_dir() -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lh-research-{}-{}-{}",
+            std::process::id(),
+            nanos ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            n
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique research temp dir",
+    ))
+}
+
+// ─── the pdf-reader driver loop (D4) ────────────────────────────────────────
+// parity: learnharness/src/agent/subagents/pdf-reader.ts (hand loop) +
+// runner.ts:511-548 (pdf job). TS drives one raw model call per iteration
+// (streamOnce) and executes tools itself between calls; Rust rides
+// PiClient::run_agent with `finish_turn` ending every Pi turn ("end"),
+// Pi's stub tool results are truncated off the history, and the real
+// tools run here between calls — same handlers the researcher uses,
+// bound to the job's one PDF path (reader tools take no path argument).
+
+/// TS `RENDER_BATCH_CAP` (pdf-reader.ts:63).
+const PDF_RENDER_BATCH_CAP: usize = 6;
+/// TS `EXTRACT_CAP` (pdf-reader.ts:65).
+const PDF_EXTRACT_CAP: usize = 24_000;
+/// TS `UNREAD_FINISH_MESSAGE` (pdf-reader.ts:164-165).
+const PDF_UNREAD_FINISH_MESSAGE: &str = "You finished without consulting any page of the PDF — your brief would be invention, not reading. Extract or render the relevant pages first, then write the brief from what you actually saw.";
+/// TS fitLongSide without model resize limits (pdf-reader.ts:302-306):
+/// max(2000, 2000) clamped to 2048 = 2000. (The Rust protocol carries no
+/// model `inputLimits`; both faux and unconfigured models take this path.)
+const PDF_RENDER_FIT_LONG_SIDE: f64 = 2000.0;
+
+fn sorted_pages(set: &HashSet<usize>) -> Vec<usize> {
+    let mut v: Vec<usize> = set.iter().copied().collect();
+    v.sort_unstable();
+    v
+}
+
+/// TS `PdfResult` (core contracts): {path, question, brief, pagesRead, pagesConsulted}.
+fn pdf_result_value(
+    path: &str,
+    question: &str,
+    brief: String,
+    read: &HashSet<usize>,
+    consulted: &HashSet<usize>,
+) -> Value {
+    json!({
+        "path": path,
+        "question": question,
+        "brief": brief,
+        "pagesRead": sorted_pages(read),
+        "pagesConsulted": sorted_pages(consulted),
+    })
+}
+
+/// TS `probeReadable` (pdf-reader.ts:412-424): regular file, non-empty,
+/// parseable — the upfront gate before any model request.
+fn probe_readable_pdf(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() == 0 {
+        return Err("file is empty".to_string());
+    }
+    lh_media::probe_pdf(path).map(|_| ())
+}
+
+/// TS `pdfInfoText` (pdf-reader.ts:128-139).
+fn pdf_info_text(info: &lh_media::PdfInfo) -> String {
+    let mut lines = vec![
+        format!("File: {}", info.path),
+        format!(
+            "Pages: {} (mean text length/page: {})",
+            info.page_count, info.mean_text_length
+        ),
+    ];
+    for p in &info.pages {
+        lines.push(format!(
+            "p{}: len={} img={} math={:.2}",
+            p.page, p.text_length, p.image_count, p.math_density
+        ));
+    }
+    lines.join("\n")
+}
+
+/// TS `pdfExtractText` cap (pdf-reader.ts:142-148): slice at EXTRACT_CAP
+/// UTF-16 units (chars here; surrogates never split — invisible for BMP).
+fn cap_extract_text(text: &str) -> String {
+    let total: usize = text.encode_utf16().count();
+    if total <= PDF_EXTRACT_CAP {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let w = if (c as u32) > 0xffff { 2 } else { 1 };
+        if used + w > PDF_EXTRACT_CAP {
+            break;
+        }
+        used += w;
+        out.push(c);
+    }
+    format!(
+        "{out}\n\n[Output truncated at {PDF_EXTRACT_CAP} chars — narrow the page spec and extract in smaller batches.]"
+    )
+}
+
+/// TS `toolText` (pdf-reader.ts:150-159).
+fn pdf_tool_text(tool_call_id: &str, tool_name: &str, value: String) -> Value {
+    json!({
+        "role": "toolResult",
+        "toolCallId": tool_call_id,
+        "toolName": tool_name,
+        "content": [{"type": "text", "text": value}],
+        "isError": false,
+        "timestamp": now_ms(),
+    })
+}
+
+fn pdf_tool_text_checked(tool_call_id: &str, tool_name: &str, value: String) -> Value {
+    let mut m = pdf_tool_text(tool_call_id, tool_name, value.clone());
+    m["isError"] = json!(value.starts_with("ERROR:"));
+    m
+}
+
+/// JS number formatting for activity lines (`${dpi}`): integers print bare.
+fn js_number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// One between-calls tool execution, mirroring the pdf-reader.ts dispatch
+/// (pdf-reader.ts:264-338): activity line first, bookkeeping only on
+/// success, errors as `ERROR: {msg}` tool results. Returns the toolResult
+/// message plus any rendered pages (delivered as the following user
+/// message by the caller, pdf-reader.ts:342-362).
+#[allow(clippy::too_many_arguments)]
+fn execute_pdf_call(
+    app: &App,
+    job_id: &str,
+    pdf_path: &Path,
+    call: &Value,
+    consulted: &mut HashSet<usize>,
+    read: &mut HashSet<usize>,
+) -> (Value, Vec<(usize, Vec<u8>)>) {
+    let call_id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+    let name = call.get("name").and_then(Value::as_str).unwrap_or_default();
+    let args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let activity = |line: String| {
+        app.job_update(job_id, &patch(vec![("activity", json!(line))]));
+    };
+    let mut rendered: Vec<(usize, Vec<u8>)> = Vec::new();
+    let value: String = match name {
+        "pdf_info" => {
+            activity("pdf_info: triaging".to_string());
+            match lh_media::pdf_info(pdf_path) {
+                Ok(info) => pdf_info_text(&info),
+                Err(e) => format!("ERROR: {e}"),
+            }
+        }
+        "pdf_extract" => {
+            let spec = args
+                .get("pages")
+                .filter(|v| !v.is_null())
+                .map(js_string)
+                .unwrap_or_else(|| "all".to_string());
+            activity(format!("pdf_extract: {spec}"));
+            match lh_media::pdf_extract(pdf_path, &spec) {
+                Ok(text) => {
+                    for p in lh_media::spec_numbers(&spec, None) {
+                        consulted.insert(p);
+                        read.insert(p);
+                    }
+                    cap_extract_text(&text)
+                }
+                Err(e) => format!("ERROR: {e}"),
+            }
+        }
+        "pdf_search" => {
+            let query = args
+                .get("query")
+                .filter(|v| !v.is_null())
+                .map(js_string)
+                .unwrap_or_default();
+            let context_lines = num_or(args.get("context_lines"), 3.0);
+            let literal = args
+                .get("literal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            activity(format!("pdf_search: \"{query}\""));
+            match lh_media::pdf_search(
+                pdf_path,
+                &query,
+                if context_lines > 0.0 {
+                    context_lines as usize
+                } else {
+                    0
+                },
+                literal,
+            ) {
+                Ok(hits) => {
+                    for h in &hits {
+                        consulted.insert(h.page);
+                    }
+                    if hits.is_empty() {
+                        "No hits.".to_string()
+                    } else {
+                        let cap = hits.len().min(40);
+                        let mut body = hits[..cap]
+                            .iter()
+                            .map(|h| format!("=== Page {}, line {} ===\n{}", h.page, h.line, h.context))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if hits.len() > cap {
+                            body.push_str(&format!(
+                                "\n\n[{} more hits — narrow the query.]",
+                                hits.len() - cap
+                            ));
+                        }
+                        body
+                    }
+                }
+                Err(e) => format!("ERROR: {e}"),
+            }
+        }
+        "pdf_render" => {
+            let spec = args
+                .get("pages")
+                .filter(|v| !v.is_null())
+                .map(js_string)
+                .unwrap_or_else(|| "1".to_string());
+            let dpi = num_or(args.get("dpi"), 150.0);
+            let wanted = lh_media::spec_numbers(&spec, Some(PDF_RENDER_BATCH_CAP));
+            activity(format!("pdf_render: {spec} @{}dpi", js_number(dpi)));
+            match lh_media::render_pdf_pages(pdf_path, &wanted, dpi, Some(PDF_RENDER_FIT_LONG_SIDE)) {
+                Ok(pages) if !pages.is_empty() => {
+                    for (page, _) in &pages {
+                        consulted.insert(*page);
+                        read.insert(*page);
+                    }
+                    let n = pages.len();
+                    rendered = pages;
+                    format!(
+                        "Rendered {n} page(s) at {} DPI — processed images or explicit omission notes follow below. Read the images carefully (equations, diagrams, layout).",
+                        js_number(dpi)
+                    )
+                }
+                Ok(_) => "ERROR: no pages rendered (spec matched nothing?)".to_string(),
+                Err(e) => format!("ERROR: {e}"),
+            }
+        }
+        _ => format!("ERROR: unknown tool \"{name}\""),
+    };
+    (pdf_tool_text_checked(call_id, name, value), rendered)
+}
+
+/// The pdf-reader driver (pdf-reader.ts `runPdfReaderAgent`, runner.ts
+/// pdf job). Returns the PdfResult value (including the upfront-failure
+/// and reader-crashed shapes, which TS returns rather than throws);
+/// `Err("aborted")` only when the job abort token fired.
+#[allow(clippy::too_many_arguments)]
+async fn run_pdf_reader_driver(
+    app: &App,
+    job: &JobRecord,
+    engine: &ModelSpec,
+    input: Option<&Value>,
+    cancel: &CancellationToken,
+    usage: Arc<Mutex<Option<JobUsage>>>,
+    run_id: &str,
+) -> Result<Value, String> {
+    let job_id = job.id().to_string();
+    let raw_path = input
+        .and_then(|i| i.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let question = input
+        .and_then(|i| i.get("question"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let empty: HashSet<usize> = HashSet::new();
+    // Upfront gate (pdf-reader.ts:176-184): source denial / unreadable
+    // is an ordinary failure before any model request.
+    let resolved = match resolve_source_path(app, &raw_path) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(pdf_result_value(
+                &raw_path,
+                &question,
+                format!("PDF failed: {e}"),
+                &empty,
+                &empty,
+            ));
+        }
+    };
+    let path_display = resolved.to_string_lossy().into_owned();
+    if let Err(e) = probe_readable_pdf(&resolved) {
+        return Ok(pdf_result_value(
+            &path_display,
+            &question,
+            format!("PDF failed: {e}"),
+            &empty,
+            &empty,
+        ));
+    }
+    let question_text = if question.trim().is_empty() {
+        "(no question — give a structural overview)".to_string()
+    } else {
+        question.clone()
+    };
+    let prompt = format!(
+        "PDF path: {path_display}\nQuestion (what the teacher needs from this document): {question_text}\n\nRead the document per your doctrine, then produce your final brief in the required format."
+    );
+    let handler = make_job_handler(app, job, engine, cancel, usage, None, None, true);
+    let settings = app.inner.settings.load().unwrap_or_default();
+    let concurrency = worker_concurrency_of(&settings);
+    let session_id = new_id("run");
+    let tools = lh_agent::pdf_reader_tool_decls();
+    let mut history: Vec<Value> = vec![messages::user_text(new_id("msg"), &prompt, now_ms())];
+    let mut consulted: HashSet<usize> = HashSet::new();
+    let mut read: HashSet<usize> = HashSet::new();
+    let mut nudged = false;
+    // TS loop bound: maxIterations omitted by the runner = no cap
+    // (pdf-reader.ts:219) — none invented here.
+    let mut consumed_faux = 0usize;
+    loop {
+        if cancel.is_cancelled() {
+            return Err("aborted".to_string());
+        }
+        let mut spec_model = engine.clone();
+        if let Some(script) = &engine.faux {
+            // The sidecar rebuilds the faux core per run_agent call; slice
+            // the remaining steps so successive driver turns consume ONE
+            // script in order (the TS faux core is one persistent core).
+            let steps = if consumed_faux < script.steps.len() {
+                script.steps[consumed_faux..].to_vec()
+            } else {
+                Vec::new()
+            };
+            spec_model.faux = Some(FauxScript { steps });
+        }
+        consumed_faux += 1;
+        let params = AgentRunParams {
+            run_id: run_id.to_string(),
+            model: spec_model,
+            system_prompt: lh_agent::PDF_READER_PROMPT.to_string(),
+            tools: tools.clone(),
+            messages: history.clone(),
+            prompt: None,
+            hooks: Hooks {
+                finish_turn: true,
+                prepare_arguments: true,
+            },
+            tool_execution: Some("parallel".into()),
+            session_id: Some(session_id.clone()),
+            worker_concurrency: Some(concurrency),
+            bypass_worker_admission: false,
+        };
+        app.sync_custom_key_env().await;
+        let result = match app.inner.pi.run_agent(params, handler.clone()).await {
+            Ok(r) => r,
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return Err("aborted".to_string());
+                }
+                return Ok(pdf_result_value(
+                    &path_display,
+                    &question,
+                    format!("PDF failed: the reader crashed — {e}"),
+                    &read,
+                    &consulted,
+                ));
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err("aborted".to_string());
+        }
+        history = result
+            .messages
+            .into_iter()
+            .filter(|m| messages::role(m) != "system")
+            .collect();
+        let Some(last_idx) = history
+            .iter()
+            .rposition(|m| messages::role(m) == "assistant")
+        else {
+            return Ok(pdf_result_value(
+                &path_display,
+                &question,
+                "PDF failed: the reader crashed — the model stream ended without a result"
+                    .to_string(),
+                &read,
+                &consulted,
+            ));
+        };
+        let last = history[last_idx].clone();
+        if last.get("stopReason").and_then(Value::as_str) == Some("error") {
+            let msg = last
+                .get("errorMessage")
+                .and_then(Value::as_str)
+                .unwrap_or("the model call failed");
+            return Ok(pdf_result_value(
+                &path_display,
+                &question,
+                format!("PDF failed: the reader crashed — {msg}"),
+                &read,
+                &consulted,
+            ));
+        }
+        if last.get("stopReason").and_then(Value::as_str) == Some("aborted") {
+            return Err("aborted".to_string());
+        }
+        let tool_calls: Vec<Value> = last
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("toolCall"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if tool_calls.is_empty() {
+            let final_text = last
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|b| b.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("")
+                })
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            // The unread-finish gate (pdf-reader.ts:248-256): on
+            // CONSULTED (search hits count), once only.
+            if consulted.is_empty() && !nudged {
+                nudged = true;
+                history.push(messages::user_text(
+                    new_id("msg"),
+                    PDF_UNREAD_FINISH_MESSAGE,
+                    now_ms(),
+                ));
+                continue;
+            }
+            return Ok(pdf_result_value(
+                &path_display,
+                &question,
+                if final_text.is_empty() {
+                    "(no brief text)".to_string()
+                } else {
+                    final_text
+                },
+                &read,
+                &consulted,
+            ));
+        }
+        // Drop Pi's stub tool results (everything after the assistant);
+        // the real results replace them below.
+        history.truncate(last_idx + 1);
+        let mut rendered_images: Vec<(usize, Vec<u8>)> = Vec::new();
+        for call in &tool_calls {
+            let (msg, images) = execute_pdf_call(
+                app,
+                &job_id,
+                &resolved,
+                call,
+                &mut consulted,
+                &mut read,
+            );
+            history.push(msg);
+            rendered_images.extend(images);
+        }
+        if !rendered_images.is_empty() {
+            // parity: pdf-reader.ts:342-362 — images ride a following
+            // user message after the tool results.
+            let mut blocks: Vec<Value> = vec![json!({
+                "type": "text",
+                "text": format!(
+                    "The rendered page(s), in order ({}):",
+                    rendered_images
+                        .iter()
+                        .map(|(p, _)| format!("p{p}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            })];
+            for (page, png) in &rendered_images {
+                blocks.push(json!({"type": "text", "text": format!("Page {page}")}));
+                blocks.push(json!({
+                    "type": "image",
+                    "data": lh_media::b64_encode(png),
+                    "mimeType": "image/png",
+                }));
+            }
+            history.push(json!({
+                "role": "user",
+                "content": blocks,
+                "timestamp": now_ms(),
+            }));
         }
     }
 }
@@ -2242,8 +2944,10 @@ fn check_pdf_path(app: &App, raw: &str) -> Result<PathBuf, String> {
     }
 }
 
-/// TS `checkLearnerImage` (learner-image.ts:16-29), D2 subset: regular
-/// file, ≤25 MiB, mime by extension (magic-byte detection is D4+).
+/// TS `checkLearnerImage` (learner-image.ts:16-29): policy resolution,
+/// regular file, ≤25 MiB, then magic-byte sniff of the first 4100 bytes
+/// (`detectSupportedImageMimeTypeFromFile`) — extension is not consulted.
+/// Dimension caps are the load path's job (`learnerImageFromBytes`).
 fn check_learner_image(app: &App, raw: &str) -> Result<PathBuf, String> {
     let absolute = resolve_source_path(app, raw)?;
     let meta = match std::fs::metadata(&absolute) {
@@ -2263,19 +2967,60 @@ fn check_learner_image(app: &App, raw: &str) -> Result<PathBuf, String> {
             "image exceeds 25 MiB; provide a smaller image",
         ));
     }
-    let ext = absolute
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_lowercase();
-    if !matches!(
-        ext.as_str(),
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"
-    ) {
-        return Err(cannot_open(
+    match lh_media::sniff_file_prefix(&absolute) {
+        Ok(Some(_)) => Ok(absolute),
+        Ok(None) => Err(cannot_open(
             "image",
             &absolute,
             "not a supported image (jpg, png, gif, webp, or bmp)",
+        )),
+        Err(e) => Err(cannot_open("image", &absolute, &e.to_string())),
+    }
+}
+
+/// TS `checkPdfPage` (pdf-figure.ts:105-110 via `openFigurePdf` 82-102):
+/// policy resolution, bounded read (regular, non-empty, ≤64 MiB), parse,
+/// then the 1-based page range check. Open/parse failures wrap as
+/// `Cannot open PDF {path}: {reason}`; the range error stands alone.
+fn check_pdf_page(app: &App, raw: &str, page: &Value, page_display: &str) -> Result<PathBuf, String> {
+    let absolute = resolve_source_path(app, raw)?;
+    let cannot = |reason: &str| cannot_open("PDF", &absolute, reason);
+    let meta = match std::fs::metadata(&absolute) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(cannot("no such file"));
+        }
+        Err(e) => return Err(cannot(&e.to_string())),
+    };
+    if !meta.is_file() {
+        return Err(cannot("it is not a regular file"));
+    }
+    if meta.len() == 0 {
+        return Err(cannot("the file is empty"));
+    }
+    if meta.len() > lh_media::MAX_PDF_FIGURE_BYTES {
+        return Err(cannot(lh_media::PDF_FIGURE_SIZE_ERROR));
+    }
+    let bytes = match std::fs::read(&absolute) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(cannot("no such file")),
+        Err(e) => return Err(cannot(&e.to_string())),
+    };
+    if bytes.len() as u64 > lh_media::MAX_PDF_FIGURE_BYTES {
+        return Err(cannot(lh_media::PDF_FIGURE_SIZE_ERROR));
+    }
+    let count = match lh_media::pdf_page_count_bytes(&bytes) {
+        Ok(n) => n,
+        Err(e) => return Err(cannot(&e)),
+    };
+    let page_ok = page
+        .as_f64()
+        .is_some_and(|p| p.fract() == 0.0 && p >= 1.0 && p <= count as f64);
+    if !page_ok {
+        return Err(format!(
+            "PDF {} has {count} page{}; page {page_display} does not exist",
+            absolute.display(),
+            if count == 1 { "" } else { "s" },
         ));
     }
     Ok(absolute)
@@ -2342,15 +3087,35 @@ pub(crate) fn dispatch_job_tool(
                     }
                 }
                 if has_pdf {
-                    // D2 subset: TS `checkPdfPage` also validates the
-                    // page count against the opened PDF (D4). Here:
-                    // resolved regular file only.
+                    // TS `checkPdfPage` (pdf-figure.ts:105-110): open
+                    // the PDF and validate the page exists (D4).
                     let raw = input["pdf"]
                         .get("path")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    if let Err(e) = check_pdf_path(app, &raw) {
+                    let page_value = input["pdf"]
+                        .get("page")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let page_display = match &page_value {
+                        Value::Number(n) => {
+                            if let Some(i) = n.as_i64() {
+                                i.to_string()
+                            } else if let Some(f) = n.as_f64() {
+                                if f.fract() == 0.0 && f.abs() < 1e15 {
+                                    format!("{}", f as i64)
+                                } else {
+                                    f.to_string()
+                                }
+                            } else {
+                                n.to_string()
+                            }
+                        }
+                        Value::Null => "undefined".to_string(),
+                        other => js_string(other),
+                    };
+                    if let Err(e) = check_pdf_page(app, &raw, &page_value, &page_display) {
                         return admission_error(e);
                     }
                 }
@@ -2641,6 +3406,225 @@ mod tests {
             result_text(&blank)
         );
         assert!(app.inner.jobs.list_jobs("chat_adm").is_empty());
+    }
+
+    // parity: pdf-figure.ts checkPdfPage (105-110) + learner-image.ts
+    // checkLearnerImage (16-29) — D4 admission deepening: visual pdf
+    // page range validated against the opened PDF; image admission is
+    // magic-byte sniffing, never the extension.
+    #[tokio::test]
+    async fn dispatch_visual_admission_checks_page_and_image_magic() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        seed_chat(&app, "chat_adm2");
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../learnharness/tests/fixtures/sample-3page.pdf"
+        );
+        let canonical = std::fs::canonicalize(fixture).unwrap();
+        // Out-of-range page: fails the CALL with the TS range message.
+        let oor = dispatch_job_tool(
+            &app,
+            "chat_adm2",
+            "call_vpage9",
+            "visual",
+            &json!({"brief": "b", "pdf": {"path": fixture, "page": 9}}),
+        );
+        assert!(oor.is_error, "{oor:?}");
+        assert_eq!(
+            result_text(&oor),
+            format!(
+                "PDF {} has 3 pages; page 9 does not exist",
+                canonical.display()
+            )
+        );
+        assert!(app.inner.jobs.list_jobs("chat_adm2").is_empty());
+        // In-range page passes admission (job created).
+        let ok = dispatch_job_tool(
+            &app,
+            "chat_adm2",
+            "call_vpage2",
+            "visual",
+            &json!({"brief": "b", "pdf": {"path": fixture, "page": 2}}),
+        );
+        assert!(!ok.is_error, "in-range page admitted: {ok:?}");
+        assert!(app
+            .inner
+            .jobs
+            .find_job_by_tool_call_id("chat_adm2", "call_vpage2")
+            .is_some());
+
+        // Magic-byte mismatch: text bytes in a .png fail the sniff.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake.png");
+        std::fs::write(&fake, b"this is not an image").unwrap();
+        let bad = dispatch_job_tool(
+            &app,
+            "chat_adm2",
+            "call_vimg1",
+            "visual",
+            &json!({"brief": "b", "image": fake.to_string_lossy()}),
+        );
+        assert!(bad.is_error);
+        assert!(
+            result_text(&bad).contains("not a supported image (jpg, png, gif, webp, or bmp)"),
+            "{}",
+            result_text(&bad)
+        );
+        // Real PNG bytes under a .txt name pass (sniff, not extension).
+        const PNG_1PX: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+            0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+            0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+            0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+            0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, PNG_1PX).unwrap();
+        let good = dispatch_job_tool(
+            &app,
+            "chat_adm2",
+            "call_vimg2",
+            "visual",
+            &json!({"brief": "b", "image": real.to_string_lossy()}),
+        );
+        assert!(!good.is_error, "magic bytes pass regardless of extension: {good:?}");
+    }
+
+    // parity: learnharness/tests/researcher-pdf.test.ts — web_fetch_pdf
+    // download+triage and the path-scoped follow-up tools, driven through
+    // the same handler shapes the job loop routes to (no network: the
+    // fetcher is a stub returning the committed fixture's bytes).
+    struct StubBytesFetch {
+        pages: HashMap<String, crate::search::FetchedBytes>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::search::WebFetch for StubBytesFetch {
+        async fn get(&self, _url: &str, _accept: &str) -> Result<crate::search::FetchedPage, String> {
+            Err("text fetch unused in this stub".to_string())
+        }
+        async fn get_bytes(
+            &self,
+            url: &str,
+            _accept: &str,
+            _max_bytes: u64,
+            _timeout: std::time::Duration,
+        ) -> Result<crate::search::FetchedBytes, String> {
+            self.calls.lock().unwrap().push(url.to_string());
+            self.pages
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("no stub page for {url}"))
+        }
+    }
+
+    fn fixture_pdf_bytes() -> Vec<u8> {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../learnharness/tests/fixtures/sample-3page.pdf"
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn web_fetch_pdf_downloads_triages_and_tools_read_it_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://example.com/paper.pdf";
+        let bytes = fixture_pdf_bytes();
+        let fetcher = StubBytesFetch {
+            pages: HashMap::from([(
+                url.to_string(),
+                crate::search::FetchedBytes {
+                    status: 200,
+                    status_text: "OK".into(),
+                    final_url: url.into(),
+                    content_type: "application/pdf".into(),
+                    content_length: Some(bytes.len() as u64),
+                    body: bytes.clone(),
+                },
+            )]),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let result = crate::search::execute_web_fetch_pdf(&fetcher, url, dir.path()).await;
+        assert!(!result.is_error, "{result:?}");
+        let summary = result.details.clone();
+        assert_eq!(summary["page_count"], 3);
+        assert_eq!(summary["size_class"], "short");
+        assert_eq!(summary["flagged_pages"], json!([]));
+        let path = summary["path"].as_str().unwrap().to_string();
+        assert!(path.ends_with(".pdf"), "{path}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "the PDF bytes land on disk");
+        assert_eq!(fetcher.calls.lock().unwrap().as_slice(), [url]);
+        assert!(path.ends_with("paper-000000.pdf"), "{path}");
+        // A second download of the same URL takes the next free suffix.
+        let again = crate::search::execute_web_fetch_pdf(&fetcher, url, dir.path()).await;
+        let path2 = again.details["path"].as_str().unwrap().to_string();
+        assert!(path2.ends_with("paper-000001.pdf"), "{path2}");
+
+        // Follow-up tools read the download page-level.
+        let extract = researcher_pdf_tool("pdf_extract", &json!({"path": path, "pages": "2"}), dir.path());
+        let extract_text = extract.content[0]["text"].as_str().unwrap_or_default();
+        assert!(extract_text.contains("--- Page 2 ---"), "{extract_text}");
+        assert!(extract_text.contains("force equals"), "{extract_text}");
+        let search = researcher_pdf_tool("pdf_search", &json!({"path": path, "query": "force"}), dir.path());
+        assert_eq!(search.details["hits"][0]["page"], 2);
+        let info = researcher_pdf_tool("pdf_info", &json!({"path": path}), dir.path());
+        assert_eq!(info.details["page_count"], 3);
+        assert_eq!(info.details["size_class"], "short");
+
+        // The temp-dir wall (researcher-pdf.test.ts:144-152).
+        let wall = researcher_pdf_tool(
+            "pdf_info",
+            &json!({"path": "/etc/passwd"}),
+            dir.path(),
+        );
+        assert_eq!(
+            wall.content[0]["text"],
+            "pdf_info failed: path must stay inside this job's download dir"
+        );
+        let traversal = researcher_pdf_tool(
+            "pdf_extract",
+            &json!({"path": "../../etc/passwd", "pages": "1"}),
+            dir.path(),
+        );
+        assert_eq!(
+            traversal.content[0]["text"],
+            "pdf_extract failed: path must stay inside this job's download dir"
+        );
+    }
+
+    // parity: researcher-pdf.test.ts:126-140 — non-PDF and non-http(s)
+    // downloads are error STRINGS, never error results.
+    #[tokio::test]
+    async fn web_fetch_pdf_rejects_non_pdf_and_bad_scheme_as_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://example.com/doc";
+        let fetcher = StubBytesFetch {
+            pages: HashMap::from([(
+                url.to_string(),
+                crate::search::FetchedBytes {
+                    status: 200,
+                    status_text: "OK".into(),
+                    final_url: url.into(),
+                    content_type: "text/html".into(),
+                    content_length: None,
+                    body: b"<html>just a page</html>".to_vec(),
+                },
+            )]),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        };
+        let not_pdf = crate::search::execute_web_fetch_pdf(&fetcher, url, dir.path()).await;
+        assert!(!not_pdf.is_error);
+        let text = not_pdf.content[0]["text"].as_str().unwrap();
+        assert!(text.contains("web_fetch_pdf failed"), "{text}");
+        assert!(text.contains("Not a PDF"), "{text}");
+        let ftp = crate::search::execute_web_fetch_pdf(&fetcher, "ftp://example.com/x.pdf", dir.path()).await;
+        assert!(!ftp.is_error);
+        assert!(ftp.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid URL"));
     }
 
     // parity: jobs.ts settleSteers (414-438) — a marker handed to the

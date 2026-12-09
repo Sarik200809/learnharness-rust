@@ -6,7 +6,9 @@ pub mod heal;
 pub mod options;
 pub use options::{answer_tool_result, display_options, question_kind, DisplayOption};
 
-pub use decls::{tool_decls, web_tool_decls};
+pub use decls::{
+    pdf_reader_tool_decls, researcher_pdf_tool_decls, tool_decls, web_tool_decls,
+};
 
 use lh_core::{
     citations::expand_citations_for_model,
@@ -103,6 +105,12 @@ impl Default for ToolSettings {
 /// (stored as a prompt file like the teacher segments; it is NOT a
 /// composable segment — the TS const is unconditional, pdf tools or not).
 pub const RESEARCHER_PROMPT: &str = include_str!("../prompts/researcher/10-researcher.md");
+
+/// The pdf-reader sub-agent's system prompt, verbatim.
+/// parity: learnharness/src/agent/subagents/pdf-reader.ts:30-59 — spec 03 §4
+/// (stored as a prompt file like the researcher prompt; not a composable
+/// segment — the TS const is unconditional).
+pub const PDF_READER_PROMPT: &str = include_str!("../prompts/pdf-reader/10-pdf-reader.md");
 
 const BASE_PROMPT: &str = include_str!("../prompts/system-prompt.md");
 const PROBER_PROMPTS: &[(&str, &str)] = &[(
@@ -1515,6 +1523,7 @@ mod tests {
                 "find",
                 "grep",
                 "research",
+                "pdf",
                 "probe_done"
             ]
         );
@@ -1529,7 +1538,8 @@ mod tests {
                 "grep",
                 "show_image",
                 "plan_init",
-                "research"
+                "research",
+                "pdf"
             ]
         );
         assert_eq!(
@@ -1542,6 +1552,7 @@ mod tests {
                 "find",
                 "grep",
                 "research",
+                "pdf",
                 "show_image"
             ]
         );

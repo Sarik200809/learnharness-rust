@@ -12,6 +12,7 @@
 pub mod dimensions;
 pub mod exif;
 pub mod mime;
+pub mod pdf;
 pub mod png;
 pub mod resize;
 
@@ -21,6 +22,12 @@ pub use dimensions::{
 };
 pub use exif::{apply_orientation, exif_orientation};
 pub use mime::{sniff_file_prefix, sniff_mime, IMAGE_TYPE_SNIFF_BYTES};
+pub use pdf::{
+    parse_page_spec, pdf_canvas_geometry, pdf_extract, pdf_info, pdf_page_count_bytes,
+    pdf_search, probe_pdf, render_page_png, render_pdf_pages, spec_numbers, CanvasGeometry,
+    PdfEngine, PdfInfo, PdfMarkdownPage, PdfPageInfo, PdfSearchHit, PdfiumEngine, PdfCrop,
+    MAX_PDF_CANVAS_PIXELS, MAX_PDF_CANVAS_SIDE, MAX_PDF_FIGURE_BYTES, PDF_FIGURE_SIZE_ERROR,
+};
 pub use png::provider_safe_png;
 pub use resize::{
     b64_decode, b64_encode, convert_to_png, normalize_snapshot, resize_in_process, sha256_hex,

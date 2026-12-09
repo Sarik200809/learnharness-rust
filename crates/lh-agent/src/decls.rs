@@ -13,13 +13,7 @@ use serde_json::{json, Map, Value};
 /// Tools the TS app registers that this port cannot execute yet. Their
 /// definitions are ported and pinned below, but they are not sent to the model
 /// until `execute_tool` handles them (spec/parity-deviations.md D6).
-const NOT_YET_EXECUTABLE: &[&str] = &[
-    "pdf",
-    "demo",
-    "visual",
-    "list_sessions",
-    "list_propositions",
-];
+const NOT_YET_EXECUTABLE: &[&str] = &["demo", "visual", "list_sessions", "list_propositions"];
 
 /// The built-in tool declarations for one agent, in TS registry order.
 /// `src/agent/teacher-agent.ts` (`baseAgentOptions`).
@@ -739,12 +733,163 @@ fn web_fetch() -> ToolDecl {
     )
 }
 
-/// The researcher's tool set: web tools only (D3; the PDF tools join in
-/// D4 behind the per-job temp dir). TS: `createWebTools`
+/// The researcher's web tool set. TS: `createWebTools`
 /// (`web.ts:138-189`), consumed by `runResearcherAgent`
 /// (`researcher.ts:94-96`).
 pub fn web_tool_decls() -> Vec<ToolDecl> {
     vec![web_search(), web_fetch()]
+}
+
+/// Bounded integer schema (`Type.Integer({minimum, maximum, description})`).
+fn bounded_integer(minimum: u32, maximum: u32, description: &str) -> Value {
+    json!({"type":"integer","minimum":minimum,"maximum":maximum,"description":description})
+}
+
+// ─── pdf-reader sub-agent tools (`pdf-reader.ts createPdfTools`) ────────────
+// Sub-agent-only declarations: the pdf job's driver loop is the only
+// carrier (the tools take no path — the loop binds the job's PDF).
+// TS: `createPdfTools` (pdf-reader.ts:88-125).
+
+/// `pdf_info` (reader form: no arguments).
+fn reader_pdf_info() -> ToolDecl {
+    decl(
+        "pdf_info",
+        "Metadata + per-page triage signals for the PDF (page count, text length, image count, math density). ALWAYS call this first.",
+        object([]),
+    )
+}
+
+/// `pdf_extract` (reader form).
+fn reader_pdf_extract() -> ToolDecl {
+    decl(
+        "pdf_extract",
+        "Extract text from pages (spec: 'all', '1-5', '1,3,7', '3'). Use pdf_info first; narrow the spec for big documents.",
+        object([(
+            "pages",
+            string("Page spec, e.g. 'all', '1-5', '1,3,7'"),
+            true,
+        )]),
+    )
+}
+
+/// `pdf_render` (reader form).
+fn reader_pdf_render() -> ToolDecl {
+    decl(
+        "pdf_render",
+        "Render pages to images and show them to you for visual reading (equations, diagrams, layout). DPI: 100 text, 150 default, 200 dense small print. Max 6 pages per call.",
+        object([
+            (
+                "pages",
+                string("Page spec, e.g. '1-3' or '2,5,8'"),
+                true,
+            ),
+            (
+                "dpi",
+                bounded_integer(72, 300, "Render DPI (100 text / 150 default / 200 dense)"),
+                false,
+            ),
+        ]),
+    )
+}
+
+/// `pdf_search` (reader form).
+fn reader_pdf_search() -> ToolDecl {
+    decl(
+        "pdf_search",
+        "Search the PDF's text by keyword or regex (case-insensitive); returns hits with context lines. Use for long documents before reading anything at length.",
+        object([
+            ("query", string("Keyword or regex"), true),
+            (
+                "context_lines",
+                bounded_integer(0, 8, "Context lines around each hit (default 3)"),
+                false,
+            ),
+            (
+                "literal",
+                boolean("true = treat the query literally (no regex; default false)"),
+                false,
+            ),
+        ]),
+    )
+}
+
+/// The pdf-reader's four tools, in TS declaration order.
+/// parity: learnharness/src/agent/subagents/pdf-reader.ts:88-125 — spec 03 §4
+pub fn pdf_reader_tool_decls() -> Vec<ToolDecl> {
+    vec![
+        reader_pdf_info(),
+        reader_pdf_extract(),
+        reader_pdf_render(),
+        reader_pdf_search(),
+    ]
+}
+
+// ─── researcher PDF tools (`pdf-read.ts createPdfReadTools`) ────────────────
+// Appended to the researcher's web set when the runner's per-job temp dir
+// exists (runner.ts always creates it). Every path-taking tool is scoped
+// to that dir at execute time. TS: `createPdfReadTools` (pdf-read.ts:79-214).
+
+const PDF_PATH_DESC: &str = "The local PDF path returned by web_fetch_pdf";
+
+/// `web_fetch_pdf` (`pdf-read.ts:98-154`).
+fn web_fetch_pdf() -> ToolDecl {
+    decl(
+        "web_fetch_pdf",
+        "Download a PDF from the web and triage it: returns its local path, page count, size class (short ≤10 pages, medium ≤40, long), and flagged (math/image-heavy) pages. Then read it with pdf_extract / pdf_search. Use when web_fetch reports a URL is a PDF.",
+        object([("url", string("The PDF URL to download"), true)]),
+    )
+}
+
+/// `pdf_info` (researcher form: path-scoped).
+fn research_pdf_info() -> ToolDecl {
+    decl(
+        "pdf_info",
+        "Triage a downloaded PDF: page count plus per-page signals (text_length, image_count, math_density).",
+        object([("path", string(PDF_PATH_DESC), true)]),
+    )
+}
+
+/// `pdf_extract` (researcher form: path-scoped).
+fn research_pdf_extract() -> ToolDecl {
+    decl(
+        "pdf_extract",
+        "Extract text from pages of a downloaded PDF (spec: 'all', '1-5', '1,3,7', '3'). Use pdf_info first; narrow the spec for big documents.",
+        object([
+            ("path", string(PDF_PATH_DESC), true),
+            (
+                "pages",
+                string("Pages to extract: 'all', '1-5', '1,3,7', or '3'. Use pdf_info first; narrow the spec for big documents."),
+                true,
+            ),
+        ]),
+    )
+}
+
+/// `pdf_search` (researcher form: literal substring, path-scoped).
+fn research_pdf_search() -> ToolDecl {
+    decl(
+        "pdf_search",
+        "Find text in a downloaded PDF — returns the pages and contexts that hit.",
+        object([
+            ("path", string(PDF_PATH_DESC), true),
+            (
+                "query",
+                string("Text to find (case-insensitive substring)"),
+                true,
+            ),
+        ]),
+    )
+}
+
+/// The researcher PDF tool set, in TS declaration order.
+/// parity: learnharness/src/agent/tools/pdf-read.ts:79-214 — spec 03 §4
+pub fn researcher_pdf_tool_decls() -> Vec<ToolDecl> {
+    vec![
+        web_fetch_pdf(),
+        research_pdf_info(),
+        research_pdf_extract(),
+        research_pdf_search(),
+    ]
 }
 
 /// `src/agent/tools/jobs.ts`.

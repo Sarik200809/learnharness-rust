@@ -8,10 +8,15 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+# WHATWG URL parsing for normalize_base_url (TS `new URL(...)` parity).
+url = "2"
 rand.workspace = true
 chrono.workspace = true
 sha2.workspace = true
-url = "2"
+# BM25 tokenizer: JS `[\p{L}\p{N}]+` (regex unicode tables, default features).
+regex.workspace = true
+# JS `String.prototype.normalize("NFKC")` for the BM25 tokenizer.
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 regex.workspace = true

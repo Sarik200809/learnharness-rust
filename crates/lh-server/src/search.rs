@@ -472,9 +472,43 @@ pub struct FetchedPage {
     pub body: String,
 }
 
+/// One raw HTTP GET's outcome in bytes — the `web_fetch_pdf` seam
+/// (pdf-read.ts downloads binary PDFs; the text pipeline's lossy-UTF8
+/// body would corrupt them).
+#[derive(Debug, Clone)]
+pub struct FetchedBytes {
+    pub status: u16,
+    pub status_text: String,
+    pub final_url: String,
+    pub content_type: String,
+    pub content_length: Option<u64>,
+    pub body: Vec<u8>,
+}
+
 #[async_trait]
 pub trait WebFetch: Send + Sync {
     async fn get(&self, url: &str, accept: &str) -> Result<FetchedPage, String>;
+    /// Binary fetch with its own caps (TS `safeFetch` + the pdf-read
+    /// 25 MB / 60 s law, pdf-read.ts:28-30). The default rides the text
+    /// fetch (test stubs); production overrides with the guarded byte
+    /// pipeline.
+    async fn get_bytes(
+        &self,
+        url: &str,
+        accept: &str,
+        _max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<FetchedBytes, String> {
+        let page = self.get(url, accept).await?;
+        Ok(FetchedBytes {
+            status: page.status,
+            status_text: page.status_text,
+            final_url: page.final_url,
+            content_type: page.content_type,
+            content_length: page.content_length,
+            body: page.body.into_bytes(),
+        })
+    }
 }
 
 // ─── SSRF guard (safe-fetch.ts; deviation D22 interim fix) ────────────────
@@ -625,6 +659,9 @@ pub(crate) struct TransportRequest {
     addrs: Vec<SocketAddr>,
     accept: String,
     timeout: Duration,
+    /// Streaming body cap for this hop (the 5 MiB text cap, or the
+    /// 25 MB PDF cap — pdf-read.ts:30).
+    max_bytes: u64,
 }
 
 /// A transport-level response. `chunks` streams the body in production
@@ -697,7 +734,7 @@ impl GuardedTransport for ReqwestTransport {
             let mut total: u64 = 0;
             while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
                 total += chunk.len() as u64;
-                if total > MAX_RESPONSE_BYTES {
+                if total > req.max_bytes {
                     return Err("Response too large".to_string());
                 }
                 chunks.push(Ok(chunk.to_vec()));
@@ -714,18 +751,32 @@ impl GuardedTransport for ReqwestTransport {
     }
 }
 
+/// The guarded fetch's raw-bytes outcome (the text wrapper lossy-decodes
+/// it into a [`FetchedPage`]).
+#[derive(Debug, Clone)]
+struct RawFetchedPage {
+    status: u16,
+    status_text: String,
+    final_url: String,
+    content_type: String,
+    content_length: Option<u64>,
+    body: Vec<u8>,
+}
+
 /// The guarded fetch: resolve → classify every address → pinned
 /// transport → manual redirect loop (re-validating scheme, host, and
-/// resolution per hop) → streamed body under the 5 MiB cap. One 30s
+/// resolution per hop) → streamed body under `max_bytes`. One timeout
 /// budget spans the whole operation (TS's single abort signal).
-async fn guarded_fetch(
+async fn guarded_fetch_raw(
     resolver: &dyn HostAddrResolver,
     transport: &dyn GuardedTransport,
     url: &str,
     accept: &str,
-) -> Result<FetchedPage, String> {
+    max_bytes: u64,
+    budget: Duration,
+) -> Result<RawFetchedPage, String> {
     let mut current = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + FETCH_TIMEOUT;
+    let deadline = Instant::now() + budget;
     let mut followed = 0usize;
     loop {
         // web.ts:176-177's scheme gate, re-applied per hop (a redirect
@@ -759,6 +810,7 @@ async fn guarded_fetch(
                 addrs,
                 accept: accept.to_string(),
                 timeout: remaining,
+                max_bytes,
             })
             .await?;
         let TransportResponse {
@@ -791,12 +843,12 @@ async fn guarded_fetch(
         let mut body: Vec<u8> = Vec::new();
         for chunk in chunks {
             let chunk = chunk?;
-            if body.len() as u64 + chunk.len() as u64 > MAX_RESPONSE_BYTES {
+            if body.len() as u64 + chunk.len() as u64 > max_bytes {
                 return Err("Response too large".to_string());
             }
             body.extend_from_slice(&chunk);
         }
-        return Ok(FetchedPage {
+        return Ok(RawFetchedPage {
             status,
             status_text,
             // TS `resp.url` (web.ts:97): the URL after redirects,
@@ -804,12 +856,38 @@ async fn guarded_fetch(
             final_url: current.to_string(),
             content_type,
             content_length,
-            // UTF-8 lossy matches the previous `resp.text()` under
-            // this build (reqwest's `charset` feature is off, so it
-            // decodes lossy UTF-8 too).
-            body: String::from_utf8_lossy(&body).into_owned(),
+            body,
         });
     }
+}
+
+/// The guarded text fetch (5 MiB / 30 s — web.ts:41-42).
+async fn guarded_fetch(
+    resolver: &dyn HostAddrResolver,
+    transport: &dyn GuardedTransport,
+    url: &str,
+    accept: &str,
+) -> Result<FetchedPage, String> {
+    let raw = guarded_fetch_raw(
+        resolver,
+        transport,
+        url,
+        accept,
+        MAX_RESPONSE_BYTES,
+        FETCH_TIMEOUT,
+    )
+    .await?;
+    Ok(FetchedPage {
+        status: raw.status,
+        status_text: raw.status_text,
+        final_url: raw.final_url,
+        content_type: raw.content_type,
+        content_length: raw.content_length,
+        // UTF-8 lossy matches the previous `resp.text()` under this
+        // build (reqwest's `charset` feature is off, so it decodes
+        // lossy UTF-8 too).
+        body: String::from_utf8_lossy(&raw.body).into_owned(),
+    })
 }
 
 /// Production fetch: the SSRF-guarded pipeline above (safe-fetch.ts
@@ -839,6 +917,230 @@ impl Default for ReqwestWebFetch {
 impl WebFetch for ReqwestWebFetch {
     async fn get(&self, url: &str, accept: &str) -> Result<FetchedPage, String> {
         guarded_fetch(&*self.resolver, &*self.transport, url, accept).await
+    }
+
+    async fn get_bytes(
+        &self,
+        url: &str,
+        accept: &str,
+        max_bytes: u64,
+        timeout: Duration,
+    ) -> Result<FetchedBytes, String> {
+        let raw = guarded_fetch_raw(
+            &*self.resolver,
+            &*self.transport,
+            url,
+            accept,
+            max_bytes,
+            timeout,
+        )
+        .await?;
+        Ok(FetchedBytes {
+            status: raw.status,
+            status_text: raw.status_text,
+            final_url: raw.final_url,
+            content_type: raw.content_type,
+            content_length: raw.content_length,
+            body: raw.body,
+        })
+    }
+}
+
+// ─── web_fetch_pdf (pdf-read.ts) ────────────────────────────────────────────
+
+/// TS `MAX_PDF_BYTES` (pdf-read.ts:30).
+const MAX_PDF_BYTES: u64 = 25 * 1024 * 1024;
+/// TS `FETCH_TIMEOUT_MS` for PDFs (pdf-read.ts:28).
+const PDF_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// TS `sizeClass` (pdf-read.ts:32-37): the pdf-reader doctrine's classes.
+pub(crate) fn pdf_size_class(page_count: usize) -> &'static str {
+    if page_count <= 10 {
+        "short"
+    } else if page_count <= 40 {
+        "medium"
+    } else {
+        "long"
+    }
+}
+
+/// Six zero-padded base-36 chars for a download filename suffix. TS uses
+/// `Math.random().toString(36).slice(2, 8)` (pdf-read.ts:63); uniqueness
+/// within the job's temp dir is the point, not the distribution. Rust
+/// scans 0, 1, 2, … and creates the file `create_new`, so the first
+/// download in a fresh job dir is deterministically `{stem}-000000.pdf`
+/// (suggested deviation note in the D4 report: shape identical, entropy
+/// replaced by an existence probe).
+fn base36_6(mut v: u64) -> String {
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = vec![b'0'; 6];
+    for i in (0..6).rev() {
+        out[i] = digits[(v % 36) as usize];
+        v /= 36;
+    }
+    String::from_utf8(out).expect("base36 digits are ASCII")
+}
+
+/// TS `pdfFileName`'s slug half (pdf-read.ts:58-67): slug of the URL's
+/// last segment (last 80 chars), `.pdf` suffix stripped.
+fn pdf_stem(url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return "document".to_string();
+    };
+    let last = parsed
+        .path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .last()
+        .unwrap_or("document");
+    let mut slug = String::with_capacity(last.len());
+    let mut in_run = false;
+    for c in last.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            slug.push(c);
+            in_run = false;
+        } else if !in_run {
+            slug.push('-');
+            in_run = true;
+        }
+    }
+    let slug = slug.trim_matches('-');
+    let slug: String = slug.chars().rev().take(80).collect::<String>().chars().rev().collect();
+    let slug = if slug.is_empty() { "document".to_string() } else { slug };
+    let stem = if slug.len() >= 4 && slug[slug.len() - 4..].eq_ignore_ascii_case(".pdf") {
+        &slug[..slug.len() - 4]
+    } else {
+        &slug
+    };
+    stem.to_string()
+}
+
+/// Write the download into `dir` under the first free
+/// `{stem}-{base36_6(n)}.pdf` name (create_new makes the uniqueness probe
+/// atomic under parallel tool calls). Returns the written path.
+fn write_pdf_download(
+    dir: &std::path::Path,
+    url: &str,
+    body: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    let stem = pdf_stem(url);
+    for n in 0..1_000_000u64 {
+        let candidate = dir.join(format!("{stem}-{}.pdf", base36_6(n)));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                file.write_all(body)?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free download filename in the job temp dir",
+    ))
+}
+
+/// TS `flaggedPages` (pdf-read.ts:40-45): math/image-heavy, first 30.
+fn flagged_pages(info: &lh_media::PdfInfo) -> Vec<usize> {
+    info.pages
+        .iter()
+        .filter(|p| p.math_density >= 0.03 || p.image_count > 0)
+        .take(30)
+        .map(|p| p.page)
+        .collect()
+}
+
+/// Tool-result helper mirroring TS `toToolResult` (tool-execute.ts:162-180):
+/// string results ride verbatim as content AND details.
+pub(crate) fn pdf_text_result(text: String) -> ToolResult {
+    let mut r = ToolResult::text(text.clone());
+    r.details = Value::String(text);
+    r
+}
+
+/// Object results: content is the JSON text, details the raw object.
+pub(crate) fn pdf_object_result(value: Value) -> ToolResult {
+    let mut r = ToolResult::text(serde_json::to_string(&value).unwrap_or_else(|_| "{}".into()));
+    r.details = value;
+    r
+}
+
+/// The `web_fetch_pdf` tool body (pdf-read.ts:106-153): download capped
+/// and probe-validated into the job's temp dir, then the triage summary.
+/// Every failure is a clear string, never an error result.
+pub(crate) async fn execute_web_fetch_pdf(
+    fetcher: &dyn WebFetch,
+    url: &str,
+    dir: &std::path::Path,
+) -> ToolResult {
+    let parsed = match reqwest::Url::parse(url) {
+        Ok(u) if u.scheme() == "http" || u.scheme() == "https" => u,
+        _ => return pdf_text_result(format!("web_fetch_pdf failed: invalid URL \"{url}\"")),
+    };
+    let failed = |e: String| pdf_text_result(format!("web_fetch_pdf failed for {url}: {e}"));
+    let page = match fetcher
+        .get_bytes(
+            url,
+            "application/pdf,application/octet-stream,*/*",
+            MAX_PDF_BYTES,
+            PDF_FETCH_TIMEOUT,
+        )
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => return failed(e),
+    };
+    if !(200..300).contains(&page.status) {
+        return failed(format!("HTTP {} {}", page.status, page.status_text));
+    }
+    let path_is_pdf = {
+        let p = parsed.path().to_lowercase();
+        p.ends_with(".pdf")
+    };
+    if !page.content_type.to_lowercase().contains("application/pdf") && !path_is_pdf {
+        let base = page
+            .content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let shown = if base.is_empty() { "unknown".to_string() } else { base };
+        return failed(format!("Not a PDF (content-type {shown})"));
+    }
+    if page.content_length.is_some_and(|n| n > MAX_PDF_BYTES) {
+        return failed("PDF too large (over 25 MB)".to_string());
+    }
+    if page.body.is_empty() {
+        return failed("Empty response".to_string());
+    }
+    if page.body.len() as u64 > MAX_PDF_BYTES {
+        return failed("PDF too large (over 25 MB)".to_string());
+    }
+    let file_path = match write_pdf_download(dir, url, &page.body) {
+        Ok(p) => p,
+        Err(e) => return failed(e.to_string()),
+    };
+    if lh_media::probe_pdf(&file_path).is_err() {
+        let _ = std::fs::remove_file(&file_path);
+        return failed("The download is not a readable PDF".to_string());
+    }
+    match lh_media::pdf_info(&file_path) {
+        Ok(info) => pdf_object_result(json!({
+            "path": file_path.to_string_lossy(),
+            "url": url,
+            "page_count": info.page_count,
+            "size_class": pdf_size_class(info.page_count),
+            "mean_text_length": info.mean_text_length,
+            "flagged_pages": flagged_pages(&info),
+        })),
+        Err(e) => failed(e),
     }
 }
 

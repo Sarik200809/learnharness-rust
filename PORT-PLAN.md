@@ -133,6 +133,12 @@ core/store) were halted mid-flight; their partial edits remain uncommitted in
 the local tree and are NOT part of the PR. Resume from D4/F2a partial state or
 discard it (`git status` shows the files).
 
+**Resumed (09 Dec 2026):** loop restarted by owner. D4-finish + F2a-finish
+agents relaunched on the halted partial state. Custom-provider commit
+(`e2d8f2a`) shipped meanwhile: `muse-ember-1.1-free` usable via custom
+endpoint (Zen quota 429s outside OpenCode app; OpenRouter free variant
+configured + verified live on the installed app).
+
 Status: D1 done. D2 done — runner/wake/abort/recovery/dispatch in lh-server,
 FIFO-8 sidecar pool (12 node tests), probe scans, settlement split; interim
 kind runners + admission subset logged as D18/D19 (decls still hidden).
@@ -161,6 +167,8 @@ chats must show zero uncovered where TS shows zero), then extractor/auditor suba
 Status: F1 coverage core done (09 Dec 2026) — byte-exact fingerprints pinned vs
 TS-computed golden values (teach 32 slots/6257 tok, practice 5/758 uncovered on
 empty ledger); SHA-256 via `sha2` crate (central swap from agent's hand-rolled).
+F2a done (resumed wave) — graph core (merge/simplify/BM25/digest/chunk) + ledger
+store byte-identical on all golden files; deviations D24–D27.
 
 F2 design (09 Dec 2026): extraction is NOT a job kind (own registry/audit-lock/
 single-flight in `lh-server::extraction`); prompts/validators in `lh-agent`.
