@@ -231,7 +231,26 @@ impl PiClient {
     }
 
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>, PiError> {
-        self.call(method::MODELS_LIST, &serde_json::json!({})).await
+        self.list_models_for(None, None, false).await
+    }
+
+    /// List models, optionally syncing the sidecar's `custom` provider first
+    /// (TS `piModels()` sync, `server/custom-provider.ts:36-54`): with
+    /// `synced = true`, `custom = Some(spec)` installs/replaces the provider
+    /// and `custom = None` deletes it; with `false` the sidecar's custom
+    /// provider is left untouched.
+    pub async fn list_models_for(
+        &self,
+        provider: Option<&str>,
+        custom: Option<CustomProviderSpec>,
+        synced: bool,
+    ) -> Result<Vec<ModelInfo>, PiError> {
+        let params = ModelsListParams {
+            provider: provider.map(str::to_string),
+            custom_provider: custom,
+            custom_provider_synced: synced,
+        };
+        self.call(method::MODELS_LIST, &params).await
     }
 }
 

@@ -445,13 +445,10 @@ pub(crate) fn provider_key_present(app: &App, provider: &str) -> bool {
         return false;
     }
     if provider == "custom" {
-        let settings = app.inner.settings.load().unwrap_or_default();
-        return settings
-            .0
-            .get("customProvider")
-            .and_then(|c| c.get("baseUrl"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
+        // TS `providerKeyPresent` for custom is provider availability
+        // (`keys.ts:200`): the endpoint is installed only when ready
+        // (usable + binding match + keyless-or-authorized key).
+        return crate::turn::custom_provider_spec(app).is_some();
     }
     let Some((_, env_var, legacy, _)) = AUTH_PROVIDER_KEYS
         .iter()
@@ -547,6 +544,7 @@ fn resolve_job_model(app: &App, kind: &str) -> Result<ModelSpec, JobRefusal> {
                     id: "faux".to_string(),
                     thinking_level: None,
                     faux: Some(script),
+                    custom_provider: None,
                 });
             }
         }
@@ -566,12 +564,17 @@ fn resolve_job_model(app: &App, kind: &str) -> Result<ModelSpec, JobRefusal> {
             &provider,
         )));
     }
-    Ok(ModelSpec {
+    let mut spec = ModelSpec {
         provider,
         id,
         thinking_level: thinking,
         faux: None,
-    })
+        custom_provider: None,
+    };
+    // Custom slot: attach the ready spec (shared turn helper) so the
+    // sidecar syncs the provider before resolving this run's engine.
+    crate::turn::attach_custom(app, &mut spec);
+    Ok(spec)
 }
 
 // ─── input resolution / failure shapes / finish ─────────────────────────────
@@ -868,6 +871,8 @@ async fn run_subagent_loop(
         worker_concurrency: Some(concurrency),
         bypass_worker_admission: false,
     };
+    // Keep the sidecar's custom-key env in step (see turn::run_turn).
+    app.sync_custom_key_env().await;
     let result = app
         .inner
         .pi
@@ -2747,5 +2752,57 @@ mod tests {
         app.delete_chat("chat_live").unwrap();
         assert!(app.inner.jobs.list_jobs("chat_live").is_empty());
         assert!(app.load_chat("chat_live").is_err());
+    }
+
+    // parity: learnharness/src/server/custom-provider.ts:46 readiness via the
+    // shared attach helper; providerKeyPresent(custom) = provider available
+    // (keys.ts:200), so a stale binding refuses as a missing key.
+    #[tokio::test]
+    async fn resolve_job_model_attaches_ready_custom_spec() {
+        let (app, dir) = test_app(vec![], vec![]).await;
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let base = "http://127.0.0.1:11434/v1";
+        let settings = json!({
+            "version": 1,
+            "models": {"cheap": {"model": {"provider": "custom", "id": "m1"}}},
+            "customProvider": {
+                "credentialBindingId": id, "authMode": "keyless", "baseUrl": base,
+                "models": [{"id": "m1"}]
+            }
+        })
+        .to_string();
+        std::fs::write(data.join("settings.json"), settings).unwrap();
+        let binding = json!({
+            "version": 1, "id": id, "baseUrl": base, "authMode": "keyless"
+        })
+        .to_string();
+        let auth = json!({"__learnharness_custom_provider_binding": binding}).to_string();
+        std::fs::write(&app.inner.config.auth_file, auth).unwrap();
+
+        assert!(provider_key_present(&app, "custom"));
+        let spec = match resolve_job_model(&app, "research") {
+            Ok(spec) => spec,
+            Err(_) => panic!("keyless custom job resolves"),
+        };
+        assert_eq!(spec.provider, "custom");
+        let custom = spec.custom_provider.expect("shared attach ran");
+        assert!(custom.keyless);
+        assert_eq!(custom.base_url, base);
+
+        // Break the binding nonce: availability and resolution refuse.
+        let binding = json!({
+            "version": 1, "id": "ffffffffffffffffffffffffffffffff",
+            "baseUrl": base, "authMode": "keyless"
+        })
+        .to_string();
+        let auth = json!({"__learnharness_custom_provider_binding": binding}).to_string();
+        std::fs::write(&app.inner.config.auth_file, auth).unwrap();
+        assert!(!provider_key_present(&app, "custom"));
+        assert!(matches!(
+            resolve_job_model(&app, "research"),
+            Err(JobRefusal::KeyMissing(_))
+        ));
     }
 }

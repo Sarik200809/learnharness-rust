@@ -536,13 +536,37 @@ impl App {
         Ok(())
     }
 
-    /// The Pi model catalog with key presence.
+    /// The Pi model catalog with key presence. The custom provider is
+    /// synced to its current ready state first (TS `piModels()` sync on
+    /// every catalog access, `agent/models.ts:123`): ready → installed,
+    /// otherwise deleted sidecar-side.
     pub async fn models(&self) -> Result<Vec<ModelInfo>, AppError> {
+        self.sync_custom_key_env().await;
+        let custom = crate::turn::custom_provider_spec(self);
         self.inner
             .pi
-            .list_models()
+            .list_models_for(None, custom, true)
             .await
             .map_err(|e| AppError::Pi(e.to_string()))
+    }
+
+    /// Reflect the effective custom key (`CUSTOM_OPENAI_API_KEY`, env-wins
+    /// unless `LH_IGNORE_ENV_KEYS=1`, else the bound file key) into the
+    /// sidecar's environment — the env.set fill-gap mirror TS's
+    /// `persistCustomAuth` performs (`server/custom-provider-auth.ts:36-43`).
+    /// The key value travels only to the long-lived sidecar process env,
+    /// never on the run/catalog params. Best-effort: a dead sidecar fails
+    /// the real call next anyway.
+    pub(crate) async fn sync_custom_key_env(&self) {
+        let key = crate::turn::custom_effective_key(self);
+        let _ = self
+            .inner
+            .pi
+            .set_env(&[(
+                lh_store::auth_keys::CUSTOM_PROVIDER_ENV_VAR.to_string(),
+                key,
+            )])
+            .await;
     }
 
     /// The active theme (built-in or `<data>/themes/<id>.json`) with the

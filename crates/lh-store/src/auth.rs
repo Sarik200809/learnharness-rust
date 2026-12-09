@@ -9,6 +9,8 @@ use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Map, Value};
 
+use lh_core::custom_provider_auth::{parse_custom_auth_binding, CustomAuthBinding};
+
 use crate::atomic::{create_parent, is_truly_absent, write_text_atomic};
 use crate::auth_keys::{
     AUTH_KEY_IDS, CUSTOM_AUTH_BINDING, CUSTOM_PROVIDER_ENV_VAR, PROVIDER_ENV_VARS,
@@ -119,6 +121,96 @@ impl AuthStore {
             })
     }
 
+    /// The strict custom read (TS `readCustomMap`, `src/store/auth.ts:129-134`):
+    /// the strict map, plus validation of just the custom pair — a present
+    /// binding must parse, a present custom key must be a string. Any failure
+    /// is an error (the TS `customAuthState` catch → `readable: false`), never
+    /// a silent empty.
+    fn read_custom_map(&self) -> Result<Map<String, Value>, StoreError> {
+        let map = self.read_strict()?;
+        if let Some(raw) = map.get(CUSTOM_AUTH_BINDING) {
+            let valid = raw
+                .as_str()
+                .is_some_and(|s| parse_custom_auth_binding(s).is_some());
+            if !valid {
+                return Err(StoreError::AuthStorage { kind: None });
+            }
+        }
+        if let Some(key) = map.get(CUSTOM_PROVIDER_ENV_VAR) {
+            if !key.is_string() {
+                return Err(StoreError::AuthStorage { kind: None });
+            }
+        }
+        Ok(map)
+    }
+
+    /// One immutable snapshot of the custom pair (TS `readCustomAuth`,
+    /// `src/store/auth.ts:139-142`): the parsed binding and the file key, as
+    /// captured together. Keyless callers never need the key — but taking
+    /// the snapshot is still one atomic record read.
+    pub fn read_custom_auth(
+        &self,
+    ) -> Result<(Option<CustomAuthBinding>, Option<String>), StoreError> {
+        let map = self.read_custom_map()?;
+        let binding = map
+            .get(CUSTOM_AUTH_BINDING)
+            .and_then(Value::as_str)
+            .and_then(parse_custom_auth_binding);
+        let file_key = map
+            .get(CUSTOM_PROVIDER_ENV_VAR)
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok((binding, file_key))
+    }
+
+    /// Replace just the custom pair in ONE atomic record write (TS
+    /// `writeCustomAuth`, `src/store/auth.ts:144-152`): `None` binding/file
+    /// key deletes its entry. The binding is validated by round-tripping the
+    /// exact string TS would store (`JSON.stringify(binding)`); unrelated
+    /// entries are preserved verbatim. Unlike [`AuthStore::set`], the write
+    /// happens even when nothing changes (TS `writeMap` is unconditional).
+    pub fn write_custom_auth(
+        &self,
+        binding: Option<&CustomAuthBinding>,
+        file_key: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut map = self.read_custom_map()?;
+        let binding_text = match binding {
+            Some(binding) => {
+                let text = serde_json::to_string(binding)
+                    .map_err(|_| StoreError::AuthStorage { kind: None })?;
+                if parse_custom_auth_binding(&text).is_none() {
+                    return Err(StoreError::AuthStorage { kind: None });
+                }
+                Some(text)
+            }
+            None => None,
+        };
+        match file_key {
+            Some(key) => {
+                map.insert(CUSTOM_PROVIDER_ENV_VAR.to_string(), Value::String(key.to_string()));
+            }
+            None => {
+                map.shift_remove(CUSTOM_PROVIDER_ENV_VAR);
+            }
+        }
+        match binding_text {
+            Some(text) => {
+                map.insert(CUSTOM_AUTH_BINDING.to_string(), Value::String(text));
+            }
+            None => {
+                map.shift_remove(CUSTOM_AUTH_BINDING);
+            }
+        }
+        let text = format!("{}\n", to_ts_json(&Value::Object(map)));
+        create_parent(&self.file)
+            .and_then(|()| write_text_atomic(&self.file, &text, Some(0o600), false))
+            .map_err(|e| StoreError::AuthStorage {
+                kind: Some(e.kind()),
+            })
+    }
+
     /// Saved keys whose env var is not already set in the real environment
     /// (environment wins), for passing to a child process. TS: the fill-gap
     /// of `initAuthEnv`.
@@ -152,5 +244,103 @@ impl AuthStore {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lh_core::custom_provider_auth::CUSTOM_AUTH_BINDING as CORE_BINDING_KEY;
+
+    fn test_binding() -> CustomAuthBinding {
+        CustomAuthBinding {
+            version: 1,
+            id: "0123456789abcdef0123456789abcdef".to_string(),
+            base_url: Some("http://127.0.0.1:11434/v1".to_string()),
+            auth_mode: "apiKey".to_string(),
+            file_key_base_url: Some("http://127.0.0.1:11434/v1".to_string()),
+        }
+    }
+
+    // parity: learnharness/src/store/auth.ts:139-152 readCustomAuth/writeCustomAuth
+    #[test]
+    fn custom_pair_round_trips_and_preserves_unrelated_entries() {
+        assert_eq!(CUSTOM_AUTH_BINDING, CORE_BINDING_KEY);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let store = AuthStore::new(&file);
+        store.set("OPENROUTER_API_KEY", Some("or-key".into())).unwrap();
+
+        // Absent pair reads as (None, None).
+        assert_eq!(store.read_custom_auth().unwrap(), (None, None));
+
+        let binding = test_binding();
+        store
+            .write_custom_auth(Some(&binding), Some("custom-secret"))
+            .unwrap();
+        let (read_binding, read_key) = store.read_custom_auth().unwrap();
+        assert_eq!(read_binding, Some(binding.clone()));
+        assert_eq!(read_key.as_deref(), Some("custom-secret"));
+        // Unrelated entry untouched; binding stored as the JSON string TS writes.
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(raw["OPENROUTER_API_KEY"], "or-key");
+        assert_eq!(
+            raw[CUSTOM_AUTH_BINDING],
+            serde_json::to_string(&binding).unwrap()
+        );
+        // The ordinary projection still surfaces both string entries (TS
+        // stringVars keeps the custom key; only the binding is filtered
+        // from env passing below).
+        assert_eq!(store.load().get("OPENROUTER_API_KEY").map(String::as_str), Some("or-key"));
+
+        // Deleting the pair removes both keys, keeps the rest.
+        store.write_custom_auth(None, None).unwrap();
+        assert_eq!(store.read_custom_auth().unwrap(), (None, None));
+        let raw: Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(raw.get(CUSTOM_AUTH_BINDING).is_none());
+        assert!(raw.get(CUSTOM_PROVIDER_ENV_VAR).is_none());
+        assert_eq!(raw["OPENROUTER_API_KEY"], "or-key");
+    }
+
+    // parity: learnharness/src/store/auth.ts:129-134 readCustomMap validation
+    #[test]
+    fn custom_reads_reject_malformed_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let store = AuthStore::new(&file);
+        // Binding present but unparseable.
+        fs::write(
+            &file,
+            format!("{{\n\t\"{CUSTOM_AUTH_BINDING}\": \"not-a-binding\"\n}}\n"),
+        )
+        .unwrap();
+        assert!(store.read_custom_auth().is_err());
+        // Binding present but not a string at all.
+        fs::write(&file, format!("{{\n\t\"{CUSTOM_AUTH_BINDING}\": 7\n}}\n")).unwrap();
+        assert!(store.read_custom_auth().is_err());
+        // Custom key present but not a string.
+        fs::write(
+            &file,
+            format!("{{\n\t\"{CUSTOM_PROVIDER_ENV_VAR}\": 7\n}}\n"),
+        )
+        .unwrap();
+        assert!(store.read_custom_auth().is_err());
+        // Corrupt file entirely.
+        fs::write(&file, "{oops").unwrap();
+        assert!(store.read_custom_auth().is_err());
+    }
+
+    #[test]
+    fn custom_write_validates_the_binding_it_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let store = AuthStore::new(&file);
+        let mut bad = test_binding();
+        bad.id = "short".to_string();
+        assert!(store.write_custom_auth(Some(&bad), Some("k")).is_err());
+        // Nothing was written.
+        assert!(!file.exists());
     }
 }

@@ -395,6 +395,7 @@ pub(crate) fn resolve_model(app: &App, record: Option<&ChatRecord>) -> Result<Mo
             id: "faux".into(),
             thinking_level: None,
             faux: Some(script),
+            custom_provider: None,
         });
     }
     let settings = app.inner.settings.load().unwrap_or_default();
@@ -409,12 +410,26 @@ pub(crate) fn resolve_model(app: &App, record: Option<&ChatRecord>) -> Result<Mo
     let thinking = record
         .and_then(|r| r.thinking_override())
         .or_else(|| slot.and_then(|s| s.thinking_level));
-    Ok(ModelSpec {
+    let mut spec = ModelSpec {
         provider,
         id,
         thinking_level: thinking,
         faux: None,
-    })
+        custom_provider: None,
+    };
+    // Custom slot: attach the ready spec the sidecar syncs before resolving.
+    // A custom slot whose provider is not ready (unusable, binding mismatch,
+    // or no authorized key) refuses here as unconfigured — the admission
+    // refusal TS surfaces for unconfigured slots — rather than sending a
+    // run the sidecar can only fail with a catalog miss.
+    // parity: learnharness/src/server/custom-provider.ts:40-50 sync readiness
+    if spec.provider == "custom" {
+        match custom_provider_spec(app) {
+            Some(custom) => spec.custom_provider = Some(custom),
+            None => return Err(AppError::ModelsNotConfigured),
+        }
+    }
+    Ok(spec)
 }
 
 fn next_model(app: &App, record: &ChatRecord) -> Result<ModelSpec, AppError> {
@@ -425,9 +440,189 @@ fn next_model(app: &App, record: &ChatRecord) -> Result<ModelSpec, AppError> {
             id: "faux".into(),
             thinking_level: None,
             faux: Some(script),
+            custom_provider: None,
         });
     }
     resolve_model(app, Some(record))
+}
+
+// ─── custom provider wiring ───────────────────────────────────────────────
+// TS: `installCustomProviderSource` sync (`server/custom-provider.ts:36-54`)
+// over `customAuthState`/`customKeyAuthorized`
+// (`server/custom-provider-auth.ts:18-33`). The host computes readiness from
+// settings + the auth record + the real environment; the ready spec (without
+// any key value) rides the model pin for the sidecar to sync.
+
+/// Where the effective custom key comes from. TS `CustomAuthState.source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustomKeySource {
+    Env,
+    File,
+    None,
+}
+
+/// TS `CustomAuthState` (`server/custom-provider-auth.ts:9-15`).
+struct CustomAuthState {
+    readable: bool,
+    binding: Option<lh_core::custom_provider_auth::CustomAuthBinding>,
+    key: Option<String>,
+    source: CustomKeySource,
+}
+
+/// The real-environment custom key, honoring the fresh-user switch (TS:
+/// `LH_IGNORE_ENV_KEYS !== "1" && record.realEnv.has(...)` — the live env read
+/// is this process's snapshot: nothing mutates our own env).
+fn custom_env_key() -> Option<String> {
+    if std::env::var_os("LH_IGNORE_ENV_KEYS").is_some_and(|v| v == "1") {
+        return None;
+    }
+    std::env::var(lh_store::auth_keys::CUSTOM_PROVIDER_ENV_VAR).ok()
+}
+
+/// TS `customAuthState(inspectKey, requiredConfig)`
+/// (`server/custom-provider-auth.ts:18-30`): one atomic auth snapshot; the
+/// key is resolved only for an explicit apiKey inspection whose required
+/// config still matches the stored binding, so a keyless/mismatched config
+/// never touches a credential.
+fn custom_auth_state(
+    app: &App,
+    inspect_key: bool,
+    required: Option<&lh_core::settings::CustomProviderSettings>,
+) -> CustomAuthState {
+    let (binding, file_key) = match app.inner.auth.read_custom_auth() {
+        Ok(pair) => pair,
+        Err(_) => {
+            return CustomAuthState {
+                readable: false,
+                binding: None,
+                key: None,
+                source: CustomKeySource::None,
+            }
+        }
+    };
+    let mut state = CustomAuthState {
+        readable: true,
+        binding,
+        key: None,
+        source: CustomKeySource::None,
+    };
+    if !inspect_key
+        || required.is_some_and(|cp| {
+            !lh_core::custom_provider_auth::custom_binding_matches(Some(cp), state.binding.as_ref())
+        })
+    {
+        return state;
+    }
+    let env_key = custom_env_key();
+    state.source = if env_key.is_some() {
+        CustomKeySource::Env
+    } else if file_key.is_some() {
+        CustomKeySource::File
+    } else {
+        CustomKeySource::None
+    };
+    state.key = (env_key.or(file_key))
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty());
+    state
+}
+
+/// TS `customKeyAuthorized` (`server/custom-provider-auth.ts:31-33`): apiKey
+/// mode, readable, binding matches, a key exists, and either it came from
+/// the environment or the file key is bound to this very base URL.
+fn custom_key_authorized(
+    cp: &lh_core::settings::CustomProviderSettings,
+    state: &CustomAuthState,
+) -> bool {
+    cp.auth_mode.as_deref() == Some("apiKey")
+        && state.readable
+        && lh_core::custom_provider_auth::custom_binding_matches(Some(cp), state.binding.as_ref())
+        && state.key.is_some()
+        && (state.source == CustomKeySource::Env
+            || state
+                .binding
+                .as_ref()
+                .and_then(|b| b.file_key_base_url.as_deref())
+                == Some(cp.base_url.as_str()))
+}
+
+/// The ready custom spec, or `None` when the endpoint is not usable/
+/// authorized (TS sync readiness, `custom-provider.ts:46`): usable base URL,
+/// readable auth record, matching binding, and (keyless mode or an
+/// authorized key). A ready-but-empty model list also yields `None` — the
+/// sidecar installs nothing for it (its usable rule), so the outcome is the
+/// same absent provider TS would list.
+pub(crate) fn custom_provider_spec(app: &App) -> Option<CustomProviderSpec> {
+    let settings = app.inner.settings.load().unwrap_or_default();
+    let cp = settings.custom_provider()?;
+    let inspect_key = cp.auth_mode.as_deref() == Some("apiKey");
+    let auth = custom_auth_state(app, inspect_key, Some(&cp));
+    let ready = lh_core::custom_provider_auth::custom_provider_usable(Some(&cp))
+        && auth.readable
+        && lh_core::custom_provider_auth::custom_binding_matches(Some(&cp), auth.binding.as_ref())
+        && (cp.auth_mode.as_deref() == Some("keyless") || custom_key_authorized(&cp, &auth));
+    if !ready || cp.models.is_empty() {
+        return None;
+    }
+    Some(CustomProviderSpec {
+        base_url: cp.base_url.clone(),
+        models: cp
+            .models
+            .iter()
+            .map(|m| CustomModelWire {
+                id: m.id.clone(),
+                image: m.image.then_some(true),
+                reasoning: m.reasoning.then_some(true),
+                context: m.context,
+                max_tokens: m.max_tokens,
+            })
+            .collect(),
+        overrides: cp
+            .overrides
+            .iter()
+            .map(|(id, pin)| {
+                (
+                    id.clone(),
+                    CustomOverrideWire {
+                        reasoning: pin.reasoning,
+                        context: pin.context,
+                        max_tokens: pin.max_tokens,
+                    },
+                )
+            })
+            .collect(),
+        api_key_env: lh_store::auth_keys::CUSTOM_PROVIDER_ENV_VAR.to_string(),
+        keyless: cp.auth_mode.as_deref() == Some("keyless"),
+    })
+}
+
+/// Attach the ready custom spec to a resolved pin whose provider is
+/// `custom` (jobs share this with turns). A not-ready endpoint leaves the
+/// spec absent; the sidecar then deletes its provider and the engine
+/// resolution fails with the catalog-miss error, as in TS.
+pub(crate) fn attach_custom(app: &App, spec: &mut ModelSpec) {
+    if spec.provider == "custom" {
+        spec.custom_provider = custom_provider_spec(app);
+    }
+}
+
+/// The effective custom key for the sidecar's environment (TS fill-gap +
+/// env precedence): the real env key wins unless `LH_IGNORE_ENV_KEYS=1`;
+/// under the switch only the file key counts. Trimmed; empty = absent. The
+/// spec installed sidecar-side is what authorizes use — this value is only
+/// ever read when a ready apiKey spec is installed.
+pub(crate) fn custom_effective_key(app: &App) -> Option<String> {
+    if let Some(env_key) = custom_env_key() {
+        // Env shadows the file even when it trims to nothing (TS `??`).
+        let trimmed = env_key.trim().to_string();
+        return (!trimmed.is_empty()).then_some(trimmed);
+    }
+    match app.inner.auth.read_custom_auth() {
+        Ok((_, file_key)) => file_key
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty()),
+        Err(_) => None,
+    }
 }
 
 // ─── the run ──────────────────────────────────────────────────────────────
@@ -1072,6 +1267,9 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         allow_deferred,
         wake_steer_ids.as_ref(),
     );
+    // Keep the sidecar's custom-key env in step with the effective key (the
+    // spec on the pin authorizes its use; env.set is the fill-gap mirror).
+    app.sync_custom_key_env().await;
     let result = app.inner.pi.run_agent(params, handler.clone()).await;
 
     // ── settlement ──
@@ -1420,5 +1618,142 @@ mod tests {
         let empty: lh_core::settings::Settings =
             serde_json::from_value(json!({"version": 1})).unwrap();
         assert!(prompt_switches_of(&empty).is_empty());
+    }
+
+    // ─── custom provider resolution (ready / not-ready) ───────────────────
+    // parity: learnharness/src/server/custom-provider.ts:40-50 sync readiness,
+    // custom-provider-auth.ts:18-33 authorization. Cases are written to be
+    // independent of the test process's own CUSTOM_OPENAI_API_KEY env: the
+    // ready cases are file-bound or keyless (env can only also-authorize a
+    // matching binding), the not-ready cases fail binding match outright.
+
+    const CUSTOM_BINDING_ID: &str = "0123456789abcdef0123456789abcdef";
+    const CUSTOM_BASE: &str = "http://127.0.0.1:11434/v1";
+
+    fn custom_settings(auth_mode: &str, binding_id: &str, models: Value) -> String {
+        json!({
+            "version": 1,
+            "models": {"strong": {"model": {"provider": "custom", "id": "m1"}}},
+            "customProvider": {
+                "credentialBindingId": binding_id,
+                "authMode": auth_mode,
+                "baseUrl": CUSTOM_BASE,
+                "models": models,
+                "overrides": {"m1": {"context": 32768, "reasoning": true}},
+                "manualModels": ["typed-1"]
+            }
+        })
+        .to_string()
+    }
+
+    fn custom_auth(auth_mode: &str, binding_id: &str, file_key_base_url: Option<&str>, file_key: Option<&str>) -> String {
+        let mut binding = json!({
+            "version": 1, "id": binding_id, "baseUrl": CUSTOM_BASE, "authMode": auth_mode
+        });
+        if let Some(fkbu) = file_key_base_url {
+            binding["fileKeyBaseUrl"] = json!(fkbu);
+        }
+        let mut auth = json!({
+            "__learnharness_custom_provider_binding": binding.to_string()
+        });
+        if let Some(key) = file_key {
+            auth["CUSTOM_OPENAI_API_KEY"] = json!(key);
+        }
+        auth.to_string()
+    }
+
+    async fn app_with_custom_files(settings_json: &str, auth_json: &str) -> (App, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("settings.json"), settings_json).unwrap();
+        let auth_file = dir.path().join("auth.json");
+        std::fs::write(&auth_file, auth_json).unwrap();
+        let config = crate::app::AppConfig {
+            data_dir: data,
+            auth_file,
+            sidecar: lh_pi_client::SidecarConfig::discover(),
+            faux_scripts: None,
+            job_faux_scripts: None,
+            enable_compaction: true,
+        };
+        (App::start(config).await.expect("start"), dir)
+    }
+
+    // parity: custom-provider-auth.ts:31-33 (file source: fileKeyBaseUrl must
+    // equal the configured baseUrl) + custom-provider.ts:46 readiness.
+    #[tokio::test]
+    async fn resolve_model_attaches_ready_custom_spec_file_key() {
+        let settings = custom_settings(
+            "apiKey",
+            CUSTOM_BINDING_ID,
+            json!([{"id": "m1", "image": true, "context": 128000}]),
+        );
+        let auth = custom_auth("apiKey", CUSTOM_BINDING_ID, Some(CUSTOM_BASE), Some("file-key"));
+        let (app, _dir) = app_with_custom_files(&settings, &auth).await;
+        let spec = resolve_model(&app, None).expect("ready custom slot resolves");
+        assert_eq!(spec.provider, "custom");
+        assert_eq!(spec.id, "m1");
+        let custom = spec.custom_provider.clone().expect("spec attached");
+        assert_eq!(custom.base_url, CUSTOM_BASE);
+        assert!(!custom.keyless);
+        assert_eq!(custom.api_key_env, "CUSTOM_OPENAI_API_KEY");
+        assert_eq!(custom.models.len(), 1);
+        assert_eq!(custom.models[0].id, "m1");
+        assert_eq!(custom.models[0].image, Some(true));
+        assert_eq!(custom.models[0].context, Some(128000));
+        let pin = &custom.overrides["m1"];
+        assert_eq!(pin.context, Some(32768));
+        assert_eq!(pin.reasoning, Some(true));
+        // The key value itself never rides the pin.
+        assert!(!serde_json::to_string(&spec).unwrap().contains("file-key"));
+    }
+
+    #[tokio::test]
+    async fn resolve_model_attaches_ready_custom_spec_keyless() {
+        let settings = custom_settings("keyless", CUSTOM_BINDING_ID, json!([{"id": "m1"}]));
+        let auth = custom_auth("keyless", CUSTOM_BINDING_ID, None, None);
+        let (app, _dir) = app_with_custom_files(&settings, &auth).await;
+        let spec = resolve_model(&app, None).expect("ready keyless slot resolves");
+        let custom = spec.custom_provider.expect("spec attached");
+        assert!(custom.keyless);
+    }
+
+    #[tokio::test]
+    async fn resolve_model_refuses_custom_slot_when_not_ready() {
+        let cases: Vec<(String, String, &str)> = vec![
+            // Binding nonce mismatch.
+            (
+                custom_settings("apiKey", CUSTOM_BINDING_ID, json!([{"id": "m1"}])),
+                custom_auth("apiKey", "ffffffffffffffffffffffffffffffff", Some(CUSTOM_BASE), Some("file-key")),
+                "binding id mismatch",
+            ),
+            // No binding record at all.
+            (
+                custom_settings("keyless", CUSTOM_BINDING_ID, json!([{"id": "m1"}])),
+                json!({"OPENROUTER_API_KEY": "or"}).to_string(),
+                "missing binding",
+            ),
+            // Ready config but an empty model list installs no provider.
+            (
+                custom_settings("keyless", CUSTOM_BINDING_ID, json!([])),
+                custom_auth("keyless", CUSTOM_BINDING_ID, None, None),
+                "empty models",
+            ),
+            // Mode in settings disagrees with the binding's mode.
+            (
+                custom_settings("keyless", CUSTOM_BINDING_ID, json!([{"id": "m1"}])),
+                custom_auth("apiKey", CUSTOM_BINDING_ID, Some(CUSTOM_BASE), Some("file-key")),
+                "mode mismatch",
+            ),
+        ];
+        for (settings, auth, label) in cases {
+            let (app, _dir) = app_with_custom_files(&settings, &auth).await;
+            let err = resolve_model(&app, None).expect_err(label);
+            assert!(
+                matches!(err, AppError::ModelsNotConfigured),
+                "{label}: expected ModelsNotConfigured, got {err:?}"
+            );
+        }
     }
 }

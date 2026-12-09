@@ -8,6 +8,8 @@
 //! `serde_json::Value`: they are Pi's types, stored verbatim in chat records,
 //! and must round-trip without loss.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -90,6 +92,85 @@ pub struct ModelSpec {
     /// Only for `provider == "faux"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub faux: Option<FauxScript>,
+    /// Only for `provider == "custom"`: the resolved custom-endpoint spec the
+    /// sidecar syncs into its model collection before resolving the engine
+    /// (TS `installCustomProviderSource` sync, `server/custom-provider.ts:36-54`).
+    /// Carries the key SOURCE decision (`api_key_env`/`keyless`), never the
+    /// key value — the sidecar resolves the key from its own environment,
+    /// which the host keeps in sync (`env.set`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_provider: Option<CustomProviderSpec>,
+}
+
+/// The custom OpenAI-compatible endpoint spec, host → sidecar. Mirrors the
+/// resolved snapshot of TS `buildOpenAiCompatibleProvider`
+/// (`server/custom-provider.ts:91-111`): TS captures the resolved key in the
+/// provider closure; here the key is never carried — `api_key_env` names the
+/// sidecar environment variable the auth resolver reads (always
+/// `CUSTOM_OPENAI_API_KEY`), and `keyless` selects the placeholder key.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomProviderSpec {
+    /// Normalized base URL (TS `normalizeBaseUrl` output).
+    pub base_url: String,
+    #[serde(default)]
+    pub models: Vec<CustomModelWire>,
+    #[serde(default)]
+    pub overrides: BTreeMap<String, CustomOverrideWire>,
+    /// Always `"CUSTOM_OPENAI_API_KEY"` (TS `CUSTOM_PROVIDER.envVar`).
+    pub api_key_env: String,
+    #[serde(default)]
+    pub keyless: bool,
+}
+
+/// One custom model on the wire. TS: `CustomModel` (`core/settings.ts:242-253`)
+/// as mapped by `toPiModel` (`server/custom-provider.ts:65-88`); absent
+/// `image`/`reasoning` read false sidecar-side, absent limits fall back to
+/// the TS defaults (8192/4096) there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomModelWire {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+}
+
+/// One user pin on the wire. TS: `CustomModelOverride`
+/// (`core/settings.ts:260-264`); a present field beats the model's own value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomOverrideWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+}
+
+/// `models.list` params. `custom_provider_synced` distinguishes "sync the
+/// custom provider to exactly this state" (spec present → install, absent →
+/// delete — TS `piModels()` sync on every catalog access) from "leave the
+/// sidecar's custom provider alone" (older callers).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelsListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_provider: Option<CustomProviderSpec>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub custom_provider_synced: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// A tool Pi may call. `parameters` is a JSON Schema object.
@@ -306,6 +387,7 @@ mod tests {
                 id: "faux".into(),
                 thinking_level: None,
                 faux: None,
+                custom_provider: None,
             },
             system_prompt: "s".into(),
             tools: vec![],
@@ -377,6 +459,73 @@ mod tests {
         let bare: ModelInfo =
             serde_json::from_str(r#"{"provider":"x","id":"y","keyPresent":false}"#).unwrap();
         assert_eq!(bare.cost, None);
+    }
+
+    // parity: learnharness/src/server/custom-provider.ts:36-111 — the custom
+    // spec rides the wire without a key value; absent stays absent.
+    #[test]
+    fn custom_provider_spec_wire_shape() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "m1".to_string(),
+            CustomOverrideWire { reasoning: Some(false), context: Some(32768), max_tokens: None },
+        );
+        let spec = CustomProviderSpec {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            models: vec![CustomModelWire {
+                id: "m1".into(),
+                image: Some(true),
+                reasoning: None,
+                context: Some(128000),
+                max_tokens: None,
+            }],
+            overrides,
+            api_key_env: "CUSTOM_OPENAI_API_KEY".into(),
+            keyless: false,
+        };
+        let model = ModelSpec {
+            provider: "custom".into(),
+            id: "m1".into(),
+            thinking_level: None,
+            faux: None,
+            custom_provider: Some(spec.clone()),
+        };
+        let v = serde_json::to_value(&model).unwrap();
+        assert_eq!(v["customProvider"]["baseUrl"], "http://127.0.0.1:11434/v1");
+        assert_eq!(v["customProvider"]["apiKeyEnv"], "CUSTOM_OPENAI_API_KEY");
+        assert_eq!(v["customProvider"]["keyless"], false);
+        assert_eq!(v["customProvider"]["models"][0]["image"], true);
+        assert!(v["customProvider"]["models"][0].get("reasoning").is_none());
+        assert_eq!(v["customProvider"]["models"][0]["context"], 128000);
+        assert!(v["customProvider"]["models"][0].get("maxTokens").is_none());
+        assert_eq!(v["customProvider"]["overrides"]["m1"]["reasoning"], false);
+        assert_eq!(v["customProvider"]["overrides"]["m1"]["context"], 32768);
+        assert!(v["customProvider"]["overrides"]["m1"].get("maxTokens").is_none());
+        // Round-trips, and the key value appears nowhere in the payload.
+        let back: ModelSpec = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(back.custom_provider, Some(spec));
+        assert!(!v.to_string().contains("apiKey\""));
+
+        // Absent custom_provider is omitted entirely (pre-custom payloads).
+        let bare = ModelSpec { custom_provider: None, ..model.clone() };
+        let v = serde_json::to_value(&bare).unwrap();
+        assert!(v.get("customProvider").is_none());
+        let legacy: ModelSpec =
+            serde_json::from_str(r#"{"provider":"custom","id":"m1"}"#).unwrap();
+        assert_eq!(legacy.custom_provider, None);
+
+        // models.list sync flag: omitted when false, present when true.
+        let p = ModelsListParams::default();
+        let v = serde_json::to_value(&p).unwrap();
+        assert!(v.get("customProviderSynced").is_none());
+        assert!(v.get("customProvider").is_none());
+        let p = ModelsListParams { provider: None, custom_provider: None, custom_provider_synced: true };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["customProviderSynced"], true);
+        assert!(v.get("customProvider").is_none());
+        let back: ModelsListParams = serde_json::from_value(v).unwrap();
+        assert!(back.custom_provider_synced);
+        assert_eq!(back.custom_provider, None);
     }
 
     #[test]

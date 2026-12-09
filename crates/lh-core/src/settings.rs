@@ -8,6 +8,8 @@
 //! (`sanitizeUserSettings`) would see it: an invalid known value counts as
 //! absent.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -39,6 +41,80 @@ pub const COMPACTION_THRESHOLD_FLOOR: u64 = 32_000;
 
 /// TS: `FACTORY_SETTINGS.agent.workerRequestConcurrency`.
 pub const DEFAULT_WORKER_REQUEST_CONCURRENCY: u64 = 8;
+
+/// TS: `EXTRACTION_CHUNK_TOKENS_FLOOR` in `src/core/settings.ts:631`.
+pub const EXTRACTION_CHUNK_TOKENS_FLOOR: u64 = 500;
+
+/// TS: `FACTORY_SETTINGS.graph.extractionChunkTokens` (`settings.ts:624`).
+pub const DEFAULT_EXTRACTION_CHUNK_TOKENS: u64 = 4096;
+
+/// TS: `CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW` (`settings.ts:233`).
+pub const CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW: u64 = 8192;
+
+/// TS: `CUSTOM_MODEL_DEFAULT_MAX_TOKENS` (`settings.ts:234`).
+pub const CUSTOM_MODEL_DEFAULT_MAX_TOKENS: u64 = 4096;
+
+/// TS: `CUSTOM_MODEL_PIN_FLOOR` (`settings.ts:237`).
+pub const CUSTOM_MODEL_PIN_FLOOR: u64 = 1;
+
+/// A per-role model/thinking override, field by field. TS:
+/// `RoleModelOverride` in `src/core/settings.ts:66-72`, sanitized by
+/// `sanitizeRoleOverride` (`settings.ts:673-690`): `model` survives only
+/// with both string coordinates, `thinking_level` only when in
+/// [`THINKING_LEVELS`]; an override with neither field drops to `None`.
+/// Each field falls back independently at resolution (`resolveModelSpec`,
+/// `settings-resolution.ts:173-187`), so a thinking-only override is a
+/// real value here — unlike [`ModelSlot`], which requires a model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleModelOverride {
+    /// `(provider, id)` when the override pins a well-formed model.
+    pub model: Option<(String, String)>,
+    /// The thinking-level swap, when declared and valid.
+    pub thinking_level: Option<String>,
+}
+
+/// One custom-endpoint model, as sanitized by `sanitizeCustomProvider`
+/// (`settings.ts:760-778`): `image`/`reasoning` survive only when declared
+/// `true`; token counts only as positive integers. TS: `CustomModel`
+/// (`settings.ts:242-253`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomModel {
+    pub id: String,
+    pub image: bool,
+    pub reasoning: bool,
+    pub context: Option<u64>,
+    pub max_tokens: Option<u64>,
+}
+
+/// A user pin for one custom model (`settings.ts:255-264`, sanitized at
+/// `settings.ts:718-728`): wins over endpoint metadata at resolution; absent
+/// field = no pin. `reasoning` is tri-state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomModelOverride {
+    pub reasoning: Option<bool>,
+    pub context: Option<u64>,
+    pub max_tokens: Option<u64>,
+}
+
+/// The single custom endpoint's stored config (non-secret: base URL + model
+/// ids; the API key lives in the auth store). TS: `CustomProviderSettings`
+/// (`settings.ts:267-285`), read through `sanitizeCustomProvider`
+/// (`settings.ts:752-784`). `base_url` is the normalized form (`""` = not
+/// configured); `auth_mode` is `"keyless"`/`"apiKey"` when declared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CustomProviderSettings {
+    /// Server-owned random authorization nonce (32 lowercase hex).
+    pub credential_binding_id: Option<String>,
+    /// Explicit authentication intent; never inferred from a saved key.
+    pub auth_mode: Option<String>,
+    /// Normalized base URL. Empty = not configured.
+    pub base_url: String,
+    pub models: Vec<CustomModel>,
+    /// User pins keyed by model id.
+    pub overrides: BTreeMap<String, CustomModelOverride>,
+    /// Model ids the user typed by hand.
+    pub manual_models: Vec<String>,
+}
 
 /// The whole settings record. TS: `UserSettings` in `src/core/settings.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,6 +151,51 @@ fn object_entry<'a>(parent: &'a mut Map<String, Value>, key: &str) -> &'a mut Ma
         Value::Object(map) => map,
         _ => unreachable!("the entry was just made an object"),
     }
+}
+
+/// `positiveInt` (`settings.ts:713-715`): an integer `> 0`, or `None`.
+/// Float spellings of integers (`4096.0`) count, as JS `Number.isInteger` does.
+fn positive_int_u64(v: &Value) -> Option<u64> {
+    if let Some(u) = v.as_u64() {
+        return (u > 0).then_some(u);
+    }
+    v.as_f64()
+        .filter(|n| n.is_finite() && n.fract() == 0.0 && *n > 0.0 && *n < 1_844_674_407_370_955_1616.0)
+        .map(|n| n as u64)
+}
+
+/// `parseModelIds` (`settings.ts:287-291`): a string splits on whitespace/
+/// commas; an array keeps its string items. Trimmed, empties dropped,
+/// first occurrence wins.
+fn parse_model_ids(raw: &Value) -> Vec<String> {
+    let is_js_space = |c: char| {
+        matches!(c, '\t'..='\r' | ' ' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+    };
+    let items: Vec<String> = match raw {
+        Value::String(s) => s
+            .split(|c: char| is_js_space(c) || c == ',')
+            .filter_map(|p| {
+                let t = crate::custom_provider_auth::js_trim(p);
+                (!t.is_empty()).then(|| t.to_string())
+            })
+            .collect(),
+        Value::Array(list) => list
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|s| {
+                let t = crate::custom_provider_auth::js_trim(s);
+                (!t.is_empty()).then(|| t.to_string())
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut out: Vec<String> = Vec::new();
+    for id in items {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
 }
 
 impl Settings {
@@ -192,6 +313,227 @@ impl Settings {
                 }
             });
         kept.unwrap_or(DEFAULT_WORKER_REQUEST_CONCURRENCY)
+    }
+
+    /// `graph.enabled`: only a declared JSON boolean counts; absent (or a
+    /// sanitizer-dropped non-boolean) resolves to the factory `true`.
+    /// TS: `sanitizeGraph` (`settings.ts:911-912`, `boolOrDrop`) +
+    /// `resolveSettings` (`settings-resolution.ts:245`, `?? FACTORY`).
+    pub fn graph_enabled(&self) -> bool {
+        self.0
+            .get("graph")
+            .and_then(|g| g.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    /// `graph.extractionChunkTokens`: a finite positive number floors and
+    /// clamps up to [`EXTRACTION_CHUNK_TOKENS_FLOOR`]; anything else
+    /// (absent, `<= 0`, non-finite, non-number) resolves to the factory
+    /// 4096. The disk sanitizer already clamps stored values; the floor
+    /// is re-applied here defensively so a hand-edited record still
+    /// clamps up. TS: `sanitizeGraph` (`settings.ts:915-918`) +
+    /// `resolveSettings` (`settings-resolution.ts:252`).
+    pub fn extraction_chunk_tokens(&self) -> u64 {
+        self.0
+            .get("graph")
+            .and_then(|g| g.get("extractionChunkTokens"))
+            .and_then(Value::as_f64)
+            .filter(|tokens| tokens.is_finite() && *tokens > 0.0)
+            .map(|tokens| (tokens.floor() as u64).max(EXTRACTION_CHUNK_TOKENS_FLOOR))
+            .unwrap_or(DEFAULT_EXTRACTION_CHUNK_TOKENS)
+    }
+
+    /// `agent.models.<role>` for a background role, sanitized the way
+    /// `sanitizeRoleOverride` (`settings.ts:673-690`) sanitizes it and
+    /// gated to [`BACKGROUND_MODEL_ROLES`] like `resolveRoleSpec`
+    /// (`settings-resolution.ts:150-154`): a non-background role, a
+    /// non-object entry, or an entry with neither a well-formed model
+    /// nor a valid thinking level reads as absent (`None`).
+    pub fn role_override(&self, role: &str) -> Option<RoleModelOverride> {
+        if !BACKGROUND_MODEL_ROLES.contains(&role) {
+            return None;
+        }
+        let entry = self
+            .0
+            .get("agent")
+            .and_then(|a| a.get("models"))
+            .and_then(|m| m.get(role))?;
+        let model = entry.get("model").and_then(|m| {
+            Some((
+                m.get("provider")?.as_str()?.to_string(),
+                m.get("id")?.as_str()?.to_string(),
+            ))
+        });
+        let thinking_level = entry
+            .get("thinkingLevel")
+            .and_then(Value::as_str)
+            .filter(|level| THINKING_LEVELS.contains(level))
+            .map(str::to_string);
+        if model.is_none() && thinking_level.is_none() {
+            return None;
+        }
+        Some(RoleModelOverride {
+            model,
+            thinking_level,
+        })
+    }
+
+    /// `customProvider`, sanitized the way `sanitizeCustomProvider`
+    /// (`settings.ts:752-784`) sanitizes it — the disk reader already did,
+    /// and this re-applies the same law so a hand-built record reads the
+    /// same. `None` when the section is absent or not an object.
+    /// TS: `CustomProviderSettings` (`settings.ts:267-285`).
+    pub fn custom_provider(&self) -> Option<CustomProviderSettings> {
+        let raw = self.0.get("customProvider")?.as_object()?;
+        let mut cp = CustomProviderSettings::default();
+        if let Some(id) = raw.get("credentialBindingId").and_then(Value::as_str) {
+            if crate::custom_provider_auth::is_binding_id(id) {
+                cp.credential_binding_id = Some(id.to_string());
+            }
+        }
+        if let Some(mode) = raw.get("authMode").and_then(Value::as_str) {
+            if mode == "keyless" || mode == "apiKey" {
+                cp.auth_mode = Some(mode.to_string());
+            }
+        }
+        if let Some(base) = raw.get("baseUrl").and_then(Value::as_str) {
+            cp.base_url = crate::custom_provider_auth::normalize_base_url(base);
+        }
+        if let Some(models) = raw.get("models").and_then(Value::as_array) {
+            for entry in models {
+                let Some(rec) = entry.as_object() else { continue };
+                let Some(id) = rec.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let id = crate::custom_provider_auth::js_trim(id);
+                if id.is_empty() {
+                    continue;
+                }
+                let model = CustomModel {
+                    id: id.to_string(),
+                    image: rec.get("image").and_then(Value::as_bool) == Some(true),
+                    reasoning: rec.get("reasoning").and_then(Value::as_bool) == Some(true),
+                    context: rec.get("context").and_then(positive_int_u64),
+                    max_tokens: rec.get("maxTokens").and_then(positive_int_u64),
+                };
+                // TS Map semantics: a later duplicate replaces the value at
+                // the first insertion's position.
+                match cp.models.iter_mut().find(|m| m.id == model.id) {
+                    Some(existing) => *existing = model,
+                    None => cp.models.push(model),
+                }
+            }
+        }
+        if let Some(overrides) = raw.get("overrides").and_then(Value::as_object) {
+            for (key, value) in overrides {
+                let id = crate::custom_provider_auth::js_trim(key);
+                if id.is_empty() {
+                    continue;
+                }
+                let Some(pin) = value.as_object().and_then(|pin_raw| {
+                    let pin = CustomModelOverride {
+                        reasoning: pin_raw.get("reasoning").and_then(Value::as_bool),
+                        context: pin_raw.get("context").and_then(positive_int_u64),
+                        max_tokens: pin_raw.get("maxTokens").and_then(positive_int_u64),
+                    };
+                    (pin.reasoning.is_some() || pin.context.is_some() || pin.max_tokens.is_some())
+                        .then_some(pin)
+                }) else {
+                    continue;
+                };
+                cp.overrides.insert(id.to_string(), pin);
+            }
+        }
+        if let Some(manual) = raw.get("manualModels") {
+            cp.manual_models = parse_model_ids(manual);
+        }
+        Some(cp)
+    }
+
+    /// Write the `customProvider` section the way the TS sanitizer emits it
+    /// (`settings.ts:752-784` key order: credentialBindingId, authMode,
+    /// baseUrl, models, overrides, manualModels); `None` removes the section
+    /// (TS commit with no config, `custom-provider-http.ts:74`). Invalid
+    /// coordinates (bad binding id/mode, unnormalizable URL) drop exactly as
+    /// the sanitizer drops them; the store sanitizes again on save.
+    pub fn set_custom_provider(&mut self, cp: Option<&CustomProviderSettings>) {
+        let Some(cp) = cp else {
+            self.0.shift_remove("customProvider");
+            return;
+        };
+        let mut section = Map::new();
+        if let Some(id) = cp
+            .credential_binding_id
+            .as_deref()
+            .filter(|id| crate::custom_provider_auth::is_binding_id(id))
+        {
+            section.insert("credentialBindingId".into(), Value::from(id));
+        }
+        if let Some(mode) = cp
+            .auth_mode
+            .as_deref()
+            .filter(|m| *m == "keyless" || *m == "apiKey")
+        {
+            section.insert("authMode".into(), Value::from(mode));
+        }
+        let base = crate::custom_provider_auth::normalize_base_url(&cp.base_url);
+        if !base.is_empty() {
+            section.insert("baseUrl".into(), Value::from(base));
+        }
+        let models: Vec<Value> = cp
+            .models
+            .iter()
+            .map(|m| {
+                let mut model = Map::new();
+                model.insert("id".into(), Value::from(m.id.clone()));
+                if m.image {
+                    model.insert("image".into(), Value::Bool(true));
+                }
+                if m.reasoning {
+                    model.insert("reasoning".into(), Value::Bool(true));
+                }
+                if let Some(context) = m.context {
+                    model.insert("context".into(), Value::from(context));
+                }
+                if let Some(max_tokens) = m.max_tokens {
+                    model.insert("maxTokens".into(), Value::from(max_tokens));
+                }
+                Value::Object(model)
+            })
+            .collect();
+        section.insert("models".into(), Value::Array(models));
+        if !cp.overrides.is_empty() {
+            let mut overrides = Map::new();
+            for (id, pin) in &cp.overrides {
+                let mut out = Map::new();
+                if let Some(context) = pin.context {
+                    out.insert("context".into(), Value::from(context.max(CUSTOM_MODEL_PIN_FLOOR)));
+                }
+                if let Some(max_tokens) = pin.max_tokens {
+                    out.insert(
+                        "maxTokens".into(),
+                        Value::from(max_tokens.max(CUSTOM_MODEL_PIN_FLOOR)),
+                    );
+                }
+                if let Some(reasoning) = pin.reasoning {
+                    out.insert("reasoning".into(), Value::Bool(reasoning));
+                }
+                if !out.is_empty() {
+                    overrides.insert(id.clone(), Value::Object(out));
+                }
+            }
+            if !overrides.is_empty() {
+                section.insert("overrides".into(), Value::Object(overrides));
+            }
+        }
+        if !cp.manual_models.is_empty() {
+            section.insert(
+                "manualModels".into(),
+                Value::Array(cp.manual_models.iter().cloned().map(Value::from).collect()),
+            );
+        }
+        self.0.insert("customProvider".into(), Value::Object(section));
     }
 
     pub fn compaction_threshold(&self) -> u64 {
@@ -341,6 +683,205 @@ mod tests {
         assert!(!r(json!(1)));
         assert!(!settings(json!({})).compaction_include_reasoning());
         assert!(!settings(json!({"compaction": {}})).compaction_include_reasoning());
+    }
+
+    // parity: learnharness/src/core/settings.ts:911-912 sanitizeGraph,
+    // settings-resolution.ts:245 — spec 04 §2.3
+    #[test]
+    fn graph_enabled_is_declared_bool_or_factory_true() {
+        let g = |v: Value| settings(json!({"graph": {"enabled": v}})).graph_enabled();
+        assert!(g(json!(true)));
+        assert!(!g(json!(false)));
+        // Non-booleans drop in the sanitizer, so the factory true resumes.
+        assert!(g(json!("false")));
+        assert!(g(json!(0)));
+        assert!(g(json!(null)));
+        assert!(settings(json!({})).graph_enabled());
+        assert!(settings(json!({"graph": {}})).graph_enabled());
+        assert!(settings(json!({"graph": 7})).graph_enabled());
+    }
+
+    // parity: learnharness/src/core/settings.ts:915-918 sanitizeGraph,
+    // settings-resolution.ts:252 — spec 04 §2.3
+    #[test]
+    fn extraction_chunk_tokens_floors_clamps_and_defaults() {
+        let t = |v: Value| {
+            settings(json!({"graph": {"extractionChunkTokens": v}})).extraction_chunk_tokens()
+        };
+        assert_eq!(t(json!(6000)), 6000);
+        assert_eq!(t(json!(4096.9)), 4096);
+        assert_eq!(t(json!(500.9)), 500);
+        // Below the floor clamps UP (defensive re-application of the
+        // sanitizer's clamp), never rejected on the read path.
+        assert_eq!(t(json!(499)), 500);
+        assert_eq!(t(json!(499.9)), 500);
+        assert_eq!(t(json!(1)), 500);
+        // <= 0 / non-number resolve to the factory 4096, NOT the floor.
+        assert_eq!(t(json!(0)), 4096);
+        assert_eq!(t(json!(-5)), 4096);
+        assert_eq!(t(json!("8192")), 4096);
+        assert_eq!(t(json!(null)), 4096);
+        assert_eq!(t(json!(true)), 4096);
+        assert_eq!(settings(json!({})).extraction_chunk_tokens(), 4096);
+        assert_eq!(
+            settings(json!({"graph": {}})).extraction_chunk_tokens(),
+            4096
+        );
+    }
+
+    // parity: learnharness/src/core/settings.ts:673-690 sanitizeRoleOverride,
+    // settings-resolution.ts:150-154 resolveRoleSpec — spec 04 §2.3/§2.5
+    #[test]
+    fn role_override_mirrors_sanitizer_and_background_gate() {
+        let s = settings(json!({"agent": {"models": {
+            "extractor": {"model": {"provider": "openrouter", "id": "a/b"}, "thinkingLevel": "low"},
+            "auditor": {"thinkingLevel": "high"},
+            "researcher": {"model": {"provider": "p"}},
+            "sideQuestion": {"model": {"provider": "p", "id": "m"}, "thinkingLevel": "huge"},
+            "teacher": {"model": {"provider": "p", "id": "m"}}
+        }}}));
+        assert_eq!(
+            s.role_override("extractor"),
+            Some(RoleModelOverride {
+                model: Some(("openrouter".into(), "a/b".into())),
+                thinking_level: Some("low".into()),
+            })
+        );
+        // Thinking-only override is real (each field falls back alone).
+        assert_eq!(
+            s.role_override("auditor"),
+            Some(RoleModelOverride {
+                model: None,
+                thinking_level: Some("high".into()),
+            })
+        );
+        // Model without both coordinates + no valid level -> absent.
+        assert_eq!(s.role_override("researcher"), None);
+        // Invalid thinking level drops, well-formed model survives.
+        assert_eq!(
+            s.role_override("sideQuestion"),
+            Some(RoleModelOverride {
+                model: Some(("p".into(), "m".into())),
+                thinking_level: None,
+            })
+        );
+        // Non-background roles have no override slot at all.
+        assert_eq!(s.role_override("teacher"), None);
+        assert_eq!(s.role_override("nope"), None);
+        assert_eq!(settings(json!({})).role_override("extractor"), None);
+    }
+
+    // parity: learnharness/src/core/settings.ts:752-784 sanitizeCustomProvider
+    #[test]
+    fn custom_provider_accessor_sanitizes_like_ts() {
+        let s = settings(json!({"version": 1, "customProvider": {
+            "credentialBindingId": "0123456789abcdef0123456789abcdef",
+            "authMode": "apiKey",
+            "baseUrl": " http://127.0.0.1:11434/v1/ ",
+            "models": [
+                {"id": " m1 ", "image": true, "reasoning": true, "context": 128000, "maxTokens": 4096},
+                {"id": "m1", "context": 64000},
+                {"id": "m2", "image": false, "reasoning": "yes", "context": -1, "maxTokens": 1.5},
+                {"id": "  "},
+                {"noId": true},
+                "bare",
+                {"id": "m3", "maxTokens": 8192.0}
+            ],
+            "overrides": {
+                "m1": {"context": 32768, "reasoning": false},
+                " m2 ": {"maxTokens": 1024},
+                "empty": {"context": 0},
+                "junk": "x"
+            },
+            "manualModels": "typed-1, typed-2  typed-1"
+        }}));
+        let cp = s.custom_provider().expect("section present");
+        assert_eq!(
+            cp.credential_binding_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(cp.auth_mode.as_deref(), Some("apiKey"));
+        assert_eq!(cp.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(
+            cp.models,
+            vec![
+                // Later duplicate replaces the value (TS Map), keeps position.
+                CustomModel { id: "m1".into(), image: false, reasoning: false, context: Some(64000), max_tokens: None },
+                CustomModel { id: "m2".into(), image: false, reasoning: false, context: None, max_tokens: None },
+                CustomModel { id: "m3".into(), image: false, reasoning: false, context: None, max_tokens: Some(8192) },
+            ]
+        );
+        assert_eq!(
+            cp.overrides.get("m1"),
+            Some(&CustomModelOverride { reasoning: Some(false), context: Some(32768), max_tokens: None })
+        );
+        assert_eq!(
+            cp.overrides.get("m2"),
+            Some(&CustomModelOverride { reasoning: None, context: None, max_tokens: Some(1024) })
+        );
+        assert!(!cp.overrides.contains_key("empty"));
+        assert!(!cp.overrides.contains_key("junk"));
+        assert_eq!(cp.manual_models, ["typed-1", "typed-2"]);
+    }
+
+    #[test]
+    fn custom_provider_accessor_drops_invalid_coordinates() {
+        let s = settings(json!({"customProvider": {
+            "credentialBindingId": "not-hex", "authMode": "oauth",
+            "baseUrl": "ftp://x.test", "models": "nope", "manualModels": [1, " a ", "a", ""]
+        }}));
+        let cp = s.custom_provider().expect("object section reads as Some");
+        assert_eq!(cp.credential_binding_id, None);
+        assert_eq!(cp.auth_mode, None);
+        assert_eq!(cp.base_url, "");
+        assert!(cp.models.is_empty());
+        assert_eq!(cp.manual_models, ["a"]);
+        // Absent / non-object sections read as absent.
+        assert_eq!(settings(json!({})).custom_provider(), None);
+        assert_eq!(settings(json!({"customProvider": [1]})).custom_provider(), None);
+        assert_eq!(settings(json!({"customProvider": "x"})).custom_provider(), None);
+    }
+
+    // parity: learnharness/src/core/settings.ts:752-784 (emission order/shape)
+    #[test]
+    fn custom_provider_setter_emits_sanitizer_shape_and_removes() {
+        let mut s = Settings::default();
+        let mut cp = CustomProviderSettings {
+            credential_binding_id: Some("0123456789abcdef0123456789abcdef".into()),
+            auth_mode: Some("keyless".into()),
+            base_url: "http://127.0.0.1:11434/v1/".into(),
+            models: vec![CustomModel {
+                id: "m1".into(),
+                image: true,
+                reasoning: false,
+                context: Some(8192),
+                max_tokens: None,
+            }],
+            overrides: BTreeMap::from([(
+                "m1".to_string(),
+                CustomModelOverride { reasoning: Some(true), context: None, max_tokens: Some(2048) },
+            )]),
+            manual_models: vec!["typed".into()],
+        };
+        s.set_custom_provider(Some(&cp));
+        assert_eq!(
+            s.0["customProvider"],
+            json!({
+                "credentialBindingId": "0123456789abcdef0123456789abcdef",
+                "authMode": "keyless",
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "models": [{"id": "m1", "image": true, "context": 8192}],
+                "overrides": {"m1": {"maxTokens": 2048, "reasoning": true}},
+                "manualModels": ["typed"]
+            })
+        );
+        // Round-trip through the accessor (setter normalized the URL).
+        cp.base_url = "http://127.0.0.1:11434/v1".into();
+        assert_eq!(s.custom_provider(), Some(cp));
+        // None removes the section entirely.
+        s.set_custom_provider(None);
+        assert!(s.0.get("customProvider").is_none());
+        assert_eq!(s.custom_provider(), None);
     }
 
     // parity: learnharness/src/core/settings.ts:911-922

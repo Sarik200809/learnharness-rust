@@ -46,6 +46,7 @@ fn faux(steps: Vec<Vec<Value>>) -> ModelSpec {
         id: "faux".into(),
         thinking_level: None,
         faux: Some(FauxScript { steps: steps.into_iter().map(|content| FauxStep { content, ..Default::default() }).collect() }),
+        custom_provider: None,
     }
 }
 

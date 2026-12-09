@@ -17,12 +17,14 @@ import { createInterface } from "node:readline";
 import { Agent } from "@earendil-works/pi-agent-core";
 import {
 	createModels,
+	createProvider,
 	createFauxCore,
 	fauxAssistantMessage,
 	getSupportedThinkingLevels,
 	clampThinkingLevel,
 	PI_AI_VERSION,
 } from "@earendil-works/pi-ai";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { healEncodedArguments } from "./heal.mjs";
 import { WorkerAdmissionPool, wrapStreamFn } from "./admission.mjs";
@@ -56,6 +58,91 @@ function piModels() {
 	return models;
 }
 
+// ─── custom OpenAI-compatible provider ────────────────────────────────────
+// The host resolves the custom endpoint's readiness (settings + credential
+// binding, TS server/custom-provider.ts sync) and sends the resulting spec;
+// this side only installs it into pi-ai's collection. The key VALUE never
+// crosses the wire: the auth resolver reads the sidecar's own environment
+// (kept in sync by the host's env.set), mirroring TS's captured-key closure
+// at request time. Keyless specs always resolve the placeholder — a stray
+// env key is never consulted for them (TS customAuthState early return).
+
+const CUSTOM_PROVIDER_ID = "custom";
+const CUSTOM_PROVIDER_LABEL = "Custom endpoint";
+const KEYLESS_PLACEHOLDER = "not-needed";
+// TS CUSTOM_MODEL_DEFAULT_CONTEXT_WINDOW / _MAX_TOKENS (core/settings.ts:233-234).
+const CUSTOM_DEFAULT_CONTEXT_WINDOW = 8192;
+const CUSTOM_DEFAULT_MAX_TOKENS = 4096;
+
+let customFingerprint = null;
+
+/** Map one wire model to a pi-ai entry (TS toPiModel, custom-provider.ts:65-88):
+ *  pin wins, then the model's own metadata, then the compiled defaults. */
+function toPiCustomModel(model, baseUrl, overrides) {
+	const pin = overrides?.[model.id];
+	return {
+		id: model.id,
+		name: model.id,
+		api: "openai-completions",
+		provider: CUSTOM_PROVIDER_ID,
+		baseUrl,
+		reasoning: pin?.reasoning ?? Boolean(model.reasoning),
+		input: model.image ? ["text", "image"] : ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: pin?.context ?? model.context ?? CUSTOM_DEFAULT_CONTEXT_WINDOW,
+		maxTokens: pin?.maxTokens ?? model.maxTokens ?? CUSTOM_DEFAULT_MAX_TOKENS,
+		type: "chat",
+	};
+}
+
+/** Sync the `custom` provider to `spec` (null → absent). Usable = a base URL
+ *  and at least one model (host-side readiness already applied the TS rules).
+ *  Fingerprinted like TS (custom-provider.ts:47-48): an unchanged spec is
+ *  not rebuilt. Never throws into the caller for the delete path. */
+function ensureCustomProvider(spec) {
+	const usable =
+		!!spec &&
+		typeof spec.baseUrl === "string" &&
+		spec.baseUrl.length > 0 &&
+		Array.isArray(spec.models) &&
+		spec.models.length > 0;
+	const m = piModels();
+	if (!usable) {
+		if (customFingerprint !== null || m.getProvider?.(CUSTOM_PROVIDER_ID)) {
+			m.deleteProvider(CUSTOM_PROVIDER_ID);
+		}
+		customFingerprint = null;
+		return;
+	}
+	const fingerprint = JSON.stringify(spec);
+	if (fingerprint === customFingerprint) return;
+	const apiKeyEnv = spec.apiKeyEnv || "CUSTOM_OPENAI_API_KEY";
+	const keyless = !!spec.keyless;
+	m.setProvider(
+		createProvider({
+			id: CUSTOM_PROVIDER_ID,
+			name: CUSTOM_PROVIDER_LABEL,
+			baseUrl: spec.baseUrl,
+			auth: {
+				apiKey: {
+					name: `${CUSTOM_PROVIDER_LABEL} API key`,
+					resolve: async () => {
+						if (keyless) return { auth: { apiKey: KEYLESS_PLACEHOLDER }, source: "keyless" };
+						const key = process.env[apiKeyEnv];
+						return {
+							auth: { apiKey: key || KEYLESS_PLACEHOLDER },
+							source: key ? apiKeyEnv : "keyless",
+						};
+					},
+				},
+			},
+			models: spec.models.map((model) => toPiCustomModel(model, spec.baseUrl, spec.overrides ?? {})),
+			api: openAICompletionsApi(),
+		}),
+	);
+	customFingerprint = fingerprint;
+}
+
 /** A scripted fake provider for tests. Steps are plain JSON content blocks. */
 function fauxEngine(spec) {
 	const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });
@@ -72,8 +159,12 @@ function fauxEngine(spec) {
 function resolveEngine(spec) {
 	if (spec.provider === "faux") return fauxEngine(spec.faux ?? {});
 	const m = piModels();
-	const model = m.getModel(spec.provider, spec.id);
-	if (!model) throw new Error(`${spec.provider} catalog has no model ${spec.id}`);
+	const registered = m.getModel(spec.provider, spec.id);
+	if (!registered) throw new Error(`${spec.provider} catalog has no model ${spec.id}`);
+	// TS piEngineForSpec (agent/models.ts:223-226): custom endpoint owners
+	// authorize image attempts independently of discovery metadata — the
+	// registered catalog entry keeps its own `input` for models.list.
+	const model = spec.provider === CUSTOM_PROVIDER_ID ? { ...registered, input: ["text", "image"] } : registered;
 	const supported = getSupportedThinkingLevels(model);
 	const level = spec.thinkingLevel
 		? clampThinkingLevel(model, spec.thinkingLevel)
@@ -106,6 +197,11 @@ async function agentRun(p) {
 	// Re-limit the shared pool for this run; an invalid limit throws and
 	// surfaces as the run error (TS configureWorkerRequestAdmission).
 	if (p.workerConcurrency != null) workerPool.setLimit(p.workerConcurrency);
+	// Sync the custom provider BEFORE resolving the engine (TS piModels()
+	// sync inside piEngineForSpec): the spec rides the model pin, and a
+	// top-level customProvider is accepted for symmetry with models.list.
+	if (p.model?.customProvider !== undefined) ensureCustomProvider(p.model.customProvider);
+	else if (p.customProvider !== undefined) ensureCustomProvider(p.customProvider);
 	const runAbort = new AbortController();
 	const engine = resolveEngine(p.model);
 	const admitted =
@@ -194,7 +290,11 @@ const methods = {
 		}
 		return { ok: true };
 	},
-	async "models.list"({ provider } = {}) {
+	async "models.list"(params = {}) {
+		// Explicit sync (host marks it): install the ready spec or delete the
+		// provider — TS syncs on every piModels() access (models.ts:123).
+		if (params.customProviderSynced) ensureCustomProvider(params.customProvider ?? null);
+		const { provider } = params;
 		const m = piModels();
 		const list = m.getModels(provider);
 		const auth = new Map();
