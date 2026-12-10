@@ -283,6 +283,32 @@ settings bodies are bare settings/null; sources POST has no emit finally.
 Next wave: Batch C headless (plan-DAG layout port) + subscription-cycle
 design agent + STT3/GPUI-capture textual wiring assessment.
 
+**Batch C wave (10 Dec 2026, resumed session `ses_da2a91b09…` audit):**
+H3/H5 committed `cbc9ee2` + pushed fork `loop`/`main` after clean-worktree
+verify (prior session died mid-verify on ENOSPC — disk was 100%; freed
+regenerable `lh-build`/`lh-verify-h3h5` targets). Owner corrections this
+session: **max 3–4 subagents** (RAM — prior 6-agent waves OOM'd the box);
+cargo jobs capped at 2 per agent; **math features are NOT Codespace-gated**
+(owner, 10 Dec — supersedes the "math spike stays Codespace-gated" line
+above; the 09 Dec math-spike agent in fact ran locally and got KaTeX ref
+147 ok / 6 intentional-invalid before stopping, scratch lost with `/tmp`).
+Wave: C1 math spike completion (RaTeX harness in scratch → `spec/spikes/math.md`),
+C3 plan-DAG layout port into `lh-core` (09 Dec findings: oracle `dagre-d3-es@7.0.14`
+≡ `dagre@0.8.5` bit-exact on fixtures; Rust `dagre 0.1.2` `tie_keep_first=true`
+is the candidate; `curveBasis` port included), subscription-cycle design doc
+(read-only). lh-app local build feasibility to be checked at C2 integration
+time with jobs=2 (16-core box now, not the assumed 2-core laptop).
+
+**C1 math spike done (10 Dec 2026):** RaTeX 0.1.16 integrate-as-is verdict
+(`spec/spikes/math.md`): 149/149 valid corpus cases render (0 gaps), 0
+security-bearing invalid renders (`\includegraphics`/`\input`/`\write18`
+parse-rejected; `\href` label-only; no `<a`/`href=`/`<image>`/`<script>` in
+163 SVGs — structural: `DisplayItem` has no link/image variant), heights
+exact (2×2 matrix 2.40em = KaTeX strut; 3×3 Δ0.018em), median 7.3µs vs 2ms
+gate. Deviations D90–D92. Next: C2 integration (thin `lh-ui-math` wrapper:
+literal fallback + 300em clamp per D91; `InlineElement` baseline alignment
+spike item 1.2 + `ratex-gpui 0.4.2` evaluation still open).
+
 Demo/visual design (09 Dec 2026): V1 lh-media svg+annotation (resvg, headless) →
 V2 lh-browser thin CDP client (system Chrome only per spec 07 Option A; new
 unavailable wording + deviation since no Electron helper exists in Rust;
