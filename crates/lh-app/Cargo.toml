@@ -20,6 +20,12 @@ ratex-render.workspace = true
 ratex-types.workspace = true
 image.workspace = true
 gpui-kit = "0.12"
+# STT3a dictation capture (spec/spikes/stt3-assessment.md §3): lh-app only
+# (capture is a platform concern; lh-core/lh-server stay audio-free).
+cpal.workspace = true
+# Needed to build the recording-time batch config snapshot Value for
+# lh_server::App::transcribe_batch (already a root workspace pin).
+serde_json.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

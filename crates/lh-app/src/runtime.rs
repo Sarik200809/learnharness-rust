@@ -9,12 +9,15 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 
 use lh_core::question::QuestionAnswer;
+use lh_core::settings::Settings;
 use lh_server::{
     App, AppConfig, AppError, AppEvent, Appearance, ChatSummary, ModelInfo, SessionView,
     SettingsSummary,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+use crate::dictation::RecordingSnapshot;
 
 /// Events delivered from the Tokio backend into GPUI.
 #[derive(Debug, Clone)]
@@ -45,6 +48,12 @@ pub enum UiEvent {
     },
     /// Saving settings failed.
     SettingsError(String),
+    /// A batch dictation transcription settled (STT3a). The generation is
+    /// the recorder run's; stale generations are discarded by the executor.
+    DictationSettled {
+        generation: u64,
+        result: Result<String, String>,
+    },
 }
 
 /// Thread-safe handle to the background Tokio runtime and in-process [`App`].
@@ -181,6 +190,63 @@ impl BackendBridge {
         self.current_app()
             .map(|a| a.settings_summary())
             .unwrap_or_default()
+    }
+
+    /// Fresh recording-time dictation snapshot (STT3a): resolved engine +
+    /// language/custom/Groq fields + key presence, read at record-start
+    /// exactly like the oracle's `confirmRecordingConfig`
+    /// (`components/dictation-preference.ts:108-113`). There is no
+    /// `App::dictation_settings()` getter (read-only backend for STT3a),
+    /// so the fields are derived from the sanitized record via
+    /// `Settings::dictation()` — a first-boot absent record reads as the
+    /// factory defaults. `None` while the backend is still starting.
+    pub fn dictation_snapshot(&self) -> Option<RecordingSnapshot> {
+        let app = self.current_app()?;
+        let engine = app.dictation_engine();
+        let summary = app.settings_summary();
+        let dictation = match app.settings_record().and_then(|v| v.as_object().cloned()) {
+            Some(map) => Settings(map).dictation(),
+            None => Settings::default().dictation(),
+        };
+        let deepgram_key_present = summary.keys_present.iter().any(|k| k == "DEEPGRAM_API_KEY");
+        Some(RecordingSnapshot {
+            engine,
+            language: dictation.language,
+            custom_base_url: dictation.custom_base_url,
+            custom_model: dictation.custom_model,
+            groq_model: dictation.groq_model,
+            deepgram_key_present,
+            keys_present: summary.keys_present,
+        })
+    }
+
+    /// Batch-transcribe one recording asynchronously (STT3a stop path):
+    /// `App::transcribe_batch` on the Tokio runtime, settle reported as
+    /// [`UiEvent::DictationSettled`] with the TS-exact error message.
+    /// The in-process call is not abortable; a cancel during transcription
+    /// discards the result generation-side instead (executor law).
+    pub fn transcribe_batch(
+        &self,
+        generation: u64,
+        engine_id: String,
+        config: serde_json::Value,
+        pcm: Vec<u8>,
+    ) {
+        let tx = self.tx.clone();
+        let Some(app) = self.current_app() else {
+            let _ = tx.send(UiEvent::DictationSettled {
+                generation,
+                result: Err("Backend is still starting…".into()),
+            });
+            return;
+        };
+        self.handle.spawn(async move {
+            let result = app
+                .transcribe_batch(&engine_id, &config, pcm)
+                .await
+                .map_err(|e| e.message().to_string());
+            let _ = tx.send(UiEvent::DictationSettled { generation, result });
+        });
     }
 
     /// Create a new session and launch its opening turn asynchronously.

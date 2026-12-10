@@ -7,6 +7,7 @@
 mod app_view;
 mod assets;
 mod composer;
+mod dictation;
 mod format;
 mod home;
 mod math_plugin;

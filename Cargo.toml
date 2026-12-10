@@ -57,6 +57,7 @@ ratex-render = { version = "=0.1.16", features = ["embed-fonts"] }
 # Exact facade pin: 0.12.3 breaks the outlined-svg + draw-list feature combo
 # (C4 spike gate). Subcrates resolve per lockfile (0.12.2 graph, tests green).
 merman = { version = "=0.12.0", default-features = false, features = ["all-diagrams", "svg", "layout-dagre", "layout-cytoscape", "math", "outlined-svg", "draw-list", "native-fonts", "bundled-fonts"] }
+cpal = "0.18.2"
 tower = { version = "0.5", features = ["util"] }
 subtle = "2"
 

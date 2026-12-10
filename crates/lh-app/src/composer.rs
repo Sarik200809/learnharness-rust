@@ -382,8 +382,29 @@ pub fn render_dock_shell_and_stats(
                             .child(summary),
                     )
                 })
-                // Middle slot: Dictate bar (inert)
-                .child(
+                // Middle slot: Dictate bar (STT3a batch toggle; error label
+                // swaps in when idle with a failure, Stop while recording,
+                // oracle DictationBar dictation.tsx:355-369 — meter is STT3c)
+                .child({
+                    let phase = app.dictation.phase();
+                    let error = app.dictation.error().map(str::to_string);
+                    let (label, active) = match phase {
+                        lh_core::dictation::RecorderPhase::Stopping => {
+                            ("Stopping…".to_string(), true)
+                        }
+                        lh_core::dictation::RecorderPhase::Connecting
+                        | lh_core::dictation::RecorderPhase::Recording => {
+                            ("Stop".to_string(), true)
+                        }
+                        lh_core::dictation::RecorderPhase::Idle => {
+                            (error.clone().unwrap_or_else(|| "Dictate".into()), false)
+                        }
+                    };
+                    let tooltip = if active {
+                        "Stop dictation".to_string()
+                    } else {
+                        error.clone().unwrap_or_else(|| "Dictate".into())
+                    };
                     h_flex()
                         .id("stats-dictate-bar")
                         .flex_1()
@@ -394,15 +415,28 @@ pub fn render_dock_shell_and_stats(
                         .gap_1p5()
                         .rounded(px(6.0))
                         .border_1()
-                        .border_color(lh.border.opacity(0.5))
-                        .bg(lh.surface.opacity(0.5))
-                        .text_color(muted)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg.opacity(0.6)).text_color(fg))
-                        .tooltip(|window, cx| Tooltip::new("Not ported yet").build(window, cx))
+                        .when(active, |el| {
+                            el.border_color(lh.lh_error.opacity(0.5))
+                                .text_color(lh.lh_error)
+                                .when(phase == lh_core::dictation::RecorderPhase::Stopping, |el| {
+                                    el.opacity(0.6)
+                                })
+                        })
+                        .when(!active, |el| {
+                            el.border_color(lh.border.opacity(0.5))
+                                .bg(lh.surface.opacity(0.5))
+                                .text_color(muted)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg.opacity(0.6)).text_color(fg))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_dictation(window, cx);
+                        }))
+                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                         .child(Icon::new(LucideIcon::Mic).size(px(13.0)))
-                        .child("Dictate"),
-                )
+                        .child(label)
+                        .into_any_element()
+                })
                 // Right slot: model pill + thinking pill
                 .child(
                     h_flex()

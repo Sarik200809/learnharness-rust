@@ -398,6 +398,17 @@ deps; subcrates ride lockfile at 0.12.2 — decision in root Cargo.toml).
 Unverified: visual run (block scroll under MaxContent measurement,
 baseline appearance 12–24px, wide-formula first-paint raster).
 
+**STT3a done (10 Dec 2026):** GPUI dictation capture core in lh-app —
+`AudioCapture`/`FrameSink` seam with `ScriptedCapture` tests through the
+production `CapturePipeline` (downmix → streaming linear resample → 2048
+frames → `PcmAccumulator`), cpal 0.18.2 (hoisted; local ALSA 1.2.16 links,
+CI `libasound2-dev` still to confirm), batch transcribe via bridge-derived
+recording-time snapshot (no lh-server edit), end-append insert, oracle
+toggle/cancel lifecycle by generation. Deepgram refused pre-mic honestly
+(D98; streaming is STT3b), cancel discards generation-side (D99). Five
+stale spec 06 spots corrected in-change. 33 lh-app tests pass (orchestrator
+re-verifying); no real device opened in tests.
+
 Demo/visual design (09 Dec 2026): V1 lh-media svg+annotation (resvg, headless) →
 V2 lh-browser thin CDP client (system Chrome only per spec 07 Option A; new
 unavailable wording + deviation since no Electron helper exists in Rust;

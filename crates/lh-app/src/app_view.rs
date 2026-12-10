@@ -14,6 +14,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use lh_server::{AppConfig, AppEvent, ChatSummary, ModelInfo, SessionView, SettingsSummary};
 
 use crate::composer::render_session_dock_overlay;
+use crate::dictation::DictationExecutor;
 use crate::home::{render_home_screen, render_new_session_screen};
 use crate::question_card::QuestionDraft;
 use crate::runtime::{BackendBridge, UiEvent};
@@ -80,6 +81,10 @@ pub struct LearnHarnessApp {
     pub settings_view: Option<Entity<SettingsView>>,
     pub plan_popup_open: bool,
     pub composer_input: Entity<TextareaState>,
+    /// STT3a dictation executor (RecorderMachine + capture + batch job);
+    /// logic lives in `crate::dictation`, state lives here as the single
+    /// window-wide owner (assessment §5 / spec 06 DictationService row).
+    pub dictation: DictationExecutor,
     pub question_draft: Option<QuestionDraft>,
     pub action_error: Option<String>,
     pub transcript_scroll: ScrollHandle,
@@ -225,6 +230,7 @@ impl LearnHarnessApp {
             settings_view: None,
             plan_popup_open: false,
             composer_input,
+            dictation: DictationExecutor::new(),
             question_draft: None,
             action_error: None,
             transcript_scroll: ScrollHandle::new(),
@@ -392,6 +398,9 @@ impl LearnHarnessApp {
                 }
                 cx.notify();
             }
+            UiEvent::DictationSettled { generation, result } => {
+                self.handle_dictation_settled(generation, result, window, cx);
+            }
         }
     }
 
@@ -469,6 +478,8 @@ impl LearnHarnessApp {
 
     /// Navigate to Home (`/`).
     pub fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Navigation cancels dictation without appending elsewhere.
+        self.dictation.cancel();
         self.route = Route::Home;
         self.session_view = None;
         self.question_draft = None;
@@ -480,6 +491,7 @@ impl LearnHarnessApp {
 
     /// Navigate to New Session draft (`/chat/new` or `/chat/new?mode=practice`).
     pub fn open_new_session(&mut self, practice: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.cancel();
         self.route = Route::NewSession { practice };
         self.session_view = None;
         self.question_draft = None;
@@ -504,6 +516,7 @@ impl LearnHarnessApp {
 
     /// Open an existing session from the sidebar.
     pub fn select_chat(&mut self, chat_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation.cancel();
         self.route = Route::Chat(chat_id);
         self.plan_popup_open = false;
         self.action_error = None;
@@ -547,6 +560,7 @@ impl LearnHarnessApp {
     pub fn delete_chat(&mut self, chat_id: String, cx: &mut Context<Self>) {
         self.action_error = None;
         if self.active_chat_id() == Some(chat_id.as_str()) {
+            self.dictation.cancel();
             self.route = Route::Home;
             self.session_view = None;
             self.question_draft = None;
