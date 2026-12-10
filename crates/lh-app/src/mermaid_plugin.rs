@@ -374,8 +374,11 @@ enum PlannedOp {
 }
 
 /// A whole diagram lowered to ops, plus its viewport and canvas color.
+/// `pub(crate)` so the pan/zoom stage (`crate::stage`) can hold a plan
+/// and replay it at stage zoom via [`stage_replay_element`]; fields
+/// stay module-private (construction stays in `plan_draw_list`).
 #[derive(Debug, Clone, PartialEq)]
-struct ReplayPlan {
+pub(crate) struct ReplayPlan {
     /// `[x, y, width, height]` viewBox in diagram coordinates.
     view_box: [f64; 4],
     canvas: Option<Hsla>,
@@ -1084,6 +1087,48 @@ fn prepare_ops(
     ops
 }
 
+/// DrawList replay canvas shared by the inline block and the
+/// pan/zoom stage (`crate::stage`, batch PZ). It builds the gpui
+/// `Path`s and shaped text for `plan` into whatever bounds the
+/// parent gives it: `HolderTransform::from_bounds` letterbox-centers
+/// the viewBox at the min axis scale. The stage sizes its wrapper
+/// to box × zoom at the view offset, which makes the replay scale
+/// exactly zoom with no extra transform parameters — the same
+/// extraction the inline route uses today, minus the holder cap.
+pub(crate) fn stage_replay_element(plan: &Arc<ReplayPlan>, prose_font: SharedString) -> AnyElement {
+    let plan_arc = plan.clone();
+    canvas(
+        move |bounds, window, _cx| prepare_ops(&plan_arc, bounds, window, &prose_font),
+        move |_bounds, ops, window, cx| {
+            for op in ops {
+                match op {
+                    PaintOp::Path(p, c) => window.paint_path(p, c),
+                    PaintOp::Text(line, origin, line_height) => {
+                        let _ = line.paint(origin, line_height, TextAlign::Left, None, window, cx);
+                    }
+                }
+            }
+        },
+    )
+    .w_full()
+    .h_full()
+    .into_any_element()
+}
+
+/// Natural diagram size (viewBox w×h): the pan/zoom stage's `box`
+/// in `lh_core::pan_zoom::Size` terms. A degenerate viewBox reports
+/// `(0, 0)` so `fit_zoom_for` takes its guard instead of dividing
+/// by zero dimensions the stage would then position at.
+#[allow(dead_code)] // stage wiring (crate::stage) consumes it; tests pin it meanwhile
+pub(crate) fn replay_box_size(plan: &ReplayPlan) -> (f64, f64) {
+    let [_, _, w, h] = plan.view_box;
+    if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+        (w, h)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 // ─── Outlined-route raster (route C, spike §6) ─────────────────────────────
 
 /// Full raster cache key: `(svg_hash, theme_key_hash, pixel_w, pixel_h,
@@ -1359,30 +1404,7 @@ impl MermaidPlugin {
                 }
                 let cap = holder_cap_px(diagram.holder_em(), self.snapshot.prose_size);
                 let aspect = (vb_w / vb_h) as f32;
-                let plan_arc = plan.clone();
-                let prose_font: SharedString = self.snapshot.prose_font.clone();
-                let canvas_el = canvas(
-                    move |bounds, window, _cx| prepare_ops(&plan_arc, bounds, window, &prose_font),
-                    move |_bounds, ops, window, cx| {
-                        for op in ops {
-                            match op {
-                                PaintOp::Path(p, c) => window.paint_path(p, c),
-                                PaintOp::Text(line, origin, line_height) => {
-                                    let _ = line.paint(
-                                        origin,
-                                        line_height,
-                                        TextAlign::Left,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }
-                        }
-                    },
-                )
-                .w_full()
-                .h_full();
+                let canvas_el = stage_replay_element(plan, self.snapshot.prose_font.clone());
                 scroll
                     .child(
                         div()
@@ -1501,7 +1523,7 @@ mod tests {
     use super::{
         anchor_x, baseline_y, build_paint, dpr_bucket, draw_color_to_hsla, fence_is_closed, fnv1a,
         font_for_style, holder_cap_px, hsla_to_hex, identity_transform, plan_draw_list, raster_key,
-        Affine, Cmd, MermaidCaches, PlannedOp, RasterCache,
+        replay_box_size, Affine, Cmd, MermaidCaches, PlannedOp, RasterCache,
     };
     use gpui_kit::{FontStyle, FontWeight, Hsla, Rgba};
     use lh_ui_mermaid::draw_list::{
@@ -1647,6 +1669,17 @@ mod tests {
         // central: 32.5 + (ascent-descent)/2 = 32.5 + 4.5.
         assert_eq!(baseline_y(DrawTextBaseline::Central, 32.5, 12.0, 3.0), 37.0);
         assert_eq!(baseline_y(DrawTextBaseline::Middle, 96.0, 12.0, 3.0), 100.5);
+    }
+
+    // parity: batch PZ — the stage box is the plan viewBox size;
+    // degenerate viewBoxes report (0, 0) for fit_zoom_for's guard.
+    #[test]
+    fn replay_box_size_reports_viewbox_size() {
+        let plan = plan_draw_list(&typed_fixture());
+        assert_eq!(replay_box_size(&plan), (400.0, 200.0));
+        let mut degenerate = plan.clone();
+        degenerate.view_box = [0.0, 0.0, 0.0, 200.0];
+        assert_eq!(replay_box_size(&degenerate), (0.0, 0.0));
     }
 
     #[test]

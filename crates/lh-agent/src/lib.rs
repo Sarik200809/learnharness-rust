@@ -2186,6 +2186,7 @@ mod tests {
                 .collect(),
             text: result["details"]["other"].as_str().map(str::to_owned),
             thinking: result["details"]["thinking"].as_str().map(str::to_owned),
+            reading_thinking: result["details"]["readingThinking"].as_str().map(str::to_owned),
             confidence: None,
             dont_know: false,
             dismissed: false,
@@ -2223,6 +2224,9 @@ mod tests {
                 .collect(),
             text: quiz_result["details"]["text"].as_str().map(str::to_owned),
             thinking: quiz_result["details"]["thinking"]
+                .as_str()
+                .map(str::to_owned),
+            reading_thinking: quiz_result["details"]["readingThinking"]
                 .as_str()
                 .map(str::to_owned),
             confidence: quiz_result["details"]["confidence"]

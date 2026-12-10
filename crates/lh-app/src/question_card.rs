@@ -15,6 +15,7 @@ use gpui_kit::component::{
     v_flex, Icon,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+use lh_core::dock_state::{question_needs_reveal, reveal_arrival, reveal_pending};
 use lh_core::question::QuestionAnswer;
 use lh_server::QuestionView;
 
@@ -39,18 +40,43 @@ pub struct QuestionDraft {
     pub other_input: Entity<InputState>,
     pub thinking_input: Entity<TextareaState>,
     pub free_text_input: Entity<TextareaState>,
+    /// ─── C5 reveal (C5R) ─── teach-phase check law
+    /// (`questionNeedsReveal`, `src/core/question-core.ts:233-236`):
+    /// while true the dock starts collapsed behind the reveal invitation
+    /// and the reading-thinking field mounts above it.
+    pub requires_reveal: bool,
+    /// False until the learner opens the check (chat.tsx:2538
+    /// `revealed`); arrival-after-question starts revealed
+    /// (`revealArrival`, chat.tsx:2367-2369 via lh-core `dock_state`).
+    pub revealed: bool,
+    /// The "Thinking while reading" field (`reading-thinking.tsx`):
+    /// thinking while reading the teaching prose, a SEPARATE channel
+    /// from `thinking_input`, riding the check answer as
+    /// `readingThinking` (see `reading_thinking_for`).
+    pub reading_input: Entity<TextareaState>,
     pub submitting: bool,
     pub _subscriptions: Vec<Subscription>,
 }
 
 impl QuestionDraft {
     /// Create fresh interactive input state for a question tool call.
+    ///
+    /// ─── C5 reveal (C5R) ─── `phase` is the session's current phase
+    /// (the pending question's phase — chat.tsx:647-650) and
+    /// `was_question` whether a previous question draft existed when
+    /// this one replaced it (the arrival law, chat.tsx:2564-2570):
+    /// a teach check following another question arrives open+revealed,
+    /// a fresh-mount teach check arrives collapsed behind the reveal.
     pub fn new(
         tool_call_id: String,
         question: &QuestionView,
+        phase: &str,
+        was_question: bool,
         window: &mut Window,
         cx: &mut Context<LearnHarnessApp>,
     ) -> Self {
+        let requires_reveal = requires_reveal_for(question, phase);
+        let revealed = initial_revealed(requires_reveal, was_question);
         let thinking_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Why this answer? Whatever comes to mind.")
@@ -67,6 +93,19 @@ impl QuestionDraft {
 
         let other_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Type your own answer…"));
+
+        // C5R: reading-thinking field. Placeholder from
+        // `reading-thinking.tsx:115`. While the check waits unrevealed,
+        // plain Enter OPENS it with no newline (chat.tsx:2958-2966
+        // `onOpen`), so `submit_on_enter` starts on exactly then; the
+        // reveal paths flip it off (plain Enter = newline afterwards,
+        // the dock dumping convention, reading-thinking.tsx:107-113).
+        let reading_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Whatever comes to mind as you read.")
+                .auto_grow(1, 8)
+                .submit_on_enter(requires_reveal && !revealed)
+        });
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
@@ -86,6 +125,25 @@ impl QuestionDraft {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => {
                     this.submit_active_question(window, cx);
+                }
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        ));
+        // C5R: Enter in the reading field opens the waiting check
+        // (`onOpen`, chat.tsx:2958-2966). The oracle finishes live
+        // dictation FIRST (the flush lands in this field, its live
+        // claim); dictation claiming for this field is the dictation
+        // wave's — no destination wired here.
+        subscriptions.push(cx.subscribe_in(
+            &reading_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => {
+                    if let Some(d) = this.question_draft.as_mut() {
+                        d.reveal(cx);
+                    }
+                    cx.notify();
                 }
                 InputEvent::Change => cx.notify(),
                 _ => {}
@@ -125,6 +183,9 @@ impl QuestionDraft {
             other_input,
             thinking_input,
             free_text_input,
+            requires_reveal,
+            revealed,
+            reading_input,
             submitting: false,
             _subscriptions: subscriptions,
         }
@@ -137,7 +198,43 @@ impl QuestionDraft {
             .unwrap_or(50)
     }
 
+    /// ─── C5 reveal (C5R) ─── whether the check still waits behind
+    /// its invitation. TS: `requiresReveal && !revealed`
+    /// (chat.tsx:2539), via lh-core `dock_state::reveal_pending`.
+    pub fn reveal_pending(&self) -> bool {
+        reveal_pending(self.requires_reveal, self.revealed)
+    }
+
+    /// ─── C5R ─── open the waiting check (`expandAndReveal`,
+    /// chat.tsx:2961-2963): mark revealed and hand the reading field
+    /// its dumping convention (Enter = newline from now on).
+    pub fn reveal(&mut self, cx: &mut Context<LearnHarnessApp>) {
+        if self.reveal_pending() {
+            self.revealed = true;
+            self.reading_input
+                .update(cx, |state, cx| state.set_submit_on_enter(false, cx));
+        }
+    }
+
+    /// ─── C5R ─── the reading-thinking value that rides the check
+    /// answer: present only while `requires_reveal`, trimmed, absent
+    /// when empty (chat.tsx:759,2180-2183; `buildAnswer`
+    /// question-core.ts:757). Carried end-to-end on
+    /// `lh_core::QuestionAnswer::reading_thinking` by `build_answer`.
+    pub fn reading_thinking(&self, cx: &App) -> Option<String> {
+        reading_thinking_for(
+            self.requires_reveal,
+            &self.reading_input.read(cx).value().to_string(),
+        )
+    }
+
     /// Build the [`QuestionAnswer`] payload from current draft inputs.
+    ///
+    /// C5R: the reading channel (`self.reading_thinking(cx)`, gated
+    /// on `requires_reveal` exactly as chat.tsx:752/759) rides as
+    /// `reading_thinking` — the carrier TS added to `buildAnswer`
+    /// (question-core.ts:757) and `AnswerRequest` (:496); the field
+    /// value itself is preserved in the draft across the reveal toggle.
     pub fn build_answer(&self, question: &QuestionView, cx: &App) -> QuestionAnswer {
         let thinking_raw = self.thinking_input.read(cx).value().to_string();
         let thinking = non_empty_trimmed(&thinking_raw);
@@ -169,6 +266,7 @@ impl QuestionDraft {
             },
             text: if self.dont_know { None } else { text },
             thinking,
+            reading_thinking: self.reading_thinking(cx),
             confidence,
             dont_know: self.dont_know,
             dismissed: false,
@@ -202,6 +300,41 @@ pub fn non_empty_trimmed(s: &str) -> Option<String> {
         None
     } else {
         Some(trimmed.to_string())
+    }
+}
+
+/// ─── C5 reveal (C5R) ─── the reveal law for a native pending
+/// question, over the view's already-extracted fields: tool name and
+/// the raw quiz `type` (`QuestionView::question_type`, lh-server
+/// view.rs:75-81 — TS reads `(rawInput)?.type`,
+/// question-core.ts:235). parity: learnharness/components/chat.tsx:650
+/// — spec 06 §2.10.
+pub fn requires_reveal_for(q: &QuestionView, phase: &str) -> bool {
+    question_needs_reveal(&q.tool, q.question_type.as_deref(), phase)
+}
+
+/// ─── C5R ─── mount/arrival `revealed` for a fresh draft: unrevealed
+/// for a teach check arriving after the composer, revealed when it
+/// queues behind another question (`revealArrival(wasQuestion)`,
+/// chat.tsx:2367-2369,2564-2570); non-reveal questions are never
+/// reveal-pending, so `revealed` is inert-true there
+/// (chat.tsx:2538-2539). parity: learnharness/components/chat.tsx:2533
+/// — spec 06 §2.10.
+pub fn initial_revealed(requires_reveal: bool, was_question: bool) -> bool {
+    !requires_reveal || reveal_arrival(was_question).revealed
+}
+
+/// ─── C5R ─── the pure reading-thinking gate: the value rides ONLY
+/// a teach-check answer, trimmed, absent when empty
+/// (chat.tsx:2180 `trim() || undefined`, :759 `requiresReveal &&
+/// prepared.readingThinking.text`, question-core.ts:757).
+/// parity: learnharness/components/chat.tsx:759 — spec 06 §2.10.
+#[allow(dead_code)] // only caller is `reading_thinking` above
+pub fn reading_thinking_for(requires_reveal: bool, raw: &str) -> Option<String> {
+    if requires_reveal {
+        non_empty_trimmed(raw)
+    } else {
+        None
     }
 }
 
@@ -815,6 +948,130 @@ pub fn render_answered_question(
     outer.child(card).into_any_element()
 }
 
+/// ─── C5 reveal (C5R) ─── the reading-thinking field
+/// (`learnharness/components/reading-thinking.tsx:63-118`): quiet card,
+/// "Thinking while reading" label, placeholder "Whatever comes to mind
+/// as you read." Mounted above the dock shell while `requiresReveal`
+/// (chat.tsx:2951) — here at the top of the shell interior, since the
+/// composer owns the shell (composer.rs, another wave's file); the
+/// above-shell mount is a recorded deviation candidate. Its value
+/// lives in the draft, so it survives the reveal toggle untouched.
+/// Dictation claim while reveal-pending (`claim={revealPending}`,
+/// chat.tsx:2967) is NOT wired — dictation.rs is this wave's
+/// dictation-owned file (deviation candidate).
+fn render_reading_thinking_field(draft: &QuestionDraft, lh: &LhTheme) -> impl IntoElement {
+    v_flex()
+        .mx_2()
+        .mt_2()
+        .mb_2()
+        .rounded(px(RADIUS_LG))
+        .border_1()
+        .border_color(lh.border)
+        .bg(lh.surface.opacity(0.6))
+        .px_3()
+        .py_2()
+        .child(
+            div()
+                .pb_1()
+                .font_family(lh.mono_font.clone())
+                .text_size(px(TEXT_XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(lh.text_muted)
+                .child("THINKING WHILE READING"),
+        )
+        .child(
+            div()
+                .w_full()
+                .py_0p5()
+                .font_family(lh.prose_font.clone())
+                .text_size(px(lh.prose_size))
+                .child(
+                    Textarea::new(&draft.reading_input)
+                        .appearance(false)
+                        .h(px(56.0))
+                        .into_any_element(),
+                ),
+        )
+}
+
+/// ─── C5R ─── the collapsed teach-check invitation
+/// (`QuestionDockBar` reveal variant, question-dock.tsx:338-359):
+/// play disc, "Check your understanding", one-line question preview,
+/// "Open" + chevron. Click expands+reveals (oracle finishes dictation
+/// first — dictation-owned, see reading field note). The oracle
+/// preview is a measured one-liner (`question-preview.tsx`); here it
+/// is whitespace-flattened text with ellipsis (deviation candidate).
+fn render_reveal_invitation(
+    q: &QuestionView,
+    lh: &LhTheme,
+    cx: &Context<LearnHarnessApp>,
+) -> impl IntoElement {
+    let preview: String = q.question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let hover_bg = lh.hover_surface;
+    h_flex()
+        .id(ElementId::Name(
+            format!("q-reveal-{}", q.tool_call_id).into(),
+        ))
+        .w_full()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg.opacity(0.4)))
+        .on_click(cx.listener(|this, _, _, cx| {
+            if let Some(d) = this.question_draft.as_mut() {
+                d.reveal(cx);
+            }
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .size(px(28.0))
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .bg(lh.text.opacity(0.15))
+                .text_color(lh.text)
+                .child(Icon::new(LucideIcon::Play).size(px(14.0))),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .font_family(lh.prose_font.clone())
+                        .text_size(px(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(lh.text)
+                        .child("Check your understanding"),
+                )
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .font_family(lh.prose_font.clone())
+                        .text_size(px(TEXT_XS))
+                        .text_color(lh.text_muted)
+                        .child(preview),
+                ),
+        )
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .text_size(px(TEXT_XS))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(lh.text)
+                .child("Open")
+                .child(Icon::new(LucideIcon::ChevronRight).size(px(14.0))),
+        )
+}
+
 /// Render the active pending question INSIDE the dock's `rounded-2xl border bg-card` shell.
 /// Mirrors `learnharness/components/question-dock.tsx` and `.scratch/ts-screens/pending-*.png`.
 pub fn render_active_question_dock(
@@ -828,6 +1085,12 @@ pub fn render_active_question_dock(
     let is_quiz = q.graded && !q.free_text && !q.options.is_empty();
     let is_ask = !q.graded && !q.free_text && !q.options.is_empty();
     let can_submit = draft.can_submit(q, cx);
+
+    // ─── C5 reveal (C5R) ─── per-render law (chat.tsx:650,2539):
+    // recomputed from the view + phase, like the oracle; `revealed`
+    // is the draft's stored half.
+    let requires_reveal = requires_reveal_for(q, phase);
+    let pending_reveal = reveal_pending(requires_reveal, draft.revealed);
 
     let mut kind_label = question_card_label(&q.tool, q.question_type.as_deref()).to_string();
     if q.multi_select && !q.free_text {
@@ -1056,7 +1319,13 @@ pub fn render_active_question_dock(
         44.0
     };
 
-    v_flex()
+    // The open dock form (unchanged below); the C5R assembly after it
+    // swaps in the reveal invitation while `pending_reveal` — the
+    // oracle keeps the form mounted-but-hidden so a half-made
+    // selection survives (question-dock.tsx:170-171,288); here the
+    // answers live in the draft, so unmounting the form view loses
+    // nothing (deviation candidate, fold morphs are separate).
+    let dock_body = v_flex()
         .w_full()
         // Scrollable top question + options + confidence body
         .child(
@@ -1252,16 +1521,125 @@ pub fn render_active_question_dock(
                                 ),
                         ),
                 ),
-        )
+        );
+
+    // ─── C5R assembly ─── reading field above the dock while
+    // `requiresReveal` (chat.tsx:2951 — mounted even after reveal;
+    // only the dictation claim ends then), invitation while
+    // reveal-pending, else the open form.
+    let mut root = v_flex().w_full();
+    if requires_reveal {
+        root = root.child(render_reading_thinking_field(draft, &lh));
+    }
+    if pending_reveal {
+        root = root.child(render_reveal_invitation(q, &lh, cx));
+    } else {
+        root = root.child(dock_body);
+    }
+    root
 }
 
 #[cfg(test)]
 mod tests {
-    use super::non_empty_trimmed;
+    use super::{initial_revealed, non_empty_trimmed, reading_thinking_for, requires_reveal_for};
+    use lh_core::dock_state::reveal_pending;
+    use lh_server::QuestionView;
+
+    fn q(tool: &str, question_type: Option<&str>) -> QuestionView {
+        QuestionView {
+            tool_call_id: "call_1".to_string(),
+            tool: tool.to_string(),
+            question_type: question_type.map(str::to_string),
+            free_text: false,
+            graded: true,
+            question: "Q?".to_string(),
+            details: None,
+            options: Vec::new(),
+            multi_select: false,
+            answer: None,
+        }
+    }
 
     #[test]
     fn non_empty_trimmed_strips_whitespace() {
         assert_eq!(non_empty_trimmed("   \n\t "), None);
         assert_eq!(non_empty_trimmed("  hello  "), Some("hello".to_string()));
+    }
+
+    // parity: learnharness/components/chat.tsx:650 — spec 06 §2.10
+    // (law: src/core/question-core.ts:233-236, tested in lh-core
+    // dock_state; here the view-field mapping is pinned).
+    #[test]
+    fn needs_reveal_matrix_over_view_fields() {
+        // Teach checks collapse behind the reveal (both quizzing tools).
+        assert!(requires_reveal_for(&q("quiz", Some("check")), "teach"));
+        assert!(requires_reveal_for(&q("explain", Some("check")), "teach"));
+        // Pre-type records render check-style.
+        assert!(requires_reveal_for(&q("quiz", None), "teach"));
+        assert!(requires_reveal_for(&q("explain", None), "teach"));
+        // Predictions always arrive OPEN.
+        assert!(!requires_reveal_for(&q("quiz", Some("predict")), "teach"));
+        assert!(!requires_reveal_for(
+            &q("explain", Some("predict")),
+            "teach"
+        ));
+        // Probe phase never reveals, whatever the type.
+        assert!(!requires_reveal_for(&q("quiz", Some("check")), "probe"));
+        assert!(!requires_reveal_for(&q("quiz", Some("predict")), "probe"));
+        assert!(!requires_reveal_for(&q("probe", Some("check")), "probe"));
+        assert!(!requires_reveal_for(&q("probe", Some("check")), "teach"));
+        // Ask never reveals.
+        assert!(!requires_reveal_for(
+            &q("ask_user_question", Some("check")),
+            "teach"
+        ));
+    }
+
+    // parity: learnharness/components/chat.tsx:2538-2539,2564-2570 —
+    // spec 06 §2.10. Invitation shows iff reveal-pending.
+    #[test]
+    fn invitation_shown_iff_reveal_pending() {
+        // Fresh teach check after the composer: unrevealed → invitation.
+        let fresh = initial_revealed(true, false);
+        assert!(reveal_pending(true, fresh));
+        // Queued behind another question: arrived revealed → no invitation.
+        let follow = initial_revealed(true, true);
+        assert!(!reveal_pending(true, follow));
+        // Non-reveal questions never show the invitation.
+        assert!(!reveal_pending(false, initial_revealed(false, false)));
+        assert!(!reveal_pending(false, initial_revealed(false, true)));
+        // Learner clicks: revealed flips, invitation gone.
+        assert!(!reveal_pending(true, true));
+    }
+
+    // parity: learnharness/components/chat.tsx:2533,2538 — spec 06 §2.10.
+    #[test]
+    fn revealed_default_per_mount_law() {
+        assert!(
+            !initial_revealed(true, false),
+            "teach check mounts collapsed"
+        );
+        assert!(
+            initial_revealed(true, true),
+            "follow-question arrives revealed"
+        );
+        assert!(initial_revealed(false, false));
+        assert!(initial_revealed(false, true));
+    }
+
+    // parity: learnharness/components/chat.tsx:759,2180-2183 — spec 06
+    // §2.10 (trim + requiresReveal gate; buildAnswer
+    // question-core.ts:757). The carrier field on
+    // `lh_core::QuestionAnswer` is `reading_thinking` (see build_answer).
+    #[test]
+    fn reading_thinking_included_iff_requires_reveal() {
+        assert_eq!(
+            reading_thinking_for(true, "  while reading\n"),
+            Some("while reading".to_string())
+        );
+        assert_eq!(reading_thinking_for(true, "   "), None);
+        assert_eq!(reading_thinking_for(true, ""), None);
+        assert_eq!(reading_thinking_for(false, "while reading"), None);
+        assert_eq!(reading_thinking_for(false, ""), None);
     }
 }

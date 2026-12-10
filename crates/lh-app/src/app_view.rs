@@ -468,8 +468,26 @@ impl LearnHarnessApp {
                     .map(|d| d.tool_call_id != q.tool_call_id)
                     .unwrap_or(true);
                 if needs_new {
-                    self.question_draft =
-                        Some(QuestionDraft::new(q.tool_call_id.clone(), &q, window, cx));
+                    // ─── C5 reveal (C5R) ─── arrival law inputs
+                    // (chat.tsx:2564-2570): a draft replaced while a
+                    // previous question draft existed = the new check
+                    // queued behind a question (arrives open+revealed);
+                    // phase = the session's current phase, the pending
+                    // question's phase (chat.tsx:647-650).
+                    let was_question = self.question_draft.is_some();
+                    let phase = self
+                        .session_view
+                        .as_ref()
+                        .map(|v| v.phase)
+                        .unwrap_or("probe");
+                    self.question_draft = Some(QuestionDraft::new(
+                        q.tool_call_id.clone(),
+                        &q,
+                        phase,
+                        was_question,
+                        window,
+                        cx,
+                    ));
                 }
             }
             None => {
@@ -851,6 +869,13 @@ impl Render for LearnHarnessApp {
         }
         let lh = LhTheme::global(cx).clone();
 
+        // ─── STT3c keys (STT3C) ───────────────────────────────────────────
+        // Meter tick loop lives only while a dictation run is active;
+        // ensure is idempotent and self-terminating at idle.
+        if self.dictation.phase() != lh_core::dictation::RecorderPhase::Idle {
+            self.ensure_meter_tick(cx);
+        }
+
         let main_pane: AnyElement = match &self.route {
             Route::Home => render_home_screen(self, cx).into_any_element(),
             Route::NewSession { practice } => {
@@ -903,6 +928,31 @@ impl Render for LearnHarnessApp {
             .size_full()
             .bg(lh.background)
             .text_color(lh.text)
+            // ─── STT3c keys (STT3C) ───────────────────────────────────────
+            // Mod+D toggles dictation (even while typing — oracle exempts
+            // mod chords from the typing swallow); Esc cancels dictation
+            // only while active, and is left untouched otherwise so other
+            // Esc owners (settings close, inputs) keep working.
+            // parity: learnharness/src/core/keyboard.ts:62 — spec 06 §2.10
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let action = crate::dictation::dictation_key_action(
+                    &event.keystroke.key,
+                    event.keystroke.modifiers.control,
+                    event.keystroke.modifiers.platform,
+                    this.dictation.phase() != lh_core::dictation::RecorderPhase::Idle,
+                );
+                match action {
+                    crate::dictation::DictationKeyAction::Toggle => {
+                        cx.stop_propagation();
+                        this.toggle_dictation(window, cx);
+                    }
+                    crate::dictation::DictationKeyAction::Cancel => {
+                        cx.stop_propagation();
+                        this.cancel_dictation(cx);
+                    }
+                    crate::dictation::DictationKeyAction::None => {}
+                }
+            }))
             .child(
                 h_flex()
                     .size_full()

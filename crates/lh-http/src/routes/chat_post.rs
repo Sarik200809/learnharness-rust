@@ -119,6 +119,7 @@ fn parse_question_answer(value: &Value) -> QuestionAnswer {
             .unwrap_or_default(),
         text: text_of("text"),
         thinking: text_of("thinking"),
+        reading_thinking: text_of("readingThinking"),
         confidence: obj
             .get("confidence")
             .and_then(number_as_u64)

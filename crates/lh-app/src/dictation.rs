@@ -16,11 +16,12 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui_kit::*;
 use lh_core::dictation::{
-    join_dictation, ActiveElsewhere, DictationEngine, DictationTransportError, PcmAccumulator,
-    RecorderEffect, RecorderMachine, RecorderPhase, DICTATION_ACTIVE_ELSEWHERE,
+    join_dictation, rms_to_meter, ActiveElsewhere, DictationEngine, DictationTransportError,
+    PcmAccumulator, RecorderEffect, RecorderMachine, RecorderPhase, DICTATION_ACTIVE_ELSEWHERE,
     DICTATION_MAX_PCM_BYTES, DICTATION_SAMPLE_RATE,
 };
 use lh_server::stt::DeepgramSessionHandle;
@@ -830,6 +831,11 @@ pub struct DictationExecutor {
     /// settle fails (draft retained, explicit resend — continuations
     /// law), and on cancel/navigation.
     pending_submit_gen: Option<u64>,
+    /// STT3c meter ring (48 cells, 60 ms ticks, reset on activate).
+    meter: MeterRing,
+    /// The 60 ms meter tick task while a run is active (STT3c).
+    meter_task: Option<Task<()>>,
+    meter_running: bool,
 }
 
 impl Default for DictationExecutor {
@@ -902,6 +908,9 @@ impl DictationExecutor {
             setup_error: false,
             in_flight: false,
             pending_submit_gen: None,
+            meter: MeterRing::new(),
+            meter_task: None,
+            meter_running: false,
         }
     }
 
@@ -1030,6 +1039,7 @@ impl DictationExecutor {
                     self.snapshot = Some(snapshot);
                     self.setup_error = false;
                     self.in_flight = false;
+                    self.meter.reset();
                     // Mic graph is live: signal the socket to open.
                     with_stream_sink(&self.stream_sink, |s| s.start());
                     Ok(gen)
@@ -1052,6 +1062,7 @@ impl DictationExecutor {
                 self.snapshot = Some(snapshot);
                 self.setup_error = false;
                 self.in_flight = false;
+                self.meter.reset();
                 // Batch sessions are ready the moment capture is live
                 // (oracle `batchSession.connect = events.ready`).
                 self.machine.on_ready(gen);
@@ -1301,6 +1312,158 @@ pub enum SubmitGate {
     Wait(Option<BatchJob>),
 }
 
+// ─── STT3c meter strip + dictation keys ─────────────────────────────────────
+
+/// Meter refresh cadence while a run is active. TS: `METER_TICK_MS`
+/// (`components/dictation.tsx:21`).
+/// parity: learnharness/components/dictation.tsx:21 — spec 06 §2.10
+pub const METER_TICK_MS: u64 = 60;
+/// Meter cell count (fixed; the oracle's width-fit clamp deferred, STT3c
+/// brief). TS: `METER_CELLS` (`components/dictation.tsx:22`).
+/// parity: learnharness/components/dictation.tsx:22 — spec 06 §2.10
+pub const METER_CELLS: usize = 48;
+
+/// Cell bar height for a normalized level: `2 + round(v * 14)` px.
+/// TS: `style={{ height: `${2 + Math.round(v * 14)}px` }}`
+/// (`components/dictation.tsx:374`).
+/// parity: learnharness/components/dictation.tsx:374 — spec 06 §2.10
+pub fn meter_cell_height_px(level: f32) -> f32 {
+    2.0 + (level * 14.0).round()
+}
+
+/// Ring of the last [`METER_CELLS`] meter levels, oldest first. Each tick
+/// drops the oldest cell and appends `rms_to_meter(last_rms)` — the oracle
+/// interval body (`components/dictation.tsx:343`):
+/// `setLevels(ring => [...ring.slice(1), rmsToMeter(levelRef.current)])`.
+/// Reset to zeros when a run becomes active (`dictation.tsx:342`).
+/// parity: learnharness/components/dictation.tsx:340-345 — spec 06 §2.10
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeterRing {
+    levels: Vec<f32>,
+}
+
+impl Default for MeterRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MeterRing {
+    pub fn new() -> Self {
+        Self {
+            levels: vec![0.0; METER_CELLS],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.levels.iter_mut().for_each(|v| *v = 0.0);
+    }
+
+    /// Push one tick: `rms_to_meter` of the frame RMS the capture last
+    /// reported (`lh_core::dictation::rms_to_meter`, −50…−10 dB).
+    pub fn tick(&mut self, rms: f32) {
+        self.levels.rotate_left(1);
+        let last = self.levels.len() - 1;
+        self.levels[last] = rms_to_meter(f64::from(rms)) as f32;
+    }
+
+    pub fn levels(&self) -> &[f32] {
+        &self.levels
+    }
+}
+
+/// What a root key-down means for dictation (STT3c).
+/// parity: learnharness/src/core/keyboard.ts:62 — spec 06 §2.10
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictationKeyAction {
+    /// Mod+D toggles (start when idle, stop when recording).
+    Toggle,
+    /// Esc cancels only while a run is active.
+    Cancel,
+    /// Not ours: do nothing (and never stop propagation).
+    None,
+}
+
+/// Pure Mod+D / Esc predicate for the root key handler. Oracle law:
+/// `mod+d` is a global binding (`src/core/keyboard.ts:62`, dispatched even
+/// while typing — the typing-swallow exempts mod chords,
+/// `keyboard-shortcuts.tsx:120`); Esc dispatches
+/// `lh:kbd-cancel-dictation` (`keyboard-shortcuts.tsx:105`) which cancels
+/// only when a recording owner exists (`components/dictation.tsx:35-37`).
+/// parity: learnharness/components/dictation.tsx:29-47 — spec 06 §2.10
+pub fn dictation_key_action(
+    key: &str,
+    control: bool,
+    platform: bool,
+    dictation_active: bool,
+) -> DictationKeyAction {
+    if (control || platform) && key.eq_ignore_ascii_case("d") {
+        return DictationKeyAction::Toggle;
+    }
+    if dictation_active && (key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc"))
+    {
+        return DictationKeyAction::Cancel;
+    }
+    DictationKeyAction::None
+}
+
+impl DictationExecutor {
+    /// Meter levels for the composer strip (oldest first, 48 cells).
+    pub fn meter_levels(&self) -> &[f32] {
+        self.meter.levels()
+    }
+
+    /// One meter tick: push the live sink's last RMS. No-op while idle
+    /// (the oracle interval exists only while active, `dictation.tsx:341`).
+    pub fn meter_tick(&mut self) {
+        if self.phase() == RecorderPhase::Idle {
+            return;
+        }
+        let rms = self.last_rms();
+        self.meter.tick(rms);
+    }
+
+    pub fn meter_running(&self) -> bool {
+        self.meter_running
+    }
+}
+
+impl LearnHarnessApp {
+    /// Ensure the 60 ms meter tick loop is running (STT3c). Spawned lazily
+    /// from render while dictation is active (assessment §STT3c: repainted
+    /// on a 60 ms `cx.spawn` timer while active); the loop polls
+    /// `last_rms` into the ring, notifies, and exits as soon as the phase
+    /// returns to idle — no busy-loop, no task while idle.
+    pub fn ensure_meter_tick(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.meter_running() {
+            return;
+        }
+        self.dictation.meter_running = true;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(METER_TICK_MS))
+                    .await;
+                let keep = this.update(cx, |app, cx| {
+                    if app.dictation.phase() == RecorderPhase::Idle {
+                        // The finished handle stays stored until the next
+                        // `ensure` replaces it; `meter_running` is the gate.
+                        app.dictation.meter_running = false;
+                        return false;
+                    }
+                    app.dictation.meter_tick();
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        self.dictation.meter_task = Some(task);
+    }
+}
+
 // ─── GPUI wiring (composer toggle + end-append insert) ──────────────────────
 
 impl LearnHarnessApp {
@@ -1427,9 +1590,10 @@ mod tests {
     // Targeted imports only: `use super::*` would re-export gpui-kit's
     // `test` proc-macro over the builtin #[test] (recursion-limit error).
     use super::{
-        downmix_mono, pre_mic_refusal, run_deepgram_forwarder, AudioCapture, BatchSink,
-        CaptureError, CapturePipeline, DictationExecutor, FrameSink, LinearResampler,
-        RecordingSnapshot, StreamCmd, StreamingOpener, StreamingSink, SubmitGate,
+        dictation_key_action, downmix_mono, meter_cell_height_px, pre_mic_refusal,
+        run_deepgram_forwarder, AudioCapture, BatchSink, CaptureError, CapturePipeline,
+        DictationExecutor, DictationKeyAction, FrameSink, LinearResampler, MeterRing,
+        RecordingSnapshot, StreamCmd, StreamingOpener, StreamingSink, SubmitGate, METER_CELLS,
         ERR_CUSTOM_UNCONFIGURED, ERR_DEEPGRAM_NOT_YET, ERR_KEYLESS_DEEPGRAM, ERR_MIC_DENIED,
         ERR_NO_ENGINE,
     };
@@ -2549,6 +2713,119 @@ mod tests {
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed)
             ),
             "cancel must not report a settle"
+        );
+    }
+
+    // ─── STT3c: meter ring + dictation keys ────────────────────────────────
+
+    // parity: learnharness/components/dictation.tsx:337,343 — spec 06 §2.10
+    #[test]
+    fn meter_ring_starts_zeroed_48_cells_and_tick_appends_scaled_rms() {
+        let mut ring = MeterRing::new();
+        assert_eq!(ring.levels().len(), METER_CELLS);
+        assert!(ring.levels().iter().all(|v| *v == 0.0));
+        ring.tick(0.1); // −20 dB → (40/40)… rms_to_meter(0.1) = 0.75
+        assert_eq!(ring.levels().len(), METER_CELLS);
+        assert!((ring.levels()[METER_CELLS - 1] - 0.75).abs() < 1e-6);
+        assert!(ring.levels()[..METER_CELLS - 1]
+            .iter()
+            .all(|v| *v == 0.0));
+    }
+
+    // parity: learnharness/components/dictation.tsx:343 — spec 06 §2.10
+    #[test]
+    fn meter_ring_tick_shifts_oldest_out_and_reset_zeroes() {
+        let mut ring = MeterRing::new();
+        ring.tick(0.1);
+        for _ in 0..METER_CELLS {
+            ring.tick(0.0);
+        }
+        assert!(ring.levels().iter().all(|v| *v == 0.0), "oldest shifted out");
+        ring.tick(1.0);
+        assert_eq!(ring.levels()[METER_CELLS - 1], 1.0);
+        ring.reset();
+        assert!(ring.levels().iter().all(|v| *v == 0.0));
+        assert_eq!(ring.levels().len(), METER_CELLS);
+    }
+
+    // parity: learnharness/components/dictation.tsx:374 — spec 06 §2.10
+    #[test]
+    fn meter_cell_height_matches_oracle_bar_formula() {
+        assert_eq!(meter_cell_height_px(0.0), 2.0);
+        assert_eq!(meter_cell_height_px(0.5), 9.0);
+        assert_eq!(meter_cell_height_px(1.0), 16.0);
+    }
+
+    // parity: learnharness/components/dictation.tsx:340-345 — spec 06 §2.10
+    #[test]
+    fn executor_meter_tick_polls_sink_rms_and_resets_on_activate() {
+        let mut exec = DictationExecutor::new();
+        // Idle tick is a no-op (oracle interval exists only while active).
+        exec.meter_tick();
+        assert!(exec.meter_levels().iter().all(|v| *v == 0.0));
+
+        exec.start(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+        )
+        .expect("start");
+        exec.meter_tick();
+        let last = exec.meter_levels()[METER_CELLS - 1];
+        assert!(last > 0.9 && last <= 1.0, "0.25 RMS ≈ −12 dB → level {last}");
+
+        // A fresh activation resets the ring (oracle: setLevels on active).
+        exec.cancel();
+        exec.start(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+        )
+        .expect("restart");
+        assert!(exec.meter_levels().iter().all(|v| *v == 0.0));
+    }
+
+    // parity: learnharness/src/core/keyboard.ts:62 — spec 06 §2.10
+    #[test]
+    fn dictation_key_action_mod_d_toggles_with_ctrl_or_platform() {
+        assert_eq!(
+            dictation_key_action("d", true, false, false),
+            DictationKeyAction::Toggle
+        );
+        assert_eq!(
+            dictation_key_action("d", false, true, false),
+            DictationKeyAction::Toggle
+        );
+        // Case-insensitive (shifted layouts report "D"); typing surface
+        // does not swallow mod chords in the oracle either.
+        assert_eq!(
+            dictation_key_action("D", true, false, true),
+            DictationKeyAction::Toggle
+        );
+        assert_eq!(
+            dictation_key_action("d", true, false, true),
+            DictationKeyAction::Toggle
+        );
+    }
+
+    // parity: learnharness/components/keyboard-shortcuts.tsx:120 — spec 06 §2.10
+    #[test]
+    fn dictation_key_action_plain_keys_are_not_ours() {
+        assert_eq!(dictation_key_action("d", false, false, false), DictationKeyAction::None);
+        assert_eq!(dictation_key_action("d", false, false, true), DictationKeyAction::None);
+        assert_eq!(dictation_key_action("x", true, false, true), DictationKeyAction::None);
+        assert_eq!(dictation_key_action("enter", false, false, true), DictationKeyAction::None);
+    }
+
+    // parity: learnharness/components/keyboard-shortcuts.tsx:105 — spec 06 §2.10
+    #[test]
+    fn dictation_key_action_esc_cancels_only_while_active() {
+        assert_eq!(
+            dictation_key_action("escape", false, false, true),
+            DictationKeyAction::Cancel
+        );
+        assert_eq!(
+            dictation_key_action("escape", false, false, false),
+            DictationKeyAction::None,
+            "idle Esc keeps its other owners (settings close etc.)"
         );
     }
 }

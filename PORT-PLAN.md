@@ -402,6 +402,35 @@ the loop under the 3–4 agent + jobs=2 discipline; next queue: STT3c (meter +
 keys), S2 (gated on OD-1), pan/zoom overlay + visual verification of math/
 mermaid rendering, graph UI, dock motion (teach-check reveal).
 
+**Wave (10 Dec 2026, resumed session):** queue = STT3c + C5 teach-check
+reveal + pan/zoom stage (3 agents, jobs=2). Delegated defaults: STT3c meter =
+48-cell/60ms ring polling executor `last_rms` (oracle width-fit cellCount
+deferred — no container width in GPUI render; deviation candidate); keys =
+root-div Mod+D toggle + Esc-cancel-only-while-dictation-active (never swallow
+other Esc); keyless idle click deep-links to best existing Settings surface.
+C5: reveal state in `QuestionDraft`; mount law `expanded=!requiresReveal`,
+arrival-after-question via `reveal_arrival(wasQuestion)` from lh-core
+`dock_state`; reading-thinking field above dock while reveal-pending, rides
+submit as `readingThinking` only when requiresReveal (server already gates
+applicability). Pan/zoom: pure math ported to lh-core `pan_zoom` (translated
+`pan-zoom.test.ts`), GPUI shared stage shell in new lh-app `stage.rs` wired
+for mermaid first (plan/image reuse later); 180ms settle animation deferred
+if GPUI-awkward (deviation). Agents: STT3c `ses_da0af9dbdffe8xS4bvfdRtIlbs`,
+C5 `ses_da0af9dbbffeVpfXH0G8YkY7eZ`, PZ `ses_da0af9db3ffeOs6w6D9bM9Do59`.
+Status (10 Dec 2026): STT3c done (meter ring+60ms tick, Mod+D/Esc root keys,
+keyless deep-link; D107–D109). C5 done (reveal gate + reading field; the
+agent found native `readingThinking` had no carrier — fixed same wave in
+lh-core `QuestionAnswer` + lh-agent `answer_tool_result` key order + lh-http
+pass-through, so submit parity is complete; D110–D113 for the residue).
+Pan/zoom: `lh-core::pan_zoom` pure port (9/9 `pan-zoom.test.ts` cases exact)
++ lh-app `stage.rs` state machine (8 tests) + presentation shell landed but
+**unreachable from UI** — click→overlay wiring blocked on plugin callback
+seam (no view Context in `MermaidPlugin::render`, D105 family; 6 constructor
+sites) + no container-size feedback hook in gpui-pre. Wiring is the next
+wave's first agent (inject `Arc<dyn Fn>` into plugin ctors, app_view overlay
+state, measuring-canvas size feed). D114–D116. Next queue: PZ wiring, graph
+UI phase 1, S2 (still gated OD-1).
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,

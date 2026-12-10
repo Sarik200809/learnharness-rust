@@ -382,60 +382,122 @@ pub fn render_dock_shell_and_stats(
                             .child(summary),
                     )
                 })
-                // Middle slot: Dictate bar (STT3a batch toggle; error label
-                // swaps in when idle with a failure, Stop while recording,
-                // oracle DictationBar dictation.tsx:355-369 — meter is STT3c)
+                // Middle slot: DictationBar (STT3c). Idle: quiet pill whose
+                // label is the error when one is showing; a keyless/setup
+                // error clicks through to Settings Providers (oracle rows
+                // "keys"/"dictation", dictation.tsx:356-359 — GPUI's closest
+                // surface is Providers). Active: destructive Stop pill +
+                // pulsing dot + 48-cell meter strip (dictation.tsx:365-376).
+                // parity: learnharness/components/dictation.tsx:332-377 — spec 06 §2.10
                 .child({
                     let phase = app.dictation.phase();
                     let error = app.dictation.error().map(str::to_string);
-                    let (label, active) = match phase {
-                        lh_core::dictation::RecorderPhase::Stopping => {
-                            ("Stopping…".to_string(), true)
-                        }
-                        lh_core::dictation::RecorderPhase::Connecting
-                        | lh_core::dictation::RecorderPhase::Recording => {
-                            ("Stop".to_string(), true)
-                        }
-                        lh_core::dictation::RecorderPhase::Idle => {
-                            (error.clone().unwrap_or_else(|| "Dictate".into()), false)
-                        }
-                    };
-                    let tooltip = if active {
-                        "Stop dictation".to_string()
+                    if phase == lh_core::dictation::RecorderPhase::Idle {
+                        let deep_link = app.dictation.error_is_setup()
+                            || error.as_deref()
+                                == Some(crate::dictation::ERR_KEYLESS_DEEPGRAM);
+                        let label = error.clone().unwrap_or_else(|| "Dictate".into());
+                        let tooltip = label.clone();
+                        h_flex()
+                            .id("stats-dictate-bar")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.0))
+                            .items_center()
+                            .justify_center()
+                            .gap_1p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(lh.border.opacity(0.5))
+                            .bg(lh.surface.opacity(0.5))
+                            .text_color(muted)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg.opacity(0.6)).text_color(fg))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if deep_link {
+                                    this.dictation.clear_error();
+                                    this.open_settings_section(
+                                        crate::settings::SettingsSection::Providers,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.toggle_dictation(window, cx);
+                                }
+                            }))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                            .child(Icon::new(LucideIcon::Mic).size(px(13.0)))
+                            .child(label)
+                            .into_any_element()
                     } else {
-                        error.clone().unwrap_or_else(|| "Dictate".into())
-                    };
-                    h_flex()
-                        .id("stats-dictate-bar")
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(28.0))
-                        .items_center()
-                        .justify_center()
-                        .gap_1p5()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .when(active, |el| {
-                            el.border_color(lh.lh_error.opacity(0.5))
-                                .text_color(lh.lh_error)
-                                .when(phase == lh_core::dictation::RecorderPhase::Stopping, |el| {
-                                    el.opacity(0.6)
-                                })
-                        })
-                        .when(!active, |el| {
-                            el.border_color(lh.border.opacity(0.5))
-                                .bg(lh.surface.opacity(0.5))
-                                .text_color(muted)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(hover_bg.opacity(0.6)).text_color(fg))
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_dictation(window, cx);
-                        }))
-                        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                        .child(Icon::new(LucideIcon::Mic).size(px(13.0)))
-                        .child(label)
-                        .into_any_element()
+                        let stopping =
+                            phase == lh_core::dictation::RecorderPhase::Stopping;
+                        let stop_hover = lh.lh_error.opacity(0.2);
+                        let levels: Vec<f32> = app.dictation.meter_levels().to_vec();
+                        h_flex()
+                            .id("stats-dictate-bar")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.0))
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .id("stats-dictate-stop")
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .h(px(28.0))
+                                    .px_2()
+                                    .rounded(px(6.0))
+                                    .bg(lh.lh_error.opacity(0.1))
+                                    .text_color(lh.lh_error)
+                                    .when(stopping, |el| el.opacity(0.6))
+                                    .when(!stopping, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(stop_hover))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_dictation(window, cx);
+                                            }))
+                                    })
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Stop dictation (Esc)").build(window, cx)
+                                    })
+                                    .child(Icon::new(if stopping {
+                                        LucideIcon::LoaderCircle
+                                    } else {
+                                        LucideIcon::Mic
+                                    }).size(px(13.0)))
+                                    .child("Stop"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(lh.lh_error),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(16.0))
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .children(levels.into_iter().map(|v| {
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .rounded_full()
+                                            .bg(fg.opacity(0.4))
+                                            .h(px(crate::dictation::meter_cell_height_px(v)))
+                                            .into_any_element()
+                                    })),
+                            )
+                            .into_any_element()
+                    }
                 })
                 // Right slot: model pill + thinking pill
                 .child(

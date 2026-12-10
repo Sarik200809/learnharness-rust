@@ -16,6 +16,7 @@ mod question_card;
 mod runtime;
 mod settings;
 mod sidebar;
+mod stage;
 mod theme;
 mod transcript;
 

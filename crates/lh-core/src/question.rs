@@ -14,6 +14,14 @@ pub struct QuestionAnswer {
     /// Free text: the recall answer, or "Other" for ask_user_question.
     pub text: Option<String>,
     pub thinking: Option<String>,
+    /// Thinking while reading the teaching prose, a separate channel
+    /// from `thinking`; check answers only. TS
+    /// `AnswerRequest.readingThinking` (`src/core/question-core.ts:496`),
+    /// carried by `buildAnswer` (:757). Serializes like the sibling
+    /// `Option` fields above (no skip); absent on the wire reads as
+    /// `None` via the serde default, so pre-carrier payloads still parse.
+    #[serde(default)]
+    pub reading_thinking: Option<String>,
     /// 0..=100, graded choice questions only.
     pub confidence: Option<u8>,
     pub dont_know: bool,
@@ -628,5 +636,32 @@ mod tests {
         assert!(!parse_question_input("probe_done", Some(&quiz_args())));
         assert!(!parse_question_input("quiz", None));
         assert!(!parse_question_input("quiz", Some(&json!("nope"))));
+    }
+
+    // parity: learnharness/src/core/question-core.ts:757 — spec 06 §2.10
+    #[test]
+    fn reading_thinking_serde_absent_present_and_sibling_shaped() {
+        // Pre-carrier payload (old clients/fixtures): field absent -> None.
+        let old = r#"{"selected":[1],"text":null,"thinking":"why","confidence":50,"dontKnow":false,"dismissed":false}"#;
+        let parsed: QuestionAnswer = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.reading_thinking, None);
+        assert_eq!(parsed.thinking.as_deref(), Some("why"));
+
+        // Present on the wire under camelCase `readingThinking`.
+        let with = r#"{"selected":[1],"text":null,"thinking":"why","readingThinking":"while reading","confidence":50,"dontKnow":false,"dismissed":false}"#;
+        let parsed: QuestionAnswer = serde_json::from_str(with).unwrap();
+        assert_eq!(parsed.reading_thinking.as_deref(), Some("while reading"));
+
+        // Serializes exactly like the sibling Option fields (text/thinking):
+        // `null`, never skipped, in struct order
+        // thinking < readingThinking < confidence.
+        let out = serde_json::to_string(&QuestionAnswer::default()).unwrap();
+        assert_eq!(
+            out,
+            r#"{"selected":[],"text":null,"thinking":null,"readingThinking":null,"confidence":null,"dontKnow":false,"dismissed":false}"#
+        );
+        // Round-trip preserves the value and key order.
+        let back: QuestionAnswer = serde_json::from_str(with).unwrap();
+        assert_eq!(serde_json::to_string(&back).unwrap(), with);
     }
 }

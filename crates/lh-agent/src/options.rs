@@ -203,6 +203,9 @@ pub fn answer_tool_result(call: &Value, answer: &QuestionAnswer, now_iso: &str, 
         if let Some(t) = trimmed(answer.thinking.as_deref()) {
             d.insert("thinking".into(), json!(t));
         }
+        if let Some(t) = trimmed(answer.reading_thinking.as_deref()) {
+            d.insert("readingThinking".into(), json!(t));
+        }
         d.insert("answeredAt".into(), json!(now_iso));
         if let Some(t) = trimmed(answer.text.as_deref()) {
             // The dock sends free text as `other` when the ask has options.
@@ -373,5 +376,56 @@ mod tests {
         assert_eq!(dk["content"][0]["text"].as_str().unwrap().contains("confidence"), false);
         let skip = answer_tool_result(&call, &QuestionAnswer { dismissed: true, ..Default::default() }, "t", 1);
         assert_eq!(skip["content"][0]["text"], r#"{"kind":"quiz","dismissed":true}"#);
+    }
+
+    // parity: learnharness/src/core/question-core.ts:757 — spec 06 §2.10
+    #[test]
+    fn reading_thinking_rides_between_thinking_and_answered_at() {
+        let call = json!({"id":"c1","name":"ask_user_question","arguments":{"question":"Which?","options":[{"label":"A one"},{"label":"B two"}]}});
+        let r = answer_tool_result(
+            &call,
+            &QuestionAnswer {
+                thinking: Some("Testing.".into()),
+                reading_thinking: Some("  while reading  ".into()),
+                ..Default::default()
+            },
+            "2026-10-10T09:51:24.204Z",
+            1,
+        );
+        let d = &r["details"];
+        let keys: Vec<&String> = d.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            ["kind", "tool", "questionText", "options", "optionOrder", "dontKnow", "answers", "thinking", "readingThinking", "answeredAt"]
+        );
+        assert_eq!(d["readingThinking"], "while reading");
+        let model: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(model["thinking"], "Testing.");
+        assert_eq!(model["thinkingWhileReading"], "while reading");
+
+        // Whitespace-only reading thinking is omitted, like `thinking`.
+        let empty = answer_tool_result(
+            &call,
+            &QuestionAnswer { reading_thinking: Some("   ".into()), ..Default::default() },
+            "t",
+            1,
+        );
+        assert!(!empty["details"].as_object().unwrap().contains_key("readingThinking"));
+
+        // The dismissed record carries neither channel
+        // (TS `dismissedAnswer`, question-core.ts:807-816).
+        let skip = answer_tool_result(
+            &call,
+            &QuestionAnswer {
+                dismissed: true,
+                thinking: Some("Testing.".into()),
+                reading_thinking: Some("while reading".into()),
+                ..Default::default()
+            },
+            "t",
+            1,
+        );
+        let skip_keys: Vec<&String> = skip["details"].as_object().unwrap().keys().collect();
+        assert_eq!(skip_keys, ["kind", "questionText", "dontKnow", "answers", "dismissed", "answeredAt"]);
     }
 }

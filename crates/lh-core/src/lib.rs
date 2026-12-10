@@ -19,6 +19,7 @@ pub mod layout;
 pub mod math_delims;
 pub mod messages;
 pub mod notes_limits;
+pub mod pan_zoom;
 pub mod plan;
 pub mod plan_layout;
 pub mod plugin_questions;

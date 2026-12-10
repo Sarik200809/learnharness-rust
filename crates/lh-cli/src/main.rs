@@ -88,7 +88,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::Answer { chat, tool_call_id, pick, text, thinking, dont_know, skip } => {
             let mut rx = app.subscribe();
-            let answer = lh_core::question::QuestionAnswer { selected: pick, text, thinking, dont_know, dismissed: skip, confidence: None };
+            let answer = lh_core::question::QuestionAnswer { selected: pick, text, thinking, reading_thinking: None, dont_know, dismissed: skip, confidence: None };
             app.answer_question(&chat, &tool_call_id, answer).await?;
             if app.is_running(&chat) {
                 wait(&mut rx, &chat).await;
