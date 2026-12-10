@@ -8,11 +8,11 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
-    Icon, h_flex,
+    h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::ScrollableElement as _,
     text::TextView,
-    v_flex,
+    v_flex, Icon,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use lh_core::question::QuestionAnswer;
@@ -20,11 +20,12 @@ use lh_server::QuestionView;
 
 use crate::app_view::LearnHarnessApp;
 use crate::assets::{GLYPH_CHECK_PATH, GLYPH_X_PATH};
-use crate::math_plugin::math_plugins_for_theme;
 use crate::format::{
-    CONFIDENCE_COLORS, CONFIDENCE_STOPS, DEFAULT_CONFIDENCE_INDEX, nearest_confidence_index,
-    option_letter, question_card_label,
+    nearest_confidence_index, option_letter, question_card_label, CONFIDENCE_COLORS,
+    CONFIDENCE_STOPS, DEFAULT_CONFIDENCE_INDEX,
 };
+use crate::math_plugin::math_plugins_for_theme;
+use crate::mermaid_plugin::mermaid_plugin_for_theme;
 use crate::theme::{LhTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_BASE, TEXT_SM, TEXT_XS};
 
 /// Mutable draft state for the currently active unanswered question.
@@ -64,7 +65,8 @@ impl QuestionDraft {
                 .submit_on_enter(true)
         });
 
-        let other_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type your own answer…"));
+        let other_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Type your own answer…"));
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
@@ -400,24 +402,21 @@ fn render_interactive_confidence_slider(
         )
         // Invisible stop click targets across the track for instant snapping
         .when(!disabled, |el| {
-            el.child(
-                h_flex()
-                    .absolute()
-                    .inset_0()
-                    .children(CONFIDENCE_STOPS.iter().enumerate().map(|(stop_idx, _)| {
-                        div()
-                            .id(ElementId::Name(format!("conf-stop-{stop_idx}").into()))
-                            .flex_1()
-                            .h_full()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(d) = this.question_draft.as_mut() {
-                                    d.confidence_idx = stop_idx;
-                                    cx.notify();
-                                }
-                            }))
-                    })),
-            )
+            el.child(h_flex().absolute().inset_0().children(
+                CONFIDENCE_STOPS.iter().enumerate().map(|(stop_idx, _)| {
+                    div()
+                        .id(ElementId::Name(format!("conf-stop-{stop_idx}").into()))
+                        .flex_1()
+                        .h_full()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(d) = this.question_draft.as_mut() {
+                                d.confidence_idx = stop_idx;
+                                cx.notify();
+                            }
+                        }))
+                }),
+            ))
         })
 }
 
@@ -458,6 +457,7 @@ pub fn render_answered_question(
     let exp_md_id = ElementId::Name(format!("ans-exp-{chat_id}-{}", q.tool_call_id).into());
     let comm_md_id = ElementId::Name(format!("ans-comm-{chat_id}-{}", q.tool_call_id).into());
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
+    let mermaid = mermaid_plugin_for_theme(&lh);
 
     let why_key = format!("{chat_id}/{}", q.tool_call_id);
     let why_open = app.open_why.contains(&why_key);
@@ -521,26 +521,31 @@ pub fn render_answered_question(
                         .selectable(true)
                         .w_full()
                         .plugin(math_inline.clone())
-                        .plugin(math_block.clone()),
+                        .plugin(math_block.clone())
+                        .plugin(mermaid.clone()),
                 ),
         )
         // Optional details
-        .when_some(q.details.as_ref().filter(|d| !d.trim().is_empty()), |el, details| {
-            el.child(
-                div()
-                    .mb_3()
-                    .font_family(lh.prose_font.clone())
-                    .text_size(px(TEXT_BASE))
-                    .text_color(lh.text_muted)
-                    .child(
-                        TextView::markdown(det_md_id, details.clone())
-                            .selectable(true)
-                            .w_full()
-                            .plugin(math_inline.clone())
-                            .plugin(math_block.clone()),
-                    ),
-            )
-        });
+        .when_some(
+            q.details.as_ref().filter(|d| !d.trim().is_empty()),
+            |el, details| {
+                el.child(
+                    div()
+                        .mb_3()
+                        .font_family(lh.prose_font.clone())
+                        .text_size(px(TEXT_BASE))
+                        .text_color(lh.text_muted)
+                        .child(
+                            TextView::markdown(det_md_id, details.clone())
+                                .selectable(true)
+                                .w_full()
+                                .plugin(math_inline.clone())
+                                .plugin(math_block.clone())
+                                .plugin(mermaid.clone()),
+                        ),
+                )
+            },
+        );
 
     // Options list (choice questions)
     if !q.options.is_empty() || ans.other.is_some() {
@@ -562,7 +567,11 @@ pub fn render_answered_question(
                 (lh.border, gpui_kit::transparent_black())
             };
 
-            let mark_color = if is_correct { lh.lh_success } else { lh.lh_error };
+            let mark_color = if is_correct {
+                lh.lh_success
+            } else {
+                lh.lh_error
+            };
             let text_color = if sel { lh.text } else { lh.text_muted };
 
             opts_col = opts_col.child(
@@ -629,7 +638,8 @@ pub fn render_answered_question(
                                         .selectable(false)
                                         .w_full()
                                         .plugin(math_inline.clone())
-                                        .plugin(math_block.clone()),
+                                        .plugin(math_block.clone())
+                                        .plugin(mermaid.clone()),
                                     ),
                             )
                             .when_some(
@@ -770,7 +780,8 @@ pub fn render_answered_question(
                                     .selectable(true)
                                     .w_full()
                                     .plugin(math_inline.clone())
-                                    .plugin(math_block.clone()),
+                                    .plugin(math_block.clone())
+                                    .plugin(mermaid.clone()),
                                 ),
                         )
                     }),
@@ -790,14 +801,12 @@ pub fn render_answered_question(
                     .line_height(relative(1.5))
                     .text_color(lh.text_muted)
                     .child(
-                        TextView::markdown(
-                            comm_md_id,
-                            format!("**The answer:** {committed}"),
-                        )
-                        .selectable(true)
-                        .w_full()
-                        .plugin(math_inline.clone())
-                        .plugin(math_block.clone()),
+                        TextView::markdown(comm_md_id, format!("**The answer:** {committed}"))
+                            .selectable(true)
+                            .w_full()
+                            .plugin(math_inline.clone())
+                            .plugin(math_block.clone())
+                            .plugin(mermaid.clone()),
                     ),
             );
         }
@@ -828,6 +837,7 @@ pub fn render_active_question_dock(
     let q_md_id = ElementId::Name(format!("active-q-{chat_id}-{}", q.tool_call_id).into());
     let det_md_id = ElementId::Name(format!("active-q-det-{chat_id}-{}", q.tool_call_id).into());
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
+    let mermaid = mermaid_plugin_for_theme(&lh);
 
     let hover_bg = lh.hover_surface;
     let fg = lh.text;
@@ -874,11 +884,7 @@ pub fn render_active_question_dock(
                         .border_1()
                         .when(multi, |el| el.rounded(px(RADIUS_SM)))
                         .when(!multi, |el| el.rounded_full())
-                        .border_color(if is_sel {
-                            lh.text
-                        } else {
-                            muted.opacity(0.4)
-                        })
+                        .border_color(if is_sel { lh.text } else { muted.opacity(0.4) })
                         .when(is_sel, |el| el.bg(lh.text).text_color(lh.background))
                         .when(!is_sel, |el| el.text_color(muted.opacity(0.7)))
                         .font_family(lh.mono_font.clone())
@@ -901,18 +907,16 @@ pub fn render_active_question_dock(
                                 .child(
                                     TextView::markdown(
                                         ElementId::Name(
-                                            format!(
-                                                "active-opt-{}-{opt_index}",
-                                                q.tool_call_id
-                                            )
-                                            .into(),
+                                            format!("active-opt-{}-{opt_index}", q.tool_call_id)
+                                                .into(),
                                         ),
                                         opt.label.clone(),
                                     )
                                     .selectable(false)
                                     .w_full()
                                     .plugin(math_inline.clone())
-                                    .plugin(math_block.clone()),
+                                    .plugin(math_block.clone())
+                                    .plugin(mermaid.clone()),
                                 ),
                         )
                         .when_some(
@@ -982,7 +986,9 @@ pub fn render_active_question_dock(
         let multi = q.multi_select;
         options_col = options_col.child(
             h_flex()
-                .id(ElementId::Name(format!("q-other-{}", q.tool_call_id).into()))
+                .id(ElementId::Name(
+                    format!("q-other-{}", q.tool_call_id).into(),
+                ))
                 .w_full()
                 .items_center()
                 .gap_3()
@@ -1085,29 +1091,36 @@ pub fn render_active_question_dock(
                                 .selectable(true)
                                 .w_full()
                                 .plugin(math_inline.clone())
-                                .plugin(math_block.clone()),
+                                .plugin(math_block.clone())
+                                .plugin(mermaid.clone()),
                         ),
                 )
                 // Details / instructions line
-                .when_some(q.details.as_ref().filter(|d| !d.trim().is_empty()), |el, details| {
-                    el.child(
-                        div()
-                            .mb_3()
-                            .font_family(lh.prose_font.clone())
-                            .text_size(px(TEXT_BASE))
-                            .line_height(relative(1.45))
-                            .text_color(muted)
-                            .child(
-                                TextView::markdown(det_md_id, details.clone())
-                                    .selectable(true)
-                                    .w_full()
-                                    .plugin(math_inline.clone())
-                                    .plugin(math_block.clone()),
-                            ),
-                    )
-                })
+                .when_some(
+                    q.details.as_ref().filter(|d| !d.trim().is_empty()),
+                    |el, details| {
+                        el.child(
+                            div()
+                                .mb_3()
+                                .font_family(lh.prose_font.clone())
+                                .text_size(px(TEXT_BASE))
+                                .line_height(relative(1.45))
+                                .text_color(muted)
+                                .child(
+                                    TextView::markdown(det_md_id, details.clone())
+                                        .selectable(true)
+                                        .w_full()
+                                        .plugin(math_inline.clone())
+                                        .plugin(math_block.clone())
+                                        .plugin(mermaid.clone()),
+                                ),
+                        )
+                    },
+                )
                 // Options + trailing row
-                .when(!q.free_text && !q.options.is_empty(), |el| el.child(options_col))
+                .when(!q.free_text && !q.options.is_empty(), |el| {
+                    el.child(options_col)
+                })
                 // Confidence slider row (quiz only)
                 .when(is_quiz, |el| {
                     el.child(

@@ -18,9 +18,9 @@ use crate::dictation::DictationExecutor;
 use crate::home::{render_home_screen, render_new_session_screen};
 use crate::question_card::QuestionDraft;
 use crate::runtime::{BackendBridge, UiEvent};
-use crate::settings::{SettingsSection, SettingsView, render_settings_modal};
+use crate::settings::{render_settings_modal, SettingsSection, SettingsView};
 use crate::sidebar::render_sidebar;
-use crate::theme::{LhTheme, sync_appearance};
+use crate::theme::{sync_appearance, LhTheme};
 use crate::transcript::{
     latest_unanswered_question, render_plan_popup, render_session_header, render_transcript,
 };
@@ -139,11 +139,13 @@ impl LearnHarnessApp {
                 _ => {}
             },
         ));
-        subscriptions.push(cx.subscribe(&sidebar_search, |_this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe(&sidebar_search, |_this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        );
         subscriptions.push(cx.subscribe_in(
             &rename_input,
             window,
@@ -490,7 +492,12 @@ impl LearnHarnessApp {
     }
 
     /// Navigate to New Session draft (`/chat/new` or `/chat/new?mode=practice`).
-    pub fn open_new_session(&mut self, practice: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_new_session(
+        &mut self,
+        practice: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.dictation.cancel();
         self.route = Route::NewSession { practice };
         self.session_view = None;
@@ -589,12 +596,19 @@ impl LearnHarnessApp {
     pub fn send_next_problem(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(chat_id) = self.active_chat_id().map(str::to_string) {
             self.action_error = None;
-            self.bridge.send_message(chat_id, "Next problem".to_string());
+            self.bridge
+                .send_message(chat_id, "Next problem".to_string());
             cx.notify();
         }
     }
 
-    /// Submit text from the bottom composer (creates a chat or appends a turn).
+    /// Submit text from the bottom composer (creates a chat or appends a
+    /// turn). Finish-before-submit (STT3b): while a dictation run for the
+    /// composer is active, the submit waits for its settle — the
+    /// transcript lands in the field first, then the settle handler
+    /// re-enters here and this reads the updated value (oracle
+    /// `finishFor`, `dictation.tsx:315`; continuations tests). A failed
+    /// settle aborts the gated submit and retains the draft.
     pub fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.backend_status, BackendStatus::Ready) {
             return;
@@ -607,6 +621,23 @@ impl LearnHarnessApp {
         {
             return;
         }
+        match self.dictation.begin_finish_for_submit() {
+            crate::dictation::SubmitGate::Proceed => {
+                self.submit_composer_now(window, cx);
+            }
+            crate::dictation::SubmitGate::Wait(job) => {
+                if let Some(job) = job {
+                    self.dispatch_batch_job(job);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// The actual send, guards already checked by [`Self::submit_composer`]
+    /// (dictation idle — either it never ran or its settle landed and any
+    /// transcript is already in the field).
+    fn submit_composer_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.composer_input.read(cx).value().to_string();
         let text = raw.trim().to_string();
         if text.is_empty() {
@@ -777,7 +808,11 @@ impl LearnHarnessApp {
     }
 }
 
-fn composer_placeholder_for(route: &Route, home_practice: bool, practice_pause: bool) -> &'static str {
+fn composer_placeholder_for(
+    route: &Route,
+    home_practice: bool,
+    practice_pause: bool,
+) -> &'static str {
     match route {
         Route::Home => {
             if home_practice {

@@ -11,6 +11,7 @@ mod dictation;
 mod format;
 mod home;
 mod math_plugin;
+mod mermaid_plugin;
 mod question_card;
 mod runtime;
 mod settings;
@@ -24,7 +25,7 @@ use lh_server::AppConfig;
 use tracing_subscriber::EnvFilter;
 
 use crate::app_view::{LaunchOptions, LearnHarnessApp};
-use crate::assets::{LhAssets, register_bundled_fonts};
+use crate::assets::{register_bundled_fonts, LhAssets};
 use crate::settings::SettingsSection;
 use crate::theme::sync_appearance;
 
@@ -95,7 +96,10 @@ fn main() {
         .try_init();
 
     let (win_w, win_h) = parse_size(&cli.size);
-    let new_session = cli.new.as_deref().map(|m| m.eq_ignore_ascii_case("practice"));
+    let new_session = cli
+        .new
+        .as_deref()
+        .map(|m| m.eq_ignore_ascii_case("practice"));
     let launch = LaunchOptions {
         smoke: cli.smoke,
         open_chat: cli.open,

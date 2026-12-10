@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use lh_core::chat::{ChatRecord, SideChatThread};
+use lh_core::dictation::WarmMinter;
 use lh_core::question::QuestionAnswer;
 use lh_core::submission_images::{ImageContent, SubmissionImageChannels};
 use lh_pi_client::{PiClient, SidecarConfig};
@@ -310,6 +311,13 @@ pub(crate) struct Inner {
     /// tests (mirrors the `search_provider` slot above — an Inner
     /// slot, not an `AppConfig` field, so config literals are stable).
     pub deepgram_grant: Mutex<Option<Arc<dyn crate::stt::DeepgramGrant>>>,
+    /// Shared Deepgram warm-token cache (STT3b, D64): every
+    /// `AppDeepgramMint` built for this `App` shares this `WarmMinter`
+    /// (3 min TTL, TS `dictation-engines.ts:7,41`), so a token minted for
+    /// one recording is reused by the next instead of dying with the
+    /// per-session mint. Held directly (not via an `Arc<AppDeepgramMint>`)
+    /// to avoid an `Inner → mint → App → Inner` reference cycle.
+    pub deepgram_warm: Arc<Mutex<WarmMinter>>,
     /// Live side-answer registry: (chat_id, thread_id) → run (TS
     /// `__lhSideChatService` runs map, side-chat.ts:64). The mutex is
     /// held across dedupe-check + persist + insert in `ask` (brief
@@ -425,6 +433,7 @@ impl App {
                 source_organization,
                 demo_verifier: Mutex::new(None),
                 deepgram_grant: Mutex::new(None),
+                deepgram_warm: Arc::new(Mutex::new(WarmMinter::new())),
                 side_runs: Mutex::new(HashMap::new()),
                 side_answerer: Mutex::new(Some(production_side_answerer)),
                 side_stopper: Mutex::new(None),

@@ -384,6 +384,14 @@ capture trait+cpal+linear resample+batch sink · STT3b (M) streaming wiring
 meter + key handling. Five stale spec 06 spots listed in the assessment —
 corrections ride the STT3a commit. STT3a queued after C2 leaves lh-app.
 
+**C4 step 2 done (10 Dec 2026):** route-A DrawList-direct replay in lh-app
+(`mermaid_plugin.rs`): typed `DrawList` + baked markers from wrapper
+(`with_expand_markers(true)`, interactions nulled pre-parse), fence claim by
+exact `lang=="mermaid"`, canvas replay of all 8 item kinds, outlined→resvg
+fallback (transparent pixmap, no PNG round-trip). Deviations D104–D106.
+lh-ui-mermaid 41 tests, lh-app 50 tests green (agent-run; orchestrator
+re-verifying). Pan/zoom overlay + visual run still unverified/deferred.
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,
@@ -408,6 +416,18 @@ toggle/cancel lifecycle by generation. Deepgram refused pre-mic honestly
 (D98; streaming is STT3b), cancel discards generation-side (D99). Five
 stale spec 06 spots corrected in-change. 33 lh-app tests pass (orchestrator
 re-verifying); no real device opened in tests.
+
+**STT3b done (10 Dec 2026):** Deepgram streaming live in GPUI — ordered
+unbounded channel sink (never blocks capture callback), bridge-spawned
+session on the existing `handle.spawn` mechanism (spawn-inside-Tokio trap
+avoided), Start-after-mic-live ordering, Stop=finish-with-transcript,
+Esc/cancel=discard (oracle two-gesture law), finish-before-submit gate
+(`begin_finish_for_submit`, oracle `finishFor("main")`; cancel drops the
+gated submit — flagged nuance vs oracle resolving finish-waiters on cancel).
+Warm-token App-persistent via `Inner.deepgram_warm` (D64 discharged; socket-ready
+`on_ready` still not folded in). D98 Deepgram half discharged. Remaining
+dictation: STT3c (RMS meter 60ms, Mod+D/Esc keys; executor ready), STT4
+Parakeet spike.
 
 **C4-step2 replay spike done (10 Dec 2026):** `spec/spikes/mermaid-gpui.md`.
 DrawList JSON is directly replayable (8 item kinds, path ops map 1:1 onto

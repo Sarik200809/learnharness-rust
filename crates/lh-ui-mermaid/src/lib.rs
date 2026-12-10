@@ -52,6 +52,12 @@ pub mod prepare;
 pub mod render;
 pub mod theme;
 
+/// Merman's typed DrawList schema module, re-exported through the facade
+/// (spike `spec/spikes/mermaid-gpui.md` §9.1) so GPUI replay can match on
+/// `draw_list::DrawItem` etc. without depending on `merman` directly.
+pub use merman::draw_list;
+pub use merman::draw_list::DrawList;
+
 pub use cache::{CacheStats, MermaidCache};
 pub use error::{DiagnosticSpan, MermaidError, MermaidErrorKind};
 pub use outcome::{RenderOutcome, RenderRoute, RenderedDiagram, ViewBox};

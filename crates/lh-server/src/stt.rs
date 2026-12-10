@@ -1117,10 +1117,21 @@ pub struct AppDeepgramMint {
 
 impl AppDeepgramMint {
     pub fn new(app: App) -> Self {
-        Self {
-            app,
-            warm: Arc::new(Mutex::new(WarmMinter::new())),
-        }
+        Self::with_warm(app, Arc::new(Mutex::new(WarmMinter::new())))
+    }
+
+    /// A mint sharing an existing warm-token cache. Production sessions
+    /// share the `App`-level cache (`Inner::deepgram_warm`, STT3b/D64) so
+    /// the token survives across recordings within its 3 min TTL (TS:
+    /// module-level `warmTokens`, `dictation-engines.ts:41`); the
+    /// per-session [`Self::new`] cache died with each session.
+    pub fn with_warm(app: App, warm: Arc<Mutex<WarmMinter>>) -> Self {
+        Self { app, warm }
+    }
+
+    /// The `App`-persistent mint: shares this app's warm cache slot.
+    fn for_app(app: &App) -> Self {
+        Self::with_warm(app.clone(), app.inner.deepgram_warm.clone())
     }
 
     async fn mint_remote(&self) -> Result<String, String> {
@@ -1573,7 +1584,116 @@ pub fn start_deepgram_session(app: &App) -> Result<DeepgramSessionHandle, SttErr
     let config = DeepgramSessionConfig::new(
         language,
         Arc::new(TungsteniteDeepgramSocket::new()),
-        Arc::new(AppDeepgramMint::new(app.clone())),
+        Arc::new(AppDeepgramMint::for_app(app)),
     );
     Ok(DeepgramSessionHandle::spawn(config))
+}
+
+/// Refresh the shared warm Deepgram token in the background (TS
+/// `warmDeepgram()`, `dictation-engines.ts:42`: drop the cache and mint
+/// again, swallowing failure). The recorder calls this after a Deepgram
+/// run settles (`dictation.tsx:212`) so the next recording's spawn mint
+/// hits the cache; it is also safe to call any time — a mint already in
+/// flight is single-flighted by the shared `WarmMinter`.
+pub async fn warm_deepgram_token(app: &App) {
+    let mint = AppDeepgramMint::for_app(app);
+    mint.warm.lock().unwrap().refresh();
+    let _ = mint.mint(false).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, VecDeque};
+    use std::sync::Once;
+
+    static ENV_ONCE: Once = Once::new();
+    fn ignore_env_keys() {
+        ENV_ONCE.call_once(|| {
+            std::env::set_var("LH_IGNORE_ENV_KEYS", "1");
+        });
+    }
+
+    /// Counting grant stub: each remote mint returns a distinct token.
+    struct CountingGrant {
+        calls: Arc<Mutex<Vec<(String, u64)>>>,
+    }
+
+    #[async_trait]
+    impl DeepgramGrant for CountingGrant {
+        async fn grant(&self, key: &str, ttl_seconds: u64) -> Result<(u16, String), String> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((key.to_string(), ttl_seconds));
+            let n = calls.len();
+            Ok((200, format!("{{\"access_token\":\"tok{n}\"}}")))
+        }
+    }
+
+    async fn test_app(grant_calls: Arc<Mutex<Vec<(String, u64)>>>) -> (App, tempfile::TempDir) {
+        ignore_env_keys();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let auth_file = dir.path().join("auth.json");
+        std::fs::write(&auth_file, "{}").unwrap();
+        let app = App::start(crate::app::AppConfig {
+            data_dir,
+            auth_file: auth_file.clone(),
+            sidecar: lh_pi_client::SidecarConfig::discover(),
+            faux_scripts: Some(Arc::new(std::sync::Mutex::new(VecDeque::<
+                lh_pi_protocol::FauxScript,
+            >::new()))),
+            job_faux_scripts: Some(Arc::new(std::sync::Mutex::new(HashMap::new()))),
+            enable_compaction: true,
+            enable_extraction: true,
+            prepare_stages: None,
+        })
+        .await
+        .expect("app start");
+        lh_store::AuthStore::new(&auth_file)
+            .set("DEEPGRAM_API_KEY", Some("dg-key".to_string()))
+            .unwrap();
+        app.set_deepgram_grant(Some(Arc::new(CountingGrant { calls: grant_calls })));
+        (app, dir)
+    }
+
+    // parity: learnharness/components/dictation-engines.ts:7,41-42 — the
+    // warm token (3 min TTL) is module/App-level, so a second dictation
+    // within the TTL reuses it and an expired entry refetches (STT3b/D64).
+    #[tokio::test]
+    async fn shared_warm_mint_reuses_within_ttl_and_refetches_after_expiry() {
+        let grant_calls = Arc::new(Mutex::new(Vec::new()));
+        let (app, _dir) = test_app(grant_calls.clone()).await;
+        let warm = app.inner.deepgram_warm.clone();
+
+        let first = AppDeepgramMint::with_warm(app.clone(), warm.clone());
+        assert_eq!(first.mint(false).await.unwrap(), "tok1");
+        assert_eq!(grant_calls.lock().unwrap().len(), 1);
+
+        // A fresh per-session mint over the shared cache (the next
+        // recording) reuses the token without a remote call.
+        let second = AppDeepgramMint::with_warm(app.clone(), warm.clone());
+        assert_eq!(second.mint(false).await.unwrap(), "tok1");
+        assert_eq!(grant_calls.lock().unwrap().len(), 1);
+
+        // Past the TTL the cached entry is stale and the next mint refetches.
+        warm.lock().unwrap().token = Some(("tok1".to_string(), now_ms() - 1));
+        assert_eq!(second.mint(false).await.unwrap(), "tok2");
+        assert_eq!(grant_calls.lock().unwrap().len(), 2);
+
+        // The production session entry point shares the same cache: its
+        // spawn-time warm mint reuses tok2 (no third grant call), and a
+        // never-started session still settles Ok("").
+        let mut handle = start_deepgram_session(&app).expect("session");
+        assert_eq!(handle.finish().await, Ok(String::new()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(grant_calls.lock().unwrap().len(), 2);
+
+        // warm_deepgram_token refreshes (drops + remints) like TS.
+        warm_deepgram_token(&app).await;
+        assert_eq!(grant_calls.lock().unwrap().len(), 3);
+        assert_eq!(
+            warm.lock().unwrap().token.as_ref().map(|(t, _)| t.as_str()),
+            Some("tok3")
+        );
+    }
 }

@@ -16,6 +16,13 @@ lh-server.workspace = true
 # ratex-types is named here only to match DisplayItem/Color variants on the
 # re-exported DisplayList.
 lh-ui-math.workspace = true
+# GPUI mermaid plugin (Batch C4 step 2, spec/spikes/mermaid-gpui.md):
+# DrawList replay + outlined-SVG raster fallback.
+lh-ui-mermaid.workspace = true
+# Outlined-route raster (route C): hoisted =0.49.0 pins (single resvg/usvg
+# in graph; lh-media keeps its own direct pins of the same version).
+resvg.workspace = true
+usvg.workspace = true
 ratex-render.workspace = true
 ratex-types.workspace = true
 image.workspace = true

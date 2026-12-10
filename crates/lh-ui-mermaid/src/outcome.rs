@@ -60,6 +60,14 @@ pub struct RenderedDiagram {
     /// `{schemaVersion, family, viewport:{viewBox,width,height,canvas},
     /// metadata, markers, groups, edgeLayers}`.
     pub draw_list: Option<Value>,
+    /// The same nulled payload as merman's typed [`merman::draw_list::DrawList`]
+    /// (spike `spec/spikes/mermaid-gpui.md` §9.1): parsed once at the render
+    /// seam via `DrawList::from_json`, which validates schema/geometry/refs;
+    /// a validation failure becomes a typed [`crate::RenderOutcome::Error`],
+    /// never a panic. `Some` exactly when [`Self::draw_list`] is `Some`.
+    /// GPUI replay matches exhaustively on this typed form; the `Value` is
+    /// kept for back-compat/cache-key stability and payload inspection.
+    pub draw_list_typed: Option<merman::draw_list::DrawList>,
     /// Outlined SVG (paths only). Present only on the
     /// [`RenderRoute::OutlinedSvg`] route; verified anchor/image/FO-free
     /// before storage (fail-closed scan in the render module).
@@ -156,6 +164,7 @@ mod tests {
             prepared_source: String::new(),
             route: RenderRoute::DrawList,
             draw_list: Some(Value::Null),
+            draw_list_typed: None,
             outlined_svg: None,
             family: Some("flowchart".into()),
             view_box: ViewBox {

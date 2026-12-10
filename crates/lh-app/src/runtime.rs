@@ -17,7 +17,9 @@ use lh_server::{
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
-use crate::dictation::RecordingSnapshot;
+use crate::dictation::{
+    run_deepgram_forwarder, DictationSettleFailure, RecordingSnapshot, StreamCmd,
+};
 
 /// Events delivered from the Tokio backend into GPUI.
 #[derive(Debug, Clone)]
@@ -48,11 +50,13 @@ pub enum UiEvent {
     },
     /// Saving settings failed.
     SettingsError(String),
-    /// A batch dictation transcription settled (STT3a). The generation is
-    /// the recorder run's; stale generations are discarded by the executor.
+    /// A dictation run settled (batch transcription STT3a, or Deepgram
+    /// streaming finish STT3b). The generation is the recorder run's;
+    /// stale generations are discarded by the executor. Failures carry
+    /// any finalized transcript a transport failure still delivers.
     DictationSettled {
         generation: u64,
-        result: Result<String, String>,
+        result: Result<String, DictationSettleFailure>,
     },
 }
 
@@ -236,7 +240,7 @@ impl BackendBridge {
         let Some(app) = self.current_app() else {
             let _ = tx.send(UiEvent::DictationSettled {
                 generation,
-                result: Err("Backend is still starting…".into()),
+                result: Err(DictationSettleFailure::new("Backend is still starting…")),
             });
             return;
         };
@@ -244,8 +248,57 @@ impl BackendBridge {
             let result = app
                 .transcribe_batch(&engine_id, &config, pcm)
                 .await
-                .map_err(|e| e.message().to_string());
+                .map_err(|e| DictationSettleFailure::new(e.message().to_string()));
             let _ = tx.send(UiEvent::DictationSettled { generation, result });
+        });
+    }
+
+    /// Open a Deepgram streaming session and drive it from `rx` until it
+    /// settles (STT3b). The spawn happens here — on the bridge's Tokio
+    /// handle, exactly like every other async `App` method above — so
+    /// `DeepgramSessionHandle::spawn`'s internal `tokio::spawn` runs
+    /// inside the lh-server runtime, never on the GPUI thread. The
+    /// forwarder reports the finish settlement once as
+    /// [`UiEvent::DictationSettled`]; cancel/close reports nothing (the
+    /// executor's generation bump already retired the run).
+    pub fn start_deepgram_stream(&self, generation: u64, rx: UnboundedReceiver<StreamCmd>) {
+        let tx = self.tx.clone();
+        let Some(app) = self.current_app() else {
+            let _ = tx.send(UiEvent::DictationSettled {
+                generation,
+                result: Err(DictationSettleFailure::new("Backend is still starting…")),
+            });
+            return;
+        };
+        self.handle.spawn(async move {
+            match app.start_deepgram_session() {
+                Ok(handle) => {
+                    // Drive the concrete backend handle through the
+                    // shared forwarder (never blocks the UI thread).
+                    let tx2 = tx.clone();
+                    run_deepgram_forwarder(rx, handle, move |result| {
+                        let _ = tx2.send(UiEvent::DictationSettled { generation, result });
+                    })
+                    .await;
+                }
+                Err(e) => {
+                    let _ = tx.send(UiEvent::DictationSettled {
+                        generation,
+                        result: Err(DictationSettleFailure::new(e.message().to_string())),
+                    });
+                }
+            }
+        });
+    }
+
+    /// Refresh the App-level warm Deepgram token in the background (TS
+    /// `warmDeepgram()` after a Deepgram run settles, `dictation.tsx:212`).
+    pub fn warm_deepgram(&self) {
+        let Some(app) = self.current_app() else {
+            return;
+        };
+        self.handle.spawn(async move {
+            lh_server::stt::warm_deepgram_token(&app).await;
         });
     }
 
@@ -367,7 +420,9 @@ impl BackendBridge {
         };
         let tx = self.tx.clone();
         self.handle.spawn(async move {
-            if let Err(err) = app.set_chat_model(&chat_id, &provider, &id, thinking_level.as_deref()).await
+            if let Err(err) = app
+                .set_chat_model(&chat_id, &provider, &id, thinking_level.as_deref())
+                .await
             {
                 let _ = tx.send(UiEvent::ActionError(err.to_string()));
             }
@@ -377,9 +432,9 @@ impl BackendBridge {
     /// Fetch the Pi model catalog asynchronously.
     pub fn load_models(&self) {
         let Some(app) = self.current_app() else {
-            let _ = self
-                .tx
-                .send(UiEvent::ModelsLoaded(Err("Backend is still starting…".into())));
+            let _ = self.tx.send(UiEvent::ModelsLoaded(Err(
+                "Backend is still starting…".into()
+            )));
             return;
         };
         let tx = self.tx.clone();

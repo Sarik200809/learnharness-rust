@@ -4394,12 +4394,15 @@ dependencies = [
  "lh-core",
  "lh-server",
  "lh-ui-math",
+ "lh-ui-mermaid",
  "ratex-render",
  "ratex-types",
+ "resvg",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "usvg",
 ]
 
 [[package]]

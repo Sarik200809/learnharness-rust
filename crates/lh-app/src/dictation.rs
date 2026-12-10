@@ -1,4 +1,4 @@
-//! GPUI dictation capture core + batch insert (STT3a).
+//! GPUI dictation capture core + batch/streaming insert (STT3a + STT3b).
 //!
 //! Spec: `spec/spikes/stt3-assessment.md` (§1 backend contract, §3 cpal,
 //! §4 batch path, §5 scope). The pure recorder law is
@@ -7,23 +7,28 @@
 //! 2048-sample s16le frames) the oracle worklet implements
 //! (`learnharness/public/worklets/pcm-capture.js:15,28,56-60`).
 //!
-//! STT3a is batch-first by design: capture → `App::transcribe_batch` →
-//! end-append insert (`join_dictation` + `set_value`, composer precedent).
-//! Deepgram-engine users are excluded by the batch backend (404) and are
-//! refused before the mic opens here; streaming is STT3b. Nothing textual
-//! renders during recording (oracle law, finals-only settle).
+//! Batch engines (STT3a): capture → `App::transcribe_batch` → end-append
+//! insert. Deepgram (STT3b): capture → [`StreamingSink`] → a forwarder task
+//! on the lh-server Tokio runtime owning the backend
+//! `DeepgramSessionHandle` → finals settle → end-append insert. Nothing
+//! textual renders during recording (oracle law, finals-only settle).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::*;
 use lh_core::dictation::{
-    join_dictation, ActiveElsewhere, DictationEngine, PcmAccumulator, RecorderEffect,
-    RecorderMachine, RecorderPhase, DICTATION_ACTIVE_ELSEWHERE, DICTATION_MAX_PCM_BYTES,
-    DICTATION_SAMPLE_RATE,
+    join_dictation, ActiveElsewhere, DictationEngine, DictationTransportError, PcmAccumulator,
+    RecorderEffect, RecorderMachine, RecorderPhase, DICTATION_ACTIVE_ELSEWHERE,
+    DICTATION_MAX_PCM_BYTES, DICTATION_SAMPLE_RATE,
 };
+use lh_server::stt::DeepgramSessionHandle;
 use serde_json::Value;
+use tokio::sync::mpsc;
 
 use crate::app_view::LearnHarnessApp;
+use crate::runtime::BackendBridge;
 
 /// Oracle worklet frame size: 2048 samples at 16 kHz (128 ms).
 /// parity: learnharness/public/worklets/pcm-capture.js:15 — spec 06 §2.10
@@ -45,9 +50,12 @@ pub const ERR_KEYLESS_DEEPGRAM: &str = "Dictation needs a Deepgram key";
 pub const ERR_MIC_DENIED: &str = "Microphone permission denied";
 /// Custom engine without URL/model. TS (`components/dictation-engines.ts:211`).
 pub const ERR_CUSTOM_UNCONFIGURED: &str = "Set up the transcription server";
-/// STT3a has no oracle string for this: Deepgram streams in STT3b, and the
-/// batch backend refuses the engine (404, `lh-server` stt.rs). Honest
+/// Fallback refusal used only when a Deepgram run is started without a
+/// streaming opener (the batch-only `start` entry): Deepgram has no batch
+/// path (the backend 404s it, `lh-server` stt.rs), so honest
 /// unavailability is surfaced instead of faking a batch transcription.
+/// The production toggle always supplies the bridge opener (STT3b), so
+/// keyed Deepgram records stream instead of refusing.
 pub const ERR_DEEPGRAM_NOT_YET: &str =
     "Deepgram dictation is not available in the desktop app yet.";
 
@@ -326,6 +334,206 @@ impl FrameSink for BatchSink {
     }
 }
 
+// ─── streaming sink + backend forwarder (STT3b) ─────────────────────────────
+
+/// One command from the capture/executor side to the Deepgram forwarder
+/// task that owns the backend session handle. A single ordered channel
+/// guarantees the mic-live `Start` is processed after every frame queued
+/// before it, and `Finish` after the flushed tail frame — capture stops
+/// (tail pushed) before the executor sends `Finish`.
+#[derive(Debug)]
+pub enum StreamCmd {
+    Push(Vec<u8>),
+    /// Mic-live signal: open the socket now (TS `session.connect()`,
+    /// `dictation.tsx:291`; backend `start()`).
+    Start,
+    /// Stop and settle with the assembled finals (TS `session.finish()`).
+    Finish,
+    /// Discard the run (TS `session.cancel()` resolving `""`).
+    Cancel,
+}
+
+/// A dictation settle failure as the bridge reports it: the exact message
+/// plus any finalized transcript a transport failure still carries (TS
+/// `DictationTransportError` appends its words before rejecting finish,
+/// `dictation.tsx:270`). Batch failures carry an empty transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DictationSettleFailure {
+    pub message: String,
+    pub transcript: String,
+}
+
+impl DictationSettleFailure {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transcript: String::new(),
+        }
+    }
+
+    pub fn from_transport(error: DictationTransportError) -> Self {
+        Self {
+            message: error.message,
+            transcript: error.transcript,
+        }
+    }
+}
+
+/// [`FrameSink`] for the Deepgram streaming engine (assessment §5-STT3b):
+/// every 2048-sample s16le frame goes straight to the forwarder channel
+/// (the backend driver's own 256-frame drop-oldest pre-open queue absorbs
+/// the socket-not-yet-open window — not reimplemented here). `push_frame`
+/// never blocks: a tokio unbounded send from the capture callback thread.
+pub struct StreamingSink {
+    tx: mpsc::UnboundedSender<StreamCmd>,
+    last_rms: f32,
+    frames: usize,
+}
+
+impl StreamingSink {
+    pub fn new(tx: mpsc::UnboundedSender<StreamCmd>) -> Self {
+        Self {
+            tx,
+            last_rms: 0.0,
+            frames: 0,
+        }
+    }
+
+    /// The mic-live signal (socket opens in the backend driver only now).
+    pub fn start(&self) {
+        let _ = self.tx.send(StreamCmd::Start);
+    }
+
+    pub fn request_finish(&self) {
+        let _ = self.tx.send(StreamCmd::Finish);
+    }
+
+    pub fn request_cancel(&self) {
+        let _ = self.tx.send(StreamCmd::Cancel);
+    }
+
+    /// Latest frame RMS; read by the STT3c meter tick.
+    #[allow(dead_code)]
+    pub fn last_rms(&self) -> f32 {
+        self.last_rms
+    }
+
+    /// Frames pushed this run (test/meter observability seam).
+    #[allow(dead_code)]
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+}
+
+impl FrameSink for StreamingSink {
+    fn push_frame(&mut self, pcm16le_16k: &[u8], rms: f32) {
+        self.last_rms = rms;
+        self.frames += 1;
+        // A gone receiver means the run already finished/cancelled; the
+        // backend ignores post-settle frames the same way.
+        let _ = self.tx.send(StreamCmd::Push(pcm16le_16k.to_vec()));
+    }
+}
+
+/// The recorder-facing surface of one live Deepgram session, as the
+/// forwarder drives it. Production is
+/// [`lh_server::stt::DeepgramSessionHandle`]; the boxed `finish` keeps
+/// this crate free of an async-trait dependency (the trait has exactly
+/// one production impl).
+pub trait StreamHandle: Send {
+    fn push_pcm(&mut self, frame: Vec<u8>);
+    fn start(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn finish(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<String, DictationTransportError>> + Send + '_>>;
+    fn cancel(&mut self);
+}
+
+impl StreamHandle for DeepgramSessionHandle {
+    fn push_pcm(&mut self, frame: Vec<u8>) {
+        DeepgramSessionHandle::push_pcm(self, frame);
+    }
+
+    fn start(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        // Fully-qualified inherent call: unqualified `self.start()` here
+        // would resolve to this trait method and recurse forever.
+        Box::pin(async move { DeepgramSessionHandle::start(self).await })
+    }
+
+    fn finish(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Result<String, DictationTransportError>> + Send + '_>> {
+        Box::pin(async move { DeepgramSessionHandle::finish(self).await })
+    }
+
+    fn cancel(&mut self) {
+        DeepgramSessionHandle::cancel(self);
+    }
+}
+
+/// Drive one streaming session from its command channel until it settles,
+/// cancels, or the channel closes (sink dropped). Runs on the lh-server
+/// Tokio runtime: the caller spawns it via the bridge's `handle.spawn`
+/// (the same mechanism every async `App` bridge method uses), which is
+/// also what makes the backend handle's internal `tokio::spawn` legal —
+/// the GPUI thread has no runtime context. On `Finish` the settle is
+/// reported exactly once; on `Cancel`/close the backend discards and no
+/// settle is reported (the executor already bumped its generation).
+pub async fn run_deepgram_forwarder<H, F>(
+    mut rx: mpsc::UnboundedReceiver<StreamCmd>,
+    mut handle: H,
+    on_settle: F,
+) where
+    H: StreamHandle,
+    F: FnOnce(Result<String, DictationSettleFailure>),
+{
+    loop {
+        match rx.recv().await {
+            Some(StreamCmd::Push(frame)) => handle.push_pcm(frame),
+            Some(StreamCmd::Start) => handle.start().await,
+            Some(StreamCmd::Finish) => {
+                let result = handle
+                    .finish()
+                    .await
+                    .map_err(DictationSettleFailure::from_transport);
+                on_settle(result);
+                return;
+            }
+            Some(StreamCmd::Cancel) | None => {
+                handle.cancel();
+                return;
+            }
+        }
+    }
+}
+
+/// Opens one backend Deepgram session for the executor and takes the
+/// command receiver. Production is [`BridgeStreamingOpener`]; tests
+/// record the channel instead. `open_stream` must be callable from the
+/// GPUI thread without entering a Tokio runtime.
+pub trait StreamingOpener: Send {
+    fn open_stream(&mut self, generation: u64, rx: mpsc::UnboundedReceiver<StreamCmd>);
+}
+
+/// Production opener: spawns the session + forwarder on the bridge's
+/// Tokio handle (`BackendBridge::start_deepgram_stream`), so
+/// `DeepgramSessionHandle::spawn` runs inside the lh-server runtime.
+pub struct BridgeStreamingOpener {
+    bridge: BackendBridge,
+}
+
+impl BridgeStreamingOpener {
+    pub fn new(bridge: BackendBridge) -> Self {
+        Self { bridge }
+    }
+}
+
+impl StreamingOpener for BridgeStreamingOpener {
+    fn open_stream(&mut self, generation: u64, rx: mpsc::UnboundedReceiver<StreamCmd>) {
+        self.bridge.start_deepgram_stream(generation, rx);
+    }
+}
+
 // ─── production capture: cpal ───────────────────────────────────────────────
 
 trait ToF32: Copy {
@@ -545,9 +753,9 @@ pub struct DictationRefusal {
 /// Refuse missing setup before opening the mic, mirroring
 /// `startDictationSession` (`components/dictation-engines.ts:198-218`):
 /// no engine, keyless Deepgram, unconfigured custom, missing cloud key —
-/// and, STT3a-only, Deepgram itself (streaming is STT3b; the batch
-/// backend 404s it) and Parakeet (backend honestly unavailable until
-/// STT4, message from the backend constant).
+/// and Parakeet (backend honestly unavailable until STT4, message from
+/// the backend constant). Keyed Deepgram passes the gate (STT3b streams
+/// it); the batch-only entry refuses it separately for lack of an opener.
 fn pre_mic_refusal(snapshot: &RecordingSnapshot) -> Option<DictationRefusal> {
     let setup = |message: &str| {
         Some(DictationRefusal {
@@ -559,7 +767,7 @@ fn pre_mic_refusal(snapshot: &RecordingSnapshot) -> Option<DictationRefusal> {
         None => setup(ERR_NO_ENGINE),
         Some(DictationEngine::Deepgram) => {
             if snapshot.deepgram_key_present {
-                setup(ERR_DEEPGRAM_NOT_YET)
+                None
             } else {
                 setup(ERR_KEYLESS_DEEPGRAM)
             }
@@ -600,19 +808,28 @@ pub struct BatchJob {
     pub pcm: Vec<u8>,
 }
 
-/// STT3a executor for [`RecorderMachine`] effects over the batch path.
-/// Single destination (the composer, machine id `"main"`) in STT3a;
-/// question/side destinations arrive with STT3b/3c (assessment §2.3).
-/// The machine owns transition law; this struct owns the capture, the PCM
-/// sink, and the recording-time snapshot.
+/// Executor for [`RecorderMachine`] effects over the batch (non-Deepgram)
+/// and streaming (Deepgram, STT3b) paths. Single destination (the
+/// composer, machine id `"main"`); question/side destinations arrive with
+/// their features. The machine owns transition law; this struct owns the
+/// capture, the active sink (batch PCM or streaming channel), and the
+/// recording-time snapshot.
 pub struct DictationExecutor {
     machine: RecorderMachine,
     capture: Option<Box<dyn AudioCapture>>,
     sink: Option<Arc<Mutex<BatchSink>>>,
+    stream_sink: Option<Arc<Mutex<StreamingSink>>>,
     snapshot: Option<RecordingSnapshot>,
     setup_error: bool,
-    /// A batch job is in flight (phase `Stopping` awaiting settle).
+    /// A batch job / streaming finish is in flight (phase `Stopping`
+    /// awaiting settle).
     in_flight: bool,
+    /// Generation of a submit (composer send) waiting for this run to
+    /// settle — the finish-before-submit gate (oracle `finishFor`,
+    /// `dictation.tsx:315`). Cleared when the submit is taken, when the
+    /// settle fails (draft retained, explicit resend — continuations
+    /// law), and on cancel/navigation.
+    pending_submit_gen: Option<u64>,
 }
 
 impl Default for DictationExecutor {
@@ -651,15 +868,40 @@ fn take_sink_pcm(sink: Option<Arc<Mutex<BatchSink>>>) -> Vec<u8> {
     }
 }
 
+fn stream_sink_last_rms(sink: &Option<Arc<Mutex<StreamingSink>>>) -> f32 {
+    match sink {
+        Some(s) => match s.lock() {
+            Ok(g) => g.last_rms(),
+            Err(e) => e.into_inner().last_rms(),
+        },
+        None => 0.0,
+    }
+}
+
+fn with_stream_sink<R>(
+    sink: &Option<Arc<Mutex<StreamingSink>>>,
+    f: impl FnOnce(&mut StreamingSink) -> R,
+) -> Option<R> {
+    match sink {
+        Some(s) => match s.lock() {
+            Ok(mut g) => Some(f(&mut g)),
+            Err(e) => Some(f(&mut e.into_inner())),
+        },
+        None => None,
+    }
+}
+
 impl DictationExecutor {
     pub fn new() -> Self {
         Self {
             machine: RecorderMachine::new(),
             capture: None,
             sink: None,
+            stream_sink: None,
             snapshot: None,
             setup_error: false,
             in_flight: false,
+            pending_submit_gen: None,
         }
     }
 
@@ -683,16 +925,59 @@ impl DictationExecutor {
     /// Last frame RMS from the live sink (STT3c meter input).
     #[allow(dead_code)]
     pub fn last_rms(&self) -> f32 {
-        sink_last_rms(&self.sink)
+        if self.stream_sink.is_some() {
+            stream_sink_last_rms(&self.stream_sink)
+        } else {
+            sink_last_rms(&self.sink)
+        }
     }
 
-    /// Idle → capture live. Pre-mic refusals and capture-open failures
-    /// settle back to idle with `error` set; the capture is never opened
-    /// on refusal (`tests/dictation-flow.test.tsx:258`).
+    /// Whether the live run streams (Deepgram) rather than batches.
+    #[allow(dead_code)]
+    pub fn is_streaming(&self) -> bool {
+        self.stream_sink.is_some()
+    }
+
+    /// Batch entry: idle → capture live for a non-Deepgram engine.
+    /// Pre-mic refusals and capture-open failures settle back to idle
+    /// with `error` set; the capture is never opened on refusal
+    /// (`tests/dictation-flow.test.tsx:258`). Keyed Deepgram refuses
+    /// here for lack of a streaming opener ([`ERR_DEEPGRAM_NOT_YET`]);
+    /// the production toggle uses [`Self::start_streaming`] for it.
     pub fn start(
         &mut self,
         snapshot: RecordingSnapshot,
+        capture: Box<dyn AudioCapture>,
+    ) -> Result<u64, DictationRefusal> {
+        self.start_inner(snapshot, capture, None)
+    }
+
+    /// Streaming entry (Deepgram engine, STT3b): open the backend
+    /// session via `opener` (spawned inside the lh-server Tokio runtime
+    /// by the production bridge opener), start capture into a
+    /// [`StreamingSink`], then send the mic-live `Start` — the backend
+    /// socket opens only then, queuing any frames already pushed
+    /// (oracle order: session → mic/graph live → `session.connect()`,
+    /// `dictation.tsx:261-291`). No `on_ready` is folded in: the server
+    /// session exposes no ready callback to this layer (STT3b scope =
+    /// mint hunks only), so the machine stays `Connecting` — which the
+    /// toggle, stop, and finish paths treat exactly like `Recording`,
+    /// and the oracle `DictationBar` likewise has no connecting label
+    /// (active = Stop pill, `dictation.tsx:365-369`).
+    pub fn start_streaming(
+        &mut self,
+        snapshot: RecordingSnapshot,
+        capture: Box<dyn AudioCapture>,
+        opener: &mut dyn StreamingOpener,
+    ) -> Result<u64, DictationRefusal> {
+        self.start_inner(snapshot, capture, Some(opener))
+    }
+
+    fn start_inner(
+        &mut self,
+        snapshot: RecordingSnapshot,
         mut capture: Box<dyn AudioCapture>,
+        opener: Option<&mut dyn StreamingOpener>,
     ) -> Result<u64, DictationRefusal> {
         if self.machine.phase != RecorderPhase::Idle {
             return Ok(self.machine.generation);
@@ -722,6 +1007,43 @@ impl DictationExecutor {
                 return Err(refusal);
             }
         };
+        if engine == DictationEngine::Deepgram {
+            let Some(opener) = opener else {
+                // Batch-only entry: no streaming opener, no batch path.
+                self.machine.on_session_error(gen, "", ERR_DEEPGRAM_NOT_YET);
+                self.setup_error = true;
+                return Err(DictationRefusal {
+                    message: ERR_DEEPGRAM_NOT_YET.to_string(),
+                    setup: true,
+                });
+            };
+            // Spawn the backend session first (warm mint kicks off
+            // concurrently inside the runtime); frames pushed before the
+            // mic-live Start queue backend-side, drop-oldest at 256.
+            let (tx, rx) = mpsc::unbounded_channel();
+            opener.open_stream(gen, rx);
+            let sink = Arc::new(Mutex::new(StreamingSink::new(tx)));
+            return match capture.start(Box::new(Arc::clone(&sink))) {
+                Ok(()) => {
+                    self.capture = Some(capture);
+                    self.stream_sink = Some(Arc::clone(&sink));
+                    self.snapshot = Some(snapshot);
+                    self.setup_error = false;
+                    self.in_flight = false;
+                    // Mic graph is live: signal the socket to open.
+                    with_stream_sink(&self.stream_sink, |s| s.start());
+                    Ok(gen)
+                }
+                Err(_) => {
+                    with_stream_sink(&Some(sink), |s| s.request_cancel());
+                    self.machine.on_session_error(gen, "", ERR_MIC_DENIED);
+                    Err(DictationRefusal {
+                        message: ERR_MIC_DENIED.to_string(),
+                        setup: false,
+                    })
+                }
+            };
+        }
         let sink = Arc::new(Mutex::new(BatchSink::new()));
         match capture.start(Box::new(Arc::clone(&sink))) {
             Ok(()) => {
@@ -746,17 +1068,30 @@ impl DictationExecutor {
         }
     }
 
-    /// Stop capture and produce the batch job. Idempotent: a second stop
-    /// while the job is in flight is a no-op (oracle toggle during
-    /// `stopping` does nothing, `components/dictation.tsx:322-325`).
-    /// An empty recording settles `Ok("")` with no upload, exactly like
-    /// the oracle batch session (`dictation-engines.ts:181`).
+    /// Stop capture. Batch: produce the batch job (empty settles
+    /// `Ok("")` with no upload, exactly like the oracle batch session,
+    /// `dictation-engines.ts:181`). Streaming: flush the tail frame into
+    /// the sink channel, then queue `Finish` after it (same channel =
+    /// ordering) and return no job — the forwarder settles
+    /// asynchronously and the result arrives as a settle event.
+    /// Idempotent: a second stop while in flight is a no-op (oracle
+    /// toggle during `stopping` does nothing, `dictation.tsx:322-325`).
     pub fn stop(&mut self) -> Option<BatchJob> {
         if self.in_flight || self.machine.phase == RecorderPhase::Idle {
             return None;
         }
         let gen = self.machine.generation;
         self.machine.stop(gen);
+        if self.stream_sink.is_some() {
+            if let Some(mut capture) = self.capture.take() {
+                capture.stop();
+            }
+            with_stream_sink(&self.stream_sink, |s| s.request_finish());
+            self.stream_sink = None;
+            self.snapshot = None;
+            self.in_flight = true;
+            return None;
+        }
         if let Some(mut capture) = self.capture.take() {
             capture.stop();
         }
@@ -819,7 +1154,10 @@ impl DictationExecutor {
     }
 
     /// Cancel from any active phase: capture stops, PCM is discarded, the
-    /// generation bumps so a late batch settle appends nothing.
+    /// generation bumps so a late settle appends nothing, and a pending
+    /// finish-before-submit is dropped (navigation/cancel discards —
+    /// STT3a law). Streaming additionally queues `Cancel` after the
+    /// capture tail: the backend settles `Ok("")` discarding all finals.
     /// parity: learnharness/tests/dictation-flow.test.tsx:191 — spec 06 §2.10
     pub fn cancel(&mut self) {
         if self.machine.phase == RecorderPhase::Idle {
@@ -830,43 +1168,150 @@ impl DictationExecutor {
         if let Some(mut capture) = self.capture.take() {
             capture.stop();
         }
+        if self.stream_sink.is_some() {
+            with_stream_sink(&self.stream_sink, |s| s.request_cancel());
+        }
+        self.stream_sink = None;
         self.sink = None;
         self.snapshot = None;
         self.in_flight = false;
         self.setup_error = false;
+        self.pending_submit_gen = None;
     }
 
-    /// A batch settle landed: fold through the machine (stale generations
-    /// are ignored completely) and hand the effects to the caller.
+    /// Finish-before-submit gate (oracle `finishFor("main")`,
+    /// `dictation.tsx:315-316`): a composer submit while this run is
+    /// active must wait for its settle — the transcript lands in the
+    /// field first, then the submit proceeds reading the updated value.
+    /// Idle (nothing to wait for; wrong-destination finishes resolve at
+    /// once in the oracle, and the composer is this executor's only
+    /// destination) → `Proceed`. Active → stop now (dispatching the
+    /// batch job when one is produced) and `Wait`; the caller must not
+    /// submit until [`Self::take_pending_submit`] fires after settle.
+    /// An empty batch recording settles synchronously inside `stop`,
+    /// so it resolves `Proceed` immediately.
+    /// parity: learnharness/tests/dictation-continuations.test.tsx:98-119 — spec 06 §2.10
+    pub fn begin_finish_for_submit(&mut self) -> SubmitGate {
+        match self.machine.phase {
+            RecorderPhase::Idle => {
+                self.pending_submit_gen = None;
+                SubmitGate::Proceed
+            }
+            RecorderPhase::Stopping => {
+                self.pending_submit_gen = Some(self.machine.generation);
+                SubmitGate::Wait(None)
+            }
+            RecorderPhase::Connecting | RecorderPhase::Recording => {
+                self.pending_submit_gen = Some(self.machine.generation);
+                let job = self.stop();
+                if self.machine.phase == RecorderPhase::Idle {
+                    self.pending_submit_gen = None;
+                    SubmitGate::Proceed
+                } else {
+                    SubmitGate::Wait(job)
+                }
+            }
+        }
+    }
+
+    /// After a settle has been folded in (and any transcript appended):
+    /// has a gated submit cleared to run? Fires once, only on a
+    /// successful settle back to idle. A failed settle clears the gate
+    /// (draft retained; the user resends explicitly — oracle
+    /// continuations law, `dictation-continuations.test.tsx:116`).
+    pub fn take_pending_submit(&mut self) -> bool {
+        if self.machine.phase != RecorderPhase::Idle || self.machine.error.is_some() {
+            return false;
+        }
+        self.pending_submit_gen.take().is_some()
+    }
+
+    /// A settle landed: fold through the machine (stale generations are
+    /// ignored completely) and hand the effects to the caller. This is
+    /// the one settle shape both engines share; the batch/stream
+    /// wrappers below adapt their result types to it.
     /// parity: learnharness/tests/dictation-flow.test.tsx:204 — a failed
-    /// batch is a visible error, never a successful empty transcript.
+    /// transcription is a visible error, never a successful empty text.
+    pub fn on_dictation_settled(
+        &mut self,
+        gen: u64,
+        result: Result<String, DictationSettleFailure>,
+    ) -> Vec<RecorderEffect> {
+        let current = gen == self.machine.generation;
+        match result {
+            Ok(text) => {
+                if current {
+                    self.in_flight = false;
+                }
+                self.machine.on_session_result(gen, &text)
+            }
+            Err(failure) => {
+                if current {
+                    self.in_flight = false;
+                    self.setup_error = failure.message == ERR_KEYLESS_DEEPGRAM;
+                    // Failed speech aborts a gated submit (its waiter
+                    // rejects in the oracle); the draft — including any
+                    // carried transcript appended by the machine — is
+                    // retained for an explicit resend.
+                    if self.pending_submit_gen == Some(gen) {
+                        self.pending_submit_gen = None;
+                    }
+                }
+                self.machine
+                    .on_session_error(gen, &failure.transcript, &failure.message)
+            }
+        }
+    }
+
+    /// Batch settle adapter (STT3a semantics unchanged: a plain error
+    /// message, never a transcript). Production goes through
+    /// [`Self::on_dictation_settled`]; kept as the executor test seam.
+    /// parity: learnharness/tests/dictation-flow.test.tsx:204 — spec 06 §2.10
+    #[allow(dead_code)]
     pub fn on_batch_settled(
         &mut self,
         gen: u64,
         result: Result<String, String>,
     ) -> Vec<RecorderEffect> {
-        if gen == self.machine.generation {
-            self.in_flight = false;
-        }
-        match result {
-            Ok(text) => self.machine.on_session_result(gen, &text),
-            Err(message) => {
-                self.setup_error = false;
-                self.machine.on_session_error(gen, "", &message)
-            }
-        }
+        self.on_dictation_settled(gen, result.map_err(DictationSettleFailure::new))
     }
+
+    /// Streaming settle adapter: a transport failure still appends its
+    /// finalized transcript and surfaces its message (oracle
+    /// `DictationTransportError` arm, `dictation.tsx:270`). Production
+    /// goes through [`Self::on_dictation_settled`]; kept as the test seam.
+    /// parity: learnharness/tests/dictation-flow.test.tsx:215 — spec 06 §2.10
+    #[allow(dead_code)]
+    pub fn on_stream_settled(
+        &mut self,
+        gen: u64,
+        result: Result<String, DictationTransportError>,
+    ) -> Vec<RecorderEffect> {
+        self.on_dictation_settled(gen, result.map_err(DictationSettleFailure::from_transport))
+    }
+}
+
+/// Outcome of [`DictationExecutor::begin_finish_for_submit`].
+#[derive(Debug, PartialEq)]
+pub enum SubmitGate {
+    /// Nothing to wait for: submit now.
+    Proceed,
+    /// Submit is gated on the run's settle. `Some(job)` (batch only)
+    /// must be dispatched by the caller before returning.
+    Wait(Option<BatchJob>),
 }
 
 // ─── GPUI wiring (composer toggle + end-append insert) ──────────────────────
 
 impl LearnHarnessApp {
-    /// The stats-bar Dictate slot toggle (STT3a batch scope):
+    /// The stats-bar Dictate slot toggle:
     /// idle → snapshot settings fresh, refuse missing setup before the
-    /// mic, start capture; recording → stop, transcribe, insert at settle;
-    /// stopping → no-op. A setup-error label clicks through to Settings
-    /// Providers (the dictation settings row itself is inert in GPUI —
-    /// assessment blocker 6), mirroring the oracle keyless deep-link.
+    /// mic, start capture (Deepgram streams via the bridge opener,
+    /// other engines batch); recording → stop (batch: transcribe;
+    /// streaming: finish), insert at settle; stopping → no-op. A
+    /// setup-error label clicks through to Settings Providers (the
+    /// dictation settings row itself is inert in GPUI — assessment
+    /// blocker 6), mirroring the oracle keyless deep-link.
     pub fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.dictation.phase() {
             RecorderPhase::Idle => {
@@ -884,7 +1329,17 @@ impl LearnHarnessApp {
                     cx.notify();
                     return;
                 };
-                match self.dictation.start(snapshot, Box::new(CpalCapture::new())) {
+                let started = if snapshot.engine == Some(DictationEngine::Deepgram) {
+                    let mut opener = BridgeStreamingOpener::new(self.bridge.clone());
+                    self.dictation.start_streaming(
+                        snapshot,
+                        Box::new(CpalCapture::new()),
+                        &mut opener,
+                    )
+                } else {
+                    self.dictation.start(snapshot, Box::new(CpalCapture::new()))
+                };
+                match started {
                     Ok(_) => {
                         if let Some(job) = self.dictation.poll_limit() {
                             self.dispatch_batch_job(job);
@@ -907,7 +1362,7 @@ impl LearnHarnessApp {
         }
     }
 
-    fn dispatch_batch_job(&mut self, job: BatchJob) {
+    pub(crate) fn dispatch_batch_job(&mut self, job: BatchJob) {
         self.bridge
             .transcribe_batch(job.generation, job.engine_id, job.config, job.pcm);
     }
@@ -921,30 +1376,47 @@ impl LearnHarnessApp {
         cx.notify();
     }
 
-    /// Batch settle → machine effects → end-append insert into the
-    /// composer (`join_dictation` + `set_value`; read-modify-write at
-    /// settle time, never a stale mirror).
+    /// Settle (batch or streaming) → machine effects → end-append insert
+    /// into the composer (`join_dictation` + `set_value`; read-modify-write
+    /// at settle time, never a stale mirror), warm the next Deepgram
+    /// token, and finally release a gated composer submit — the
+    /// transcript is in the field before the submit reads it
+    /// (finish-before-submit, oracle `finish` waiter law
+    /// `dictation.tsx:307-316`).
     /// parity: learnharness/components/chat.tsx:972 — spec 06 §2.10
     pub(crate) fn handle_dictation_settled(
         &mut self,
         generation: u64,
-        result: Result<String, String>,
+        result: Result<String, DictationSettleFailure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let effects = self.dictation.on_batch_settled(generation, result);
+        let effects = self.dictation.on_dictation_settled(generation, result);
         for effect in effects {
-            if let RecorderEffect::AppendText { text, .. } = effect {
-                let current = self.composer_input.read(cx).value().to_string();
-                let joined = join_dictation(&current, &text);
-                self.composer_input.update(cx, |input, cx| {
-                    input.set_value(joined, window, cx);
-                });
-                self.composer_input.focus_handle(cx).focus(window, cx);
+            match effect {
+                RecorderEffect::AppendText { text, .. } => {
+                    let current = self.composer_input.read(cx).value().to_string();
+                    let joined = join_dictation(&current, &text);
+                    self.composer_input.update(cx, |input, cx| {
+                        input.set_value(joined, window, cx);
+                    });
+                    self.composer_input.focus_handle(cx).focus(window, cx);
+                }
+                // TS: `warmDeepgram()` after a Deepgram-owned cleanup
+                // (`dictation.tsx:212`) — refreshes the App-level cache.
+                RecorderEffect::WarmToken => self.bridge.warm_deepgram(),
+                _ => {}
             }
         }
         if let Some(message) = self.dictation.error().map(str::to_string) {
             self.action_error = Some(message);
+        }
+        if self.dictation.take_pending_submit() {
+            // The gated submit now reads the field with the transcript
+            // appended; submit_composer rechecks its guards and finds
+            // the dictation idle (→ Proceed).
+            self.submit_composer(window, cx);
+            return;
         }
         cx.notify();
     }
@@ -955,15 +1427,26 @@ mod tests {
     // Targeted imports only: `use super::*` would re-export gpui-kit's
     // `test` proc-macro over the builtin #[test] (recursion-limit error).
     use super::{
-        downmix_mono, pre_mic_refusal, AudioCapture, BatchSink, CaptureError, CapturePipeline,
-        DictationExecutor, FrameSink, LinearResampler, RecordingSnapshot, ERR_CUSTOM_UNCONFIGURED,
-        ERR_DEEPGRAM_NOT_YET, ERR_KEYLESS_DEEPGRAM, ERR_MIC_DENIED, ERR_NO_ENGINE,
+        downmix_mono, pre_mic_refusal, run_deepgram_forwarder, AudioCapture, BatchSink,
+        CaptureError, CapturePipeline, DictationExecutor, FrameSink, LinearResampler,
+        RecordingSnapshot, StreamCmd, StreamingOpener, StreamingSink, SubmitGate,
+        ERR_CUSTOM_UNCONFIGURED, ERR_DEEPGRAM_NOT_YET, ERR_KEYLESS_DEEPGRAM, ERR_MIC_DENIED,
+        ERR_NO_ENGINE,
     };
     use lh_core::dictation::{
-        join_dictation, DictationEngine, RecorderEffect, RecorderPhase, DICTATION_MAX_PCM_BYTES,
+        join_dictation, DictationEngine, DictationTransportError, RecorderEffect, RecorderPhase,
+        DICTATION_MAX_PCM_BYTES,
     };
+    use lh_server::stt::{
+        DeepgramConn, DeepgramMint, DeepgramRecv, DeepgramSessionConfig, DeepgramSessionHandle,
+        DeepgramSocket,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
 
     /// Deterministic test capture: replays scripted device chunks through
     /// the production pipeline into the sink, all at `start` (test pace).
@@ -1254,6 +1737,13 @@ mod tests {
         }
         // Configured groq passes the gate.
         assert!(pre_mic_refusal(&groq_snapshot()).is_none());
+        // STT3b: keyed Deepgram passes the pre-mic gate (it streams);
+        // the batch-only start() above still refused it for lack of an
+        // opener, keyless Deepgram keeps the oracle keyless line.
+        let mut keyed = groq_snapshot();
+        keyed.engine = Some(DictationEngine::Deepgram);
+        keyed.deepgram_key_present = true;
+        assert!(pre_mic_refusal(&keyed).is_none());
     }
 
     #[test]
@@ -1434,5 +1924,631 @@ mod tests {
                 .any(|e| matches!(e, RecorderEffect::AppendText { .. })));
             assert_eq!(exec.phase(), RecorderPhase::Idle);
         }
+    }
+
+    // ─── STT3b streaming executor tests ─────────────────────────────────────
+
+    fn deepgram_snapshot(key_present: bool) -> RecordingSnapshot {
+        RecordingSnapshot {
+            engine: Some(DictationEngine::Deepgram),
+            language: "en".into(),
+            custom_base_url: String::new(),
+            custom_model: String::new(),
+            groq_model: String::new(),
+            deepgram_key_present: key_present,
+            keys_present: vec![],
+        }
+    }
+
+    /// Records the command channel instead of spawning a backend
+    /// session; the test drains it synchronously with `try_recv`.
+    struct FakeOpener {
+        rx: Option<mpsc::UnboundedReceiver<StreamCmd>>,
+        opened: Vec<u64>,
+    }
+
+    impl FakeOpener {
+        fn new() -> Self {
+            Self {
+                rx: None,
+                opened: Vec::new(),
+            }
+        }
+
+        fn drain(&mut self) -> Vec<StreamCmd> {
+            let mut out = Vec::new();
+            let rx = self.rx.as_mut().expect("opener must have opened");
+            while let Ok(cmd) = rx.try_recv() {
+                out.push(cmd);
+            }
+            out
+        }
+    }
+
+    impl StreamingOpener for FakeOpener {
+        fn open_stream(&mut self, generation: u64, rx: mpsc::UnboundedReceiver<StreamCmd>) {
+            self.opened.push(generation);
+            self.rx = Some(rx);
+        }
+    }
+
+    fn push_payloads(cmds: &[StreamCmd]) -> Vec<Vec<u8>> {
+        cmds.iter()
+            .filter_map(|c| match c {
+                StreamCmd::Push(frame) => Some(frame.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // parity: learnharness/components/dictation.tsx:261-291 — session
+    // opens, capture frames flow, then the mic-live connect; stop flushes
+    // the tail frame before finishing. Backend law (socket post-start,
+    // pre-open queue) is the lh-server driver's, proven in stt_stream.rs.
+    #[test]
+    fn streaming_frames_flow_before_start_and_tail_before_finish() {
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                &mut opener,
+            )
+            .expect("streaming start");
+        assert_eq!(opener.opened, vec![gen]);
+        assert!(exec.is_streaming());
+        // No ready-fold in STT3b: Connecting until settle (toggle/stop
+        // treat it like Recording; the UI labels both Stop).
+        assert_eq!(exec.phase(), RecorderPhase::Connecting);
+
+        let cmds = opener.drain();
+        assert_eq!(cmds.len(), 2, "{cmds:?}");
+        assert!(matches!(&cmds[0], StreamCmd::Push(f) if f.len() == 4096));
+        assert!(matches!(cmds[1], StreamCmd::Start), "{cmds:?}");
+
+        // Reference run through the production pipeline into a recording
+        // sink: the streaming payloads must be byte-identical.
+        let mut pipeline = CapturePipeline::new(1, 16000);
+        let mut reference = RecordingSink::default();
+        pipeline.push_interleaved(&vec![0.25f32; 4000], &mut reference);
+        pipeline.flush(&mut reference);
+
+        assert!(
+            exec.stop().is_none(),
+            "streaming stop produces no batch job"
+        );
+        assert_eq!(exec.phase(), RecorderPhase::Stopping);
+        let cmds2 = opener.drain();
+        assert_eq!(cmds2.len(), 2, "{cmds2:?}");
+        assert!(matches!(&cmds2[0], StreamCmd::Push(f) if f.len() == 1952 * 2));
+        assert!(matches!(cmds2[1], StreamCmd::Finish), "{cmds2:?}");
+
+        let mut all = push_payloads(&cmds);
+        all.extend(push_payloads(&cmds2));
+        assert_eq!(all, reference.frames);
+
+        let effects = exec.on_stream_settled(gen, Ok("final words".into()));
+        assert_eq!(
+            effects,
+            vec![
+                RecorderEffect::AppendText {
+                    dest: "main".into(),
+                    text: "final words".into(),
+                },
+                // Warm-token effect follows the append for Deepgram runs
+                // (the app-level handler refreshes the shared mint).
+                RecorderEffect::WarmToken,
+            ]
+        );
+        assert_eq!(exec.phase(), RecorderPhase::Idle);
+        assert_eq!(exec.error(), None);
+        let effects2 = exec.on_stream_settled(gen, Ok("final words".into()));
+        assert!(effects2.is_empty(), "re-settle never appends twice");
+    }
+
+    // parity: learnharness/tests/dictation-flow.test.tsx:258 — keyless
+    // Deepgram keeps the oracle refusal/deep-link before the mic, and
+    // crucially no backend session is opened either.
+    #[test]
+    fn keyless_deepgram_streaming_refuses_before_mic_and_opens_nothing() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let refusal = exec
+            .start_streaming(
+                deepgram_snapshot(false),
+                Box::new(ScriptedCapture::with_probe(
+                    1,
+                    16000,
+                    vec![vec![0.0; 16]],
+                    Arc::clone(&starts),
+                )),
+                &mut opener,
+            )
+            .expect_err("keyless refusal");
+        assert_eq!(refusal.message, ERR_KEYLESS_DEEPGRAM);
+        assert!(refusal.setup);
+        assert_eq!(starts.load(Ordering::SeqCst), 0, "capture never opens");
+        assert!(opener.opened.is_empty(), "no session opens on refusal");
+        assert_eq!(exec.phase(), RecorderPhase::Idle);
+    }
+
+    // parity: learnharness/tests/dictation-flow.test.tsx:191 — cancel
+    // (Esc/navigation gesture: cleanup with no text,
+    // dictation.tsx:306) discards; a late settle appends nothing.
+    #[test]
+    fn streaming_cancel_discards_and_late_settle_is_ignored() {
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                &mut opener,
+            )
+            .expect("streaming start");
+        let _ = opener.drain();
+        exec.cancel();
+        assert_eq!(exec.phase(), RecorderPhase::Idle);
+        assert!(!exec.is_streaming());
+        let cmds = opener.drain();
+        assert!(
+            matches!(cmds.last(), Some(StreamCmd::Cancel)),
+            "cancel cmd queued after the capture tail: {cmds:?}"
+        );
+        let effects = exec.on_stream_settled(gen, Ok("late words".into()));
+        assert!(effects.is_empty(), "{effects:?}");
+    }
+
+    // parity: learnharness/tests/dictation-flow.test.tsx:215 — terminal
+    // streaming failure appends its finalized words and errors; the
+    // keyless mint failure is a setup (deep-link) error.
+    #[test]
+    fn streaming_transport_error_appends_finals_and_keyless_is_setup() {
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 2048]])),
+                &mut opener,
+            )
+            .expect("streaming start");
+        assert!(exec.stop().is_none());
+        let effects = exec.on_stream_settled(
+            gen,
+            Err(DictationTransportError::new(
+                "partial words",
+                "Deepgram connection lost (1006)",
+            )),
+        );
+        assert_eq!(
+            effects[0],
+            RecorderEffect::AppendText {
+                dest: "main".into(),
+                text: "partial words".into(),
+            }
+        );
+        assert_eq!(exec.error(), Some("Deepgram connection lost (1006)"));
+        assert!(!exec.error_is_setup());
+        assert_eq!(exec.phase(), RecorderPhase::Idle);
+
+        // Keyless mint failure at settle time: setup/deep-link class.
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 2048]])),
+                &mut opener,
+            )
+            .expect("streaming start");
+        assert!(exec.stop().is_none());
+        let _ = exec.on_stream_settled(
+            gen,
+            Err(DictationTransportError::new("", ERR_KEYLESS_DEEPGRAM)),
+        );
+        assert!(exec.error_is_setup());
+    }
+
+    // parity: learnharness/tests/dictation-continuations.test.tsx:98-119 —
+    // a submit during recording finishes first: blocked until settle,
+    // transcript precedes it; failed speech aborts it (draft retained).
+    #[test]
+    fn finish_before_submit_blocks_until_settle_then_transcript_precedes() {
+        // Batch engine.
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start(
+                groq_snapshot(),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+            )
+            .expect("start");
+        match exec.begin_finish_for_submit() {
+            SubmitGate::Wait(Some(job)) => {
+                assert_eq!(job.generation, gen);
+                assert_eq!(job.engine_id, "groq");
+            }
+            other => panic!("expected Wait(Some(job)), got {other:?}"),
+        }
+        assert_eq!(exec.phase(), RecorderPhase::Stopping);
+        assert!(!exec.take_pending_submit(), "still gated while stopping");
+        let effects = exec.on_batch_settled(gen, Ok("dictated words".into()));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, RecorderEffect::AppendText { .. })));
+        assert!(exec.take_pending_submit(), "released after settle+append");
+        assert!(!exec.take_pending_submit(), "fires exactly once");
+
+        // Streaming engine.
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                &mut opener,
+            )
+            .expect("streaming start");
+        assert_eq!(exec.begin_finish_for_submit(), SubmitGate::Wait(None));
+        let cmds = opener.drain();
+        assert!(matches!(cmds.last(), Some(StreamCmd::Finish)), "{cmds:?}");
+        assert!(!exec.take_pending_submit());
+        let effects = exec.on_stream_settled(gen, Ok("streamed words".into()));
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, RecorderEffect::AppendText { .. })));
+        assert!(exec.take_pending_submit());
+
+        // Idle proceeds immediately; empty batch recording too.
+        let mut idle = DictationExecutor::new();
+        assert_eq!(idle.begin_finish_for_submit(), SubmitGate::Proceed);
+        let mut exec = DictationExecutor::new();
+        exec.start(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, Vec::new())),
+        )
+        .expect("start");
+        assert_eq!(exec.begin_finish_for_submit(), SubmitGate::Proceed);
+        assert_eq!(exec.phase(), RecorderPhase::Idle);
+    }
+
+    // parity: learnharness/tests/dictation-continuations.test.tsx:109-119 —
+    // failed speech aborts the gated submit; cancel/navigation drops it.
+    #[test]
+    fn finish_before_submit_aborts_on_failure_and_drops_on_cancel() {
+        // Batch failure: no append, gate cleared, error visible.
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start(
+                groq_snapshot(),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+            )
+            .expect("start");
+        assert!(matches!(
+            exec.begin_finish_for_submit(),
+            SubmitGate::Wait(Some(_))
+        ));
+        let effects = exec.on_batch_settled(gen, Err("Transcription failed".into()));
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, RecorderEffect::AppendText { .. })));
+        assert!(!exec.take_pending_submit());
+        assert_eq!(exec.error(), Some("Transcription failed"));
+
+        // Streaming transport failure: finals append (draft retains
+        // them) but the submit still aborts.
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 2048]])),
+                &mut opener,
+            )
+            .expect("streaming start");
+        assert_eq!(exec.begin_finish_for_submit(), SubmitGate::Wait(None));
+        let effects = exec.on_stream_settled(
+            gen,
+            Err(DictationTransportError::new("partial", "connection lost")),
+        );
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e, RecorderEffect::AppendText { .. })));
+        assert!(!exec.take_pending_submit(), "failure aborts the submit");
+
+        // Cancel while gated: pending submit dropped, late settle ignored.
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 2048]])),
+                &mut opener,
+            )
+            .expect("streaming start");
+        assert_eq!(exec.begin_finish_for_submit(), SubmitGate::Wait(None));
+        exec.cancel();
+        assert!(!exec.take_pending_submit());
+        let effects = exec.on_stream_settled(gen, Ok("late".into()));
+        assert!(effects.is_empty());
+        assert!(!exec.take_pending_submit());
+    }
+
+    // ─── STT3b integration: production pipeline + real backend handle ──────
+    // Fake socket/mint mirror the lh-server stt_stream.rs fakes (that
+    // suite owns the driver-level law); here the real
+    // DeepgramSessionHandle is driven through StreamingSink + forwarder.
+    // Manual trait impls: lh-app has no async-trait dependency.
+
+    enum FakeMsg {
+        Text(String),
+        Closed(u16),
+    }
+
+    #[derive(Default)]
+    struct FakeConnState {
+        sent_text: Mutex<Vec<String>>,
+        sent_binary: Mutex<Vec<Vec<u8>>>,
+        closed: Mutex<bool>,
+        inbox_tx: Mutex<Option<mpsc::UnboundedSender<FakeMsg>>>,
+    }
+
+    impl FakeConnState {
+        fn sent_text(&self) -> Vec<String> {
+            self.sent_text.lock().unwrap().clone()
+        }
+        fn sent_binary(&self) -> Vec<Vec<u8>> {
+            self.sent_binary.lock().unwrap().clone()
+        }
+        fn is_closed(&self) -> bool {
+            *self.closed.lock().unwrap()
+        }
+        fn send_final(&self, text: &str) {
+            let msg = serde_json::json!({"type": "Results", "is_final": true,
+                "channel": {"alternatives": [{"transcript": text}]}})
+            .to_string();
+            if let Some(tx) = self.inbox_tx.lock().unwrap().as_ref() {
+                let _ = tx.send(FakeMsg::Text(msg));
+            }
+        }
+    }
+
+    struct FakeConn {
+        state: Arc<FakeConnState>,
+        inbox: mpsc::UnboundedReceiver<FakeMsg>,
+    }
+
+    impl DeepgramConn for FakeConn {
+        fn send_text<'life0, 'life1, 'async_trait>(
+            &'life0 mut self,
+            text: &'life1 str,
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'async_trait>>
+        where
+            Self: 'async_trait,
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+        {
+            Box::pin(async move {
+                self.state.sent_text.lock().unwrap().push(text.to_string());
+                Ok(())
+            })
+        }
+
+        fn send_binary<'life0, 'life1, 'async_trait>(
+            &'life0 mut self,
+            data: &'life1 [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'async_trait>>
+        where
+            Self: 'async_trait,
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+        {
+            Box::pin(async move {
+                self.state.sent_binary.lock().unwrap().push(data.to_vec());
+                Ok(())
+            })
+        }
+
+        fn recv<'life0, 'async_trait>(
+            &'life0 mut self,
+        ) -> Pin<Box<dyn Future<Output = Option<Result<DeepgramRecv, String>>> + Send + 'async_trait>>
+        where
+            Self: 'async_trait,
+            'life0: 'async_trait,
+        {
+            Box::pin(async move {
+                match self.inbox.recv().await {
+                    Some(FakeMsg::Text(t)) => Some(Ok(DeepgramRecv::Message(t))),
+                    Some(FakeMsg::Closed(code)) => Some(Ok(DeepgramRecv::Closed(code))),
+                    None => None,
+                }
+            })
+        }
+
+        fn close<'life0, 'async_trait>(
+            &'life0 mut self,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'async_trait>>
+        where
+            Self: 'async_trait,
+            'life0: 'async_trait,
+        {
+            Box::pin(async move {
+                *self.state.closed.lock().unwrap() = true;
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeSocket {
+        conns: Mutex<Vec<Arc<FakeConnState>>>,
+        connects: Mutex<Vec<(String, String)>>,
+    }
+
+    impl DeepgramSocket for FakeSocket {
+        fn connect<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            url: &'life1 str,
+            token: &'life2 str,
+        ) -> Pin<
+            Box<dyn Future<Output = Result<Box<dyn DeepgramConn>, String>> + Send + 'async_trait>,
+        >
+        where
+            Self: 'async_trait,
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+        {
+            Box::pin(async move {
+                self.connects
+                    .lock()
+                    .unwrap()
+                    .push((url.to_string(), token.to_string()));
+                let (tx, rx) = mpsc::unbounded_channel();
+                let state = Arc::new(FakeConnState {
+                    inbox_tx: Mutex::new(Some(tx)),
+                    ..Default::default()
+                });
+                self.conns.lock().unwrap().push(state.clone());
+                Ok(Box::new(FakeConn { state, inbox: rx }) as Box<dyn DeepgramConn>)
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeMint {
+        calls: AtomicUsize,
+    }
+
+    impl DeepgramMint for FakeMint {
+        fn mint<'life0, 'async_trait>(
+            &'life0 self,
+            _fresh: bool,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'async_trait>>
+        where
+            Self: 'async_trait,
+            'life0: 'async_trait,
+        {
+            Box::pin(async move {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(format!("tok{n}"))
+            })
+        }
+    }
+
+    async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
+        for _ in 0..2000 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn make_streaming_handle(
+        socket: Arc<FakeSocket>,
+        mint: Arc<FakeMint>,
+    ) -> DeepgramSessionHandle {
+        let mut config = DeepgramSessionConfig::new("en", socket, mint);
+        config.close_settle = Duration::from_millis(50);
+        config.open_timeout = Duration::from_secs(5);
+        DeepgramSessionHandle::spawn(config)
+    }
+
+    // parity: learnharness/components/dictation-engines.ts:109-116,137-149 —
+    // frames queued pre-open flush after the mic-live connect; finish
+    // sends CloseStream and settles with the assembled finals.
+    #[tokio::test]
+    async fn streaming_sink_through_real_handle_to_fake_socket_settles_finals() {
+        let socket = Arc::new(FakeSocket::default());
+        let mint = Arc::new(FakeMint::default());
+        let handle = make_streaming_handle(socket.clone(), mint);
+        let (tx, rx) = mpsc::unbounded_channel::<StreamCmd>();
+        let (settle_tx, settle_rx) = tokio::sync::oneshot::channel();
+        let forwarder = tokio::spawn(run_deepgram_forwarder(rx, handle, move |result| {
+            let _ = settle_tx.send(result);
+        }));
+
+        let mut sink = StreamingSink::new(tx);
+        let mut pipeline = CapturePipeline::new(1, 16000);
+        pipeline.push_interleaved(&vec![0.25f32; 4000], &mut sink);
+        sink.start();
+        wait_until(
+            || !socket.conns.lock().unwrap().is_empty(),
+            "socket connect",
+        )
+        .await;
+        let conn = socket.conns.lock().unwrap()[0].clone();
+        wait_until(|| conn.sent_binary().len() == 1, "pre-open queue flush").await;
+        assert_eq!(conn.sent_binary()[0].len(), 4096);
+
+        pipeline.flush(&mut sink);
+        wait_until(|| conn.sent_binary().len() == 2, "tail frame").await;
+        assert_eq!(conn.sent_binary()[1].len(), 1952 * 2);
+
+        conn.send_final("hello dictated");
+        sink.request_finish();
+        let settled = settle_rx.await.expect("settle reported once");
+        assert_eq!(
+            settled.map_err(|f| f.message),
+            Ok("hello dictated".to_string())
+        );
+        forwarder.await.expect("forwarder exits after settle");
+        assert!(
+            conn.sent_text().iter().any(|t| t.contains("CloseStream")),
+            "{:?}",
+            conn.sent_text()
+        );
+        let connects = socket.connects.lock().unwrap().clone();
+        assert_eq!(connects.len(), 1);
+        assert_eq!(connects[0].1, "tok1");
+        assert!(
+            connects[0].0.contains("sample_rate=16000"),
+            "{}",
+            connects[0].0
+        );
+    }
+
+    // parity: learnharness/components/dictation-engines.ts:150 — cancel
+    // resolves nothing deliverable: finals are discarded, no settle.
+    #[tokio::test]
+    async fn streaming_cancel_through_real_handle_discards_finals() {
+        let socket = Arc::new(FakeSocket::default());
+        let mint = Arc::new(FakeMint::default());
+        let handle = make_streaming_handle(socket.clone(), mint);
+        let (tx, rx) = mpsc::unbounded_channel::<StreamCmd>();
+        let (settle_tx, mut settle_rx) = tokio::sync::oneshot::channel();
+        let forwarder = tokio::spawn(run_deepgram_forwarder(rx, handle, move |result| {
+            let _ = settle_tx.send(result);
+        }));
+
+        let mut sink = StreamingSink::new(tx);
+        let mut pipeline = CapturePipeline::new(1, 16000);
+        // 4000 samples: the resampler holds one anchor sample back, so
+        // exactly one full 2048 frame is emitted (2048 in -> 2047 out).
+        pipeline.push_interleaved(&vec![0.25f32; 4000], &mut sink);
+        sink.start();
+        wait_until(
+            || !socket.conns.lock().unwrap().is_empty(),
+            "socket connect",
+        )
+        .await;
+        let conn = socket.conns.lock().unwrap()[0].clone();
+        wait_until(|| conn.sent_binary().len() == 1, "first frame").await;
+        conn.send_final("discarded words");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        sink.request_cancel();
+        forwarder.await.expect("forwarder exits on cancel");
+        wait_until(|| conn.is_closed(), "socket closed on cancel").await;
+        assert!(
+            matches!(
+                settle_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "cancel must not report a settle"
+        );
     }
 }

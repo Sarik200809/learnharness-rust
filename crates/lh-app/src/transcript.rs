@@ -8,20 +8,19 @@ use std::collections::HashMap;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
-    Icon, h_flex,
-    scroll::ScrollableElement as _,
-    text::TextView,
-    tooltip::Tooltip,
-    v_flex,
+    h_flex, scroll::ScrollableElement as _, text::TextView, tooltip::Tooltip, v_flex, Icon,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use lh_server::{QuestionView, SessionView, ViewItem};
 
 use crate::app_view::{BackendStatus, LearnHarnessApp};
 use crate::math_plugin::math_plugins_for_theme;
+use crate::mermaid_plugin::mermaid_plugin_for_theme;
 use crate::question_card::{render_answered_question, render_status_badge, render_thinking_block};
 use crate::sidebar::render_sidebar_reopen_button;
-use crate::theme::{LhTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_BASE, TEXT_SM, TEXT_XL, TEXT_XS};
+use crate::theme::{
+    LhTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_BASE, TEXT_SM, TEXT_XL, TEXT_XS,
+};
 
 /// Find the latest unanswered question in a session view, if any.
 pub fn latest_unanswered_question(view: &SessionView) -> Option<&QuestionView> {
@@ -110,7 +109,8 @@ pub fn render_session_header(
                             .border_color(lh.border)
                             .when(plan_open, |el| el.bg(hover_bg).text_color(fg))
                             .when(!plan_open, |el| {
-                                el.text_color(muted).hover(move |s| s.bg(hover_bg).text_color(fg))
+                                el.text_color(muted)
+                                    .hover(move |s| s.bg(hover_bg).text_color(fg))
                             })
                             .px_2p5()
                             .py_1()
@@ -134,9 +134,7 @@ pub fn render_session_header(
                             .rounded_full()
                             .border_2()
                             .border_color(muted.opacity(0.6))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Not ported yet").build(window, cx)
-                            }),
+                            .tooltip(|window, cx| Tooltip::new("Not ported yet").build(window, cx)),
                     )
                     .child(
                         // Flat non-interactive phase label (no pill, no border, no color)
@@ -163,10 +161,7 @@ pub fn render_session_header(
 }
 
 /// Render the plan popup overlay when the top-bar `PLAN` chip is opened.
-pub fn render_plan_popup(
-    view: &SessionView,
-    cx: &Context<LearnHarnessApp>,
-) -> impl IntoElement {
+pub fn render_plan_popup(view: &SessionView, cx: &Context<LearnHarnessApp>) -> impl IntoElement {
     let lh = LhTheme::global(cx).clone();
     let hover_bg = lh.hover_surface;
     let fg = lh.text;
@@ -253,15 +248,14 @@ pub fn render_plan_popup(
                         .border_b_1()
                         .border_color(lh.border)
                         .child(
-                            v_flex()
-                                .child(
-                                    div()
-                                        .font_family(lh.title_font.clone())
-                                        .text_size(px(TEXT_XL))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(fg)
-                                        .child("The plan"),
-                                ),
+                            v_flex().child(
+                                div()
+                                    .font_family(lh.title_font.clone())
+                                    .text_size(px(TEXT_XL))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(fg)
+                                    .child("The plan"),
+                            ),
                         )
                         .child(
                             div()
@@ -290,9 +284,11 @@ pub fn render_plan_popup(
                         .gap_3()
                         .child(nodes_col)
                         .when(!view.plan_edges.is_empty(), |el| {
-                            let mut edges_col = v_flex().gap_1().pt_2().border_t_1().border_color(lh.border);
+                            let mut edges_col =
+                                v_flex().gap_1().pt_2().border_t_1().border_color(lh.border);
                             for (from, to) in &view.plan_edges {
-                                let fl = labels.get(from.as_str()).copied().unwrap_or(from.as_str());
+                                let fl =
+                                    labels.get(from.as_str()).copied().unwrap_or(from.as_str());
                                 let tl = labels.get(to.as_str()).copied().unwrap_or(to.as_str());
                                 edges_col = edges_col.child(
                                     div()
@@ -447,7 +443,10 @@ pub fn render_transcript(
             // TS cut/moment dividers carry {content, details} (click opens
             // the summary); full interaction lands with Batch C polish.
             ViewItem::CompactionCut { .. } => {
-                content = content.child(render_notice_row("Context compacted — earlier history summarized", cx));
+                content = content.child(render_notice_row(
+                    "Context compacted — earlier history summarized",
+                    cx,
+                ));
             }
             ViewItem::CompactionMoment { .. } => {
                 content = content.child(render_notice_row("Context compacted", cx));
@@ -459,6 +458,7 @@ pub fn render_transcript(
     if view.running {
         if let Some(partial) = view.streaming.as_ref().filter(|s| !s.is_empty()) {
             let (math_inline, math_block) = math_plugins_for_theme(&lh);
+            let mermaid = mermaid_plugin_for_theme(&lh);
             content = content.child(
                 div()
                     .w_full()
@@ -474,7 +474,8 @@ pub fn render_transcript(
                         .selectable(true)
                         .w_full()
                         .plugin(math_inline)
-                        .plugin(math_block),
+                        .plugin(math_block)
+                        .plugin(mermaid),
                     ),
             );
         } else {
@@ -563,6 +564,7 @@ fn render_assistant_message(
     let fg = lh.text;
     let muted = lh.text_muted;
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
+    let mermaid = mermaid_plugin_for_theme(&lh);
 
     v_flex()
         .w_full()
@@ -626,7 +628,8 @@ fn render_assistant_message(
                             .selectable(true)
                             .w_full()
                             .plugin(math_inline.clone())
-                            .plugin(math_block.clone()),
+                            .plugin(math_block.clone())
+                            .plugin(mermaid.clone()),
                     ),
             )
         })
@@ -642,6 +645,7 @@ fn render_problem_card(
     let lh = LhTheme::global(cx);
     let md_id = ElementId::Name(format!("problem-{chat_id}-{idx}").into());
     let (math_inline, math_block) = math_plugins_for_theme(lh);
+    let mermaid = mermaid_plugin_for_theme(lh);
     v_flex()
         .w_full()
         .my_1()
@@ -670,7 +674,8 @@ fn render_problem_card(
                         .selectable(true)
                         .w_full()
                         .plugin(math_inline)
-                        .plugin(math_block),
+                        .plugin(math_block)
+                        .plugin(mermaid),
                 ),
         )
 }
@@ -707,6 +712,7 @@ fn render_conclude_card(
     let verdict_id = ElementId::Name(format!("conc-verd-{chat_id}-{idx}").into());
     let sol_id = ElementId::Name(format!("conc-sol-{chat_id}-{idx}").into());
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
+    let mermaid = mermaid_plugin_for_theme(&lh);
 
     v_flex()
         .w_full()
@@ -742,7 +748,8 @@ fn render_conclude_card(
                             .selectable(true)
                             .w_full()
                             .plugin(math_inline.clone())
-                            .plugin(math_block.clone()),
+                            .plugin(math_block.clone())
+                            .plugin(mermaid.clone()),
                     ),
             )
         })
@@ -773,7 +780,8 @@ fn render_conclude_card(
                                     .selectable(true)
                                     .w_full()
                                     .plugin(math_inline.clone())
-                                    .plugin(math_block.clone()),
+                                    .plugin(math_block.clone())
+                                    .plugin(mermaid.clone()),
                             ),
                     ),
             )

@@ -92,9 +92,15 @@ pub(crate) fn render_prepared(
     // `$$…$$`, diagram still renders; `mermaid-render.ts:29`). Without
     // this, merman's Strict default rejects the whole chart and the
     // wrapper would degrade to outlined glyphs for one bad label.
+    // `with_expand_markers(true)` (spike spec/spikes/mermaid-gpui.md §2/§9.2,
+    // measured: markers=0, arrowheads + surface-contrast edge overlays baked
+    // into ordinary path items) removes the replay-side marker placer from
+    // the GPUI layer entirely; bake happens inside merman before the
+    // wrapper's interaction nulling, which still sees group `interaction`.
     let request = plain_renderer()
         .default_draw_list_request()
-        .with_native_math_fallback(merman::svg::NativeMathFallbackPolicy::FallbackToSourceText);
+        .with_native_math_fallback(merman::svg::NativeMathFallbackPolicy::FallbackToSourceText)
+        .with_expand_markers(true);
     match plain_renderer().render_draw_list_json_with(
         &prepared.text,
         request,
@@ -141,11 +147,38 @@ fn draw_list_outcome(
         .get("family")
         .and_then(Value::as_str)
         .map(str::to_string);
+    // Typed parse at the render seam (spike §9.1): `DrawList::from_json`
+    // validates schemaVersion/geometry/refs over the *nulled* payload, so
+    // the typed form can never carry an interaction either. A validation
+    // failure is a typed error card, never a panic.
+    let nulled_json = match serde_json::to_string(&value) {
+        Ok(s) => s,
+        Err(e) => {
+            return RenderOutcome::Error(MermaidError::new(
+                source.to_string(),
+                prepared.text.clone(),
+                format!("draw-list JSON serialize failed: {e}"),
+                MermaidErrorKind::Internal,
+            ));
+        }
+    };
+    let typed = match merman::draw_list::DrawList::from_json(&nulled_json) {
+        Ok(d) => d,
+        Err(e) => {
+            return RenderOutcome::Error(MermaidError::new(
+                source.to_string(),
+                prepared.text.clone(),
+                format!("draw-list typed parse failed: {e:?}"),
+                MermaidErrorKind::Internal,
+            ));
+        }
+    };
     RenderOutcome::Rendered(Box::new(RenderedDiagram {
         source: source.to_string(),
         prepared_source: prepared.text.clone(),
         route: RenderRoute::DrawList,
         draw_list: Some(value),
+        draw_list_typed: Some(typed),
         outlined_svg: None,
         family,
         view_box,
@@ -183,6 +216,7 @@ fn outlined_outcome(
                         prepared_source: prepared.text.clone(),
                         route: RenderRoute::OutlinedSvg,
                         draw_list: None,
+                        draw_list_typed: None,
                         outlined_svg: Some(svg),
                         family: prepared
                             .header
@@ -403,5 +437,122 @@ mod tests {
         };
         let out = render("flowchart LR\nA -->", &MermaidTheme::default(), &ctx);
         assert!(!out.is_incomplete());
+    }
+
+    #[test]
+    fn typed_draw_list_present_and_markers_baked() {
+        // parity: spec/spikes/mermaid-gpui.md §2/§9.1/§9.2 — with
+        // expand_markers(true) markers=0 and arrowheads bake into paths
+        // (flowchart probe: 4 shafts become 8 path items); the typed form
+        // validates and carries no interaction (D94).
+        let src = "flowchart LR\n  A[Start] --> B{Decision?}\n  B -->|Yes| C[Process]\n  B -->|No| D[End]\n  C --> D\n  click C href \"https://example.invalid/\" \"tip\"";
+        let out = render(src, &MermaidTheme::default(), &RenderContext::default());
+        let r = out.rendered().expect("flowchart renders");
+        let typed = r.draw_list_typed.as_ref().expect("typed draw list present");
+        assert!(
+            typed.markers().is_empty(),
+            "markers must be baked (spike §2)"
+        );
+        assert_eq!(typed.schema_version(), 1);
+        let value = r.draw_list.as_ref().expect("value draw list kept");
+        assert_eq!(
+            value["markers"].as_array().map(Vec::len),
+            Some(0),
+            "value markers must be baked too"
+        );
+        let mut path_items = 0usize;
+        for group in typed.groups() {
+            assert!(
+                group.interaction.is_none(),
+                "typed interactions nulled (D94)"
+            );
+            for item in &group.items {
+                if let merman::draw_list::DrawItem::Path(path) = item {
+                    path_items += 1;
+                    assert_eq!(path.start_marker, None, "start markers baked");
+                    assert_eq!(path.end_marker, None, "end markers baked");
+                }
+            }
+        }
+        // 4 edge shafts + 4 baked heads (spike §2 measured 4→8).
+        assert!(
+            path_items >= 8,
+            "expected baked heads, got {path_items} paths"
+        );
+    }
+
+    #[test]
+    fn outlined_route_carries_no_typed_draw_list() {
+        let out = render(
+            "mindmap\n  root((mind))\n    A\n    B",
+            &MermaidTheme::default(),
+            &RenderContext::default(),
+        );
+        let r = out.rendered().expect("mindmap renders outlined");
+        assert_eq!(r.route, RenderRoute::OutlinedSvg);
+        assert!(r.draw_list.is_none());
+        assert!(r.draw_list_typed.is_none());
+    }
+
+    fn prepared_stub() -> PreparedSource {
+        PreparedSource {
+            text: "flowchart LR\nA --> B".into(),
+            body: "flowchart LR\nA --> B".into(),
+            recipe: crate::prepare::Recipe::Plain,
+            header: None,
+            clamped_rules: 0,
+        }
+    }
+
+    #[test]
+    fn typed_parse_failures_become_typed_errors_not_panics() {
+        // parity: spec/spikes/mermaid-gpui.md §9.1 — DrawList::from_json
+        // validation failures at the render seam map to RenderOutcome::Error.
+        let base = |over: &str| -> String {
+            format!(
+                r#"{{"schemaVersion":1,"family":"flowchart","viewport":{{"viewBox":{{"x":0.0,"y":0.0,"width":100.0,"height":50.0}},"width":100.0,"height":50.0,"canvas":null}},"metadata":{{"title":null,"description":null}},"markers":[],"groups":[{over}],"edgeLayers":{{"clips":[],"paths":[]}}}}"#
+            )
+        };
+        // Unknown item kind: serde rejects at from_json — typed error.
+        let unknown = base(
+            r#"{"id":null,"role":"node","effects":null,"interaction":null,"items":[{"kind":"mystery"}]}"#,
+        );
+        let out = draw_list_outcome("flowchart LR\nA --> B", &prepared_stub(), &unknown, 16.0);
+        match &out {
+            RenderOutcome::Error(e) => {
+                assert_eq!(e.kind, MermaidErrorKind::Internal);
+                assert!(e.message.contains("typed parse failed"), "{}", e.message);
+            }
+            other => panic!("expected typed Error, got {other:?}"),
+        }
+        // Wrong schemaVersion: rejected the same way.
+        let wrong_version =
+            base(r#"{"id":null,"role":"node","effects":null,"interaction":null,"items":[]}"#)
+                .replace("\"schemaVersion\":1", "\"schemaVersion\":99");
+        let out = draw_list_outcome(
+            "flowchart LR\nA --> B",
+            &prepared_stub(),
+            &wrong_version,
+            16.0,
+        );
+        assert!(matches!(out, RenderOutcome::Error(_)), "{out:?}");
+        // A valid minimal payload parses typed (empty groups are admitted
+        // by merman's validator; if a future validator tightens this, the
+        // assertion below still holds as a typed error, never a panic —
+        // so only assert no-panic here via the match).
+        let valid = base(
+            r#"{"id":null,"role":"node","effects":null,"interaction":{"href":"https://example.invalid/"},"items":[]}"#,
+        );
+        let out = draw_list_outcome("flowchart LR\nA --> B", &prepared_stub(), &valid, 16.0);
+        match &out {
+            RenderOutcome::Rendered(r) => {
+                let typed = r.draw_list_typed.as_ref().expect("typed present");
+                assert!(
+                    typed.groups().iter().all(|g| g.interaction.is_none()),
+                    "interaction nulled before typed parse (D94)"
+                );
+            }
+            RenderOutcome::Error(_) | RenderOutcome::IncompleteFence { .. } => {}
+        }
     }
 }
