@@ -322,6 +322,18 @@ clamp (D91 implemented; 10000em `\rule` refused), LRU cache keyed
 panic, no `catch_unwind`). 37 tests pass. Remaining C2: `InlineElement`
 baseline-alignment spike (item 1.2) + `ratex-gpui` evaluation + lh-app wiring.
 
+**C2-step2 GPUI spike done (10 Dec 2026):** `spec/spikes/math-gpui.md`.
+`ratex-gpui 0.4.2` compiles against locked `gpui-pre 0.3.15` (56s check,
+jobs=2) but is **not adoptable as-is**: display-style-only layout, padded
+total size only (no height/depth split), grayscale recolor hides
+`\textcolor{red}`. Native hooks suffice: gpui-base `MarkdownPlugin`
+claims `InlineMath`/`Math`, lh-app `TextView::markdown(..)` exposes
+`.plugin(..)`; baseline mapping exact (`height_em × font_size`, ≤0.5
+device-px quantization). **Route B chosen:** hand-rolled plugin over
+`lh-ui-math` + `ratex-render` PNG cache (~300–450 LOC). Option-label
+`calc(100%+0.4em)` cap not computable in-plugin (no container width) —
+interim atomic wrap, deviation candidate recorded in spike.
+
 **Subscription-cycle design done (10 Dec 2026, read-only):**
 `spec/spikes/subscription-cycle.md` (736 lines). Key findings: TS cycle is
 admission/durability/accounting only (no pedagogy); `usageWasAdmitted` is
