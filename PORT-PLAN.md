@@ -431,6 +431,16 @@ wave's first agent (inject `Arc<dyn Fn>` into plugin ctors, app_view overlay
 state, measuring-canvas size feed). D114–D116. Next queue: PZ wiring, graph
 UI phase 1, S2 (still gated OD-1).
 
+**Wave 2 (10 Dec 2026):** PZ-wiring (owns app_view.rs + mermaid ctors +
+transcript sites; measuring-canvas size feed is the known risk — if it
+repaint-loops, fall back to reporting the precise blocker with the
+callback plumbing landed), graph-UI component (new lh-app `graph_view.rs`
+only; app_view hookup next wave by design, mirroring the stage.rs
+precedent), visual-verification probe (scratch LH_DATA_DIR only, debug
+build jobs=2, never touch/rebuild the installed app in
+`~/.local/share/lh-rust`; timeboxed environment report if headless
+capture is impossible).
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,
