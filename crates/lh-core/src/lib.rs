@@ -24,6 +24,7 @@ pub mod plugin_questions;
 pub mod plugins;
 pub mod question;
 pub mod question_layout;
+pub mod render_settings;
 pub mod session_clusters;
 pub mod session_markdown;
 pub mod settings;

@@ -2323,6 +2323,13 @@ pub(crate) fn spawn_turn(app: App, chat_id: String, input: TurnInput) {
             .get(&chat_id)
             .and_then(|s| s.run_id.clone());
         let error = outcome.run_error.clone();
+        // PARKED DISMISSAL (H5c; TS `applyParkedDismissal`,
+        // dismissal-park.ts:69-87, chat-handler onFinish ordering:
+        // after persistTurn, before endTurn): a dismissal parked
+        // mid-run lands against the persisted record before release
+        // and before `turn-settled` can be observed. Runs on the
+        // settle-failure outcome too (TS `onSettleFailure` parity).
+        crate::app_h5c::apply_parked_dismissal(&app, &chat_id).await;
         release(&app, &chat_id, error.clone());
         if let Some(run_id) = &run_id {
             crate::jobs::unregister_live_agent(&app, &chat_id, run_id);

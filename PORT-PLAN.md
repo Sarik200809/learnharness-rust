@@ -250,6 +250,39 @@ engines, worker admission lives at engine seam (pool 8).
 Status: V1+V2+V3 done. D18 demo discharged (visual interim remains, V4 next).
 P1a (plugin stores/core) running; P1b host after F2d-pipeline frees `app.rs`.
 
+**Wave H3/H5 (10 Dec 2026) — lh-http route-table completion.** H1/H2/H4 landed
+(chats/chat/events/settings/models/keys/prompts/custom-provider/claude-code/
+search); remaining Appendix A routes are H3 (jobs/activity/graph) and H5
+(chat-extra: dismiss/steer/markdown/side-chats; stt; themes; subscriptions;
+plugins). Six agents, disjoint new route files; `routes.rs` wiring is done
+centrally by the orchestrator at integration (agents never edit it, `app.rs`,
+spec, or this plan). Delegated defaults: App wrappers go in a new agent-owned
+`lh-server` module file (`impl App`), one `pub mod` line in `lib.rs`; no new
+crates/deps (graph-import multipart is hand-parsed bounded, restoring the TS
+route preflight D44 deferred); subscriptions keep the desktop-owned-mode
+unavailable shapes (no subscription cycle yet, D14 family); plugin-catalog
+and the plugin documents/markdown route are implemented only if they are pure
+host delegations in TS — otherwise deferred (community P4) with a deviation
+line. Next after this wave: P3 core plugins (Drawing first). **P3 CANCELLED
+(owner, 10 Dec 2026): do not implement the four core plugins as plugins —
+rebuilding those features natively in Rust later is strictly better. The
+P1/P2 plugin host stays (community plugins are a separate later decision);
+core-plugin feature work (drawing pad, coding questions, flashcards, rich
+code blocks) returns as native Batch-C/UI features, not via the plugin API.**
+Next in dependency order after the H3/H5 wave: Batch C headless remainder
+(plan-DAG layout in lh-core; math spike stays Codespace-gated) and the
+subscription cycle design (D14 family), per the wave plan written at
+integration.
+
+Status (10 Dec 2026): H3/H5 wave landed — lh-http route table complete
+except plugin-catalog + documents/markdown (D79/D80 deferred) and the
+subscription enabled-branch (D77). D44/D47 discharged. New deviations
+D77–D89 (incl. `SourcesChanged`/`record-changed` bus gaps D84/D89, fixing
+App start plugin discovery D78). Spec 03 Appendix A corrected: render-
+settings bodies are bare settings/null; sources POST has no emit finally.
+Next wave: Batch C headless (plan-DAG layout port) + subscription-cycle
+design agent + STT3/GPUI-capture textual wiring assessment.
+
 Demo/visual design (09 Dec 2026): V1 lh-media svg+annotation (resvg, headless) →
 V2 lh-browser thin CDP client (system Chrome only per spec 07 Option A; new
 unavailable wording + deviation since no Electron helper exists in Rust;

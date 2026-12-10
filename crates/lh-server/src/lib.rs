@@ -15,6 +15,11 @@
 //! - `models()`, `settings_summary()`, `set_model_slot(..)`, `set_api_key(..)`
 //! - `subscribe() -> broadcast::Receiver<AppEvent>`
 
+pub mod app_h3a;
+pub mod app_h3g;
+pub mod app_h3s;
+pub mod app_h5c;
+pub mod app_h5p;
 pub mod compaction;
 pub mod deletion;
 pub mod extraction;
