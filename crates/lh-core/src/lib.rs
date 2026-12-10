@@ -20,6 +20,7 @@ pub mod math_delims;
 pub mod messages;
 pub mod notes_limits;
 pub mod plan;
+pub mod plan_layout;
 pub mod plugin_questions;
 pub mod plugins;
 pub mod question;

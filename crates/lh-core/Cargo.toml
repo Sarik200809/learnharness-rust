@@ -17,6 +17,8 @@ sha2.workspace = true
 regex.workspace = true
 # JS `String.prototype.normalize("NFKC")` for the BM25 tokenizer.
 unicode-normalization = "0.1"
+# Plan-DAG placement (dagre-d3-es parity via tie_keep_first).
+dagre.workspace = true
 
 [dev-dependencies]
 regex.workspace = true

@@ -48,6 +48,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect"] }
 axum = { version = "0.8", features = ["macros"] }
+dagre = "0.1.2"
+ratex-parser = "=0.1.16"
+ratex-layout = "=0.1.16"
+ratex-types = "=0.1.16"
 tower = { version = "0.5", features = ["util"] }
 subtle = "2"
 

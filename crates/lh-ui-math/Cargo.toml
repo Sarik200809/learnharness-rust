@@ -1,0 +1,17 @@
+[package]
+name = "lh-ui-math"
+description = "LearnHarness math rendering core: RaTeX parse+layout behind a renderer-agnostic wrapper with literal fallback, a 300em size clamp, and an LRU cache. Em metrics only; no GPUI types."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+# RaTeX 0.1.16 (spike verdict: spec/spikes/math.md), hoisted centrally.
+ratex-parser.workspace = true
+ratex-layout.workspace = true
+ratex-types.workspace = true
+
+[dev-dependencies]
+# Integration tests match on DisplayItem variants exhaustively.
+ratex-types.workspace = true

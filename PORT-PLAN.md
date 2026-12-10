@@ -309,6 +309,19 @@ gate. Deviations D90–D92. Next: C2 integration (thin `lh-ui-math` wrapper:
 literal fallback + 300em clamp per D91; `InlineElement` baseline alignment
 spike item 1.2 + `ratex-gpui 0.4.2` evaluation still open).
 
+**C3 plan-DAG done (10 Dec 2026):** `lh-core::plan_layout` — Rust `dagre 0.1.2`
+with `tie_keep_first=true` is **bit-exact (max delta 0.0)** vs both oracle JS
+engines (`dagre-d3-es@7.0.14` ≡ `dagre@0.8.5`) on 18 fixtures incl. cycles,
+crossings, CJK titles; `curveBasis` port includes d3-path 3-decimal rounding;
+all §3.3#3 constants verified at oracle file:line. No deviation (parity
+achieved); oracle-private constants exported `pub` for the UI layer.
+**C2 step 1 done:** new `lh-ui-math` crate (zero `lh-*` deps): RaTeX wrapper
+with `Rendered|Literal` outcome (exact source retained), post-layout 300em
+clamp (D91 implemented; 10000em `\rule` refused), LRU cache keyed
+`(tex, DisplayMode)`, recursion/expansion errors surface as `Literal` (no
+panic, no `catch_unwind`). 37 tests pass. Remaining C2: `InlineElement`
+baseline-alignment spike (item 1.2) + `ratex-gpui` evaluation + lh-app wiring.
+
 **Subscription-cycle design done (10 Dec 2026, read-only):**
 `spec/spikes/subscription-cycle.md` (736 lines). Key findings: TS cycle is
 admission/durability/accounting only (no pedagogy); `usageWasAdmitted` is
