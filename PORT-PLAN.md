@@ -392,6 +392,16 @@ fallback (transparent pixmap, no PNG round-trip). Deviations D104–D106.
 lh-ui-mermaid 41 tests, lh-app 50 tests green (agent-run; orchestrator
 re-verifying). Pan/zoom overlay + visual run still unverified/deferred.
 
+**Session-end (10 Dec 2026):** owner stopped the loop. Everything committed
+and pushed to fork `loop`/`main` at `64e902e`; tree clean, no partials, no
+agents running. Local app rebuilt + reinstalled at owner's request (release
+build from `64e902e`, jobs-capped; see installed binary timestamp). Disk:
+watch — verify-worktree targets removed, main `target/debug` is the big
+residue (~18G, regenerable). Resume: invoke `autopilot-loop` / say restart
+the loop under the 3–4 agent + jobs=2 discipline; next queue: STT3c (meter +
+keys), S2 (gated on OD-1), pan/zoom overlay + visual verification of math/
+mermaid rendering, graph UI, dock motion (teach-check reveal).
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,
