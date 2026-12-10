@@ -1035,6 +1035,7 @@ impl InferenceFacade {
             session_id: (req.model.provider != "claude-code").then(|| new_id("run")),
             worker_concurrency: None,
             bypass_worker_admission: true,
+            background: false,
         };
         let result = app
             .inner
@@ -2278,6 +2279,7 @@ impl WorkerRegistry {
             session_id: Some(new_id("run")),
             worker_concurrency: Some(concurrency),
             bypass_worker_admission: false,
+            background: false,
         };
         let handler: Arc<dyn RunHandler> = Arc::new(WorkerHandler {
             registry: self.clone(),

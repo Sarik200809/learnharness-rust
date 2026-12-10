@@ -295,6 +295,7 @@ impl Summarize for PiSummarizer {
             // D2a protocol field).
             worker_concurrency: None,
             bypass_worker_admission: true,
+            background: false,
         };
         // NO timeout: see the type doc (TS parity).
         let result = self
@@ -668,6 +669,28 @@ fn system_prompt_tokens(record: &ChatRecord) -> u64 {
     utf16_len(&prompt).div_ceil(4) as u64
 }
 
+/// The compaction `canStart` predicate, exactly: no turn owns the
+/// chat AND the provider's background use is allowed.
+///
+/// parity: learnharness/src/server/chat-handler.ts:407,946,955 —
+/// `canStart: () => !isTurnRunning(chatId) &&
+/// connectionBackgroundAllowed(provider)`; the consent half is
+/// subscription-connections.ts:11-15 (chatgpt/native ⇒ connected &&
+/// `allowBackgroundUse`, every other provider ⇒ `true`).
+/// spec/spikes/subscription-cycle.md §2.1, §3.2 (D14 consent half).
+///
+/// Production reads the DISABLED registry (S1 flip OFF): subscription
+/// providers refuse (today's narrowing preserved), BYOK unchanged.
+/// The registry parameter is the seam the S3 flip fills with live
+/// bridge state; tests inject fake connection state through it.
+fn can_start_compaction(
+    is_turn_running: bool,
+    provider: &str,
+    registry: &lh_core::subscription::SubscriptionConnectionRegistry,
+) -> bool {
+    !is_turn_running && crate::jobs::connection_background_allowed_in(provider, registry)
+}
+
 /// Build production deps from fresh record + settings (gate and kick
 /// share this; TS builds them at chat-handler.ts:381-412 and :943-964).
 /// Returns `None` (silent no-op) when the chat is gone or no model is
@@ -710,10 +733,17 @@ pub(crate) fn build_compaction_deps(
         None
     };
     Some(CompactionDeps {
-        // No subscription consent is ported (B2): eligibility is only
-        // "no turn owns the chat" — TS's `connectionBackgroundAllowed`
-        // half has no Rust counterpart yet and is not invented here.
-        can_start: !app.is_running(chat_id),
+        // parity: learnharness/src/server/chat-handler.ts:407,955 —
+        // `!isTurnRunning(chatId) && connectionBackgroundAllowed(
+        // provider)`. The registry is disabled until the S3 flip, so
+        // subscription providers still refuse here while BYOK reads
+        // exactly as before (brief §3.2; discharges the consent half
+        // of D14 on S1+S3 — see report, spec untouched).
+        can_start: can_start_compaction(
+            app.is_running(chat_id),
+            &engine.provider,
+            &lh_core::subscription::SubscriptionConnectionRegistry::disabled(),
+        ),
         engine,
         model_id,
         kind: compaction_kind(&record),
@@ -955,5 +985,87 @@ impl ToolCallScan for Value {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_start_compaction;
+    use lh_core::subscription::{SubscriptionConnectionRegistry, SubscriptionConnectionStatus};
+
+    fn status(connected: bool, allow_background_use: bool) -> SubscriptionConnectionStatus {
+        SubscriptionConnectionStatus {
+            connected,
+            allow_background_use,
+        }
+    }
+
+    // parity: learnharness/src/server/chat-handler.ts:407,946,955 +
+    // learnharness/src/agent/subscription-connections.ts:11-15 —
+    // spec spikes/subscription-cycle.md §2.1/§3.2 (D14 consent half).
+    // Fake connection state only; no real credentials (DD-8).
+    #[test]
+    fn can_start_matrix() {
+        let disabled = SubscriptionConnectionRegistry::disabled();
+        let enabled = |provider: &'static str, s: SubscriptionConnectionStatus| {
+            SubscriptionConnectionRegistry::enabled_with_statuses([(provider, s)])
+        };
+
+        // BYOK unchanged: an ordinary provider starts whenever no
+        // turn owns the chat, under any registry state.
+        for registry in [&disabled, &SubscriptionConnectionRegistry::default()] {
+            assert!(can_start_compaction(false, "openai", registry));
+            assert!(can_start_compaction(false, "faux", registry));
+            assert!(can_start_compaction(false, "claude-code", registry));
+        }
+        assert!(can_start_compaction(
+            false,
+            "openai",
+            &enabled("chatgpt", status(true, true))
+        ));
+
+        // Turn running refuses regardless of provider/consent.
+        assert!(!can_start_compaction(true, "openai", &disabled));
+        assert!(!can_start_compaction(
+            true,
+            "chatgpt",
+            &enabled("chatgpt", status(true, true))
+        ));
+
+        // Subscription, production (disabled registry): refuses.
+        for provider in ["chatgpt", "github-copilot-subscription", "xai-subscription"] {
+            assert!(
+                !can_start_compaction(false, provider, &disabled),
+                "{provider}"
+            );
+        }
+        // Subscription, enabled but not connected / no status: refuses.
+        assert!(!can_start_compaction(
+            false,
+            "chatgpt",
+            &enabled("chatgpt", status(false, true))
+        ));
+        assert!(!can_start_compaction(
+            false,
+            "chatgpt",
+            &SubscriptionConnectionRegistry::enabled_with_statuses([] as [(
+                &str,
+                SubscriptionConnectionStatus
+            ); 0])
+        ));
+        // Subscription, connected without consent: refuses.
+        assert!(!can_start_compaction(
+            false,
+            "xai-subscription",
+            &enabled("xai-subscription", status(true, false))
+        ));
+        // Subscription, connected + consent (injected fake): passes,
+        // for ChatGPT and both native logical ids.
+        for provider in ["chatgpt", "github-copilot-subscription", "xai-subscription"] {
+            assert!(
+                can_start_compaction(false, provider, &enabled(provider, status(true, true))),
+                "{provider}"
+            );
+        }
     }
 }

@@ -1053,6 +1053,7 @@ async fn extract_stage(
         session_id: Some(new_id("run")),
         worker_concurrency: Some(concurrency),
         bypass_worker_admission: false,
+        background: false,
     };
     app.sync_custom_key_env().await;
     let result = app
@@ -1580,6 +1581,7 @@ impl Auditor for PiAuditor {
             session_id: Some(new_id("run")),
             worker_concurrency: Some(concurrency),
             bypass_worker_admission: false,
+            background: false,
         };
         app.sync_custom_key_env().await;
         let result = app

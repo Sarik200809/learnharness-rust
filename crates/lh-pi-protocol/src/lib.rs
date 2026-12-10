@@ -15,6 +15,16 @@ use serde_json::Value;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// DD-2 (spec/spikes/subscription-cycle.md §5): the transient wire
+/// annotation the sidecar will stamp on `message_end` notifications
+/// once the subscription cycle ports (S2), replacing TS's in-process
+/// `WeakSet` identity (`usageWasAdmitted`,
+/// learnharness/src/agent/subscription-request-cycle.ts:7-12) which
+/// cannot cross the JSON seam. Reserved in S1: nothing emits or
+/// consumes it yet; when it lands it is stripped at Rust ingestion
+/// and never persisted. Absent annotation ⇒ admitted (BYOK).
+pub const LH_USAGE_ADMITTED_ANNOTATION: &str = "lhUsageAdmitted";
+
 // ─── envelopes ────────────────────────────────────────────────────────────
 
 /// One line on the wire. A request has `id` + `method`; a response has `id`
@@ -245,6 +255,17 @@ pub struct AgentRunParams {
     /// `bypassWorkerRequestAdmission` in `subagents/pi-run.ts:85`).
     #[serde(default)]
     pub bypass_worker_admission: bool,
+    /// Request-purpose classification (S1 seam, brief §4): TS threads
+    /// a shared `purpose.background` through the teacher agent and the
+    /// subscription cycle (`teacher-agent.ts:407-422`,
+    /// `subscription-request-cycle.ts:69-82`), flipped to `true` by
+    /// unseen automatic input and back by learner input. `true` marks
+    /// this run's requests background for the S2 subscription streams'
+    /// consent gate. Additive and default-off: absent on the wire
+    /// unless set, so BYOK wire behavior is byte-identical to
+    /// pre-S1 payloads, and pre-S1 payloads (no field) read `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub background: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,6 +520,7 @@ mod tests {
             session_id: None,
             worker_concurrency: Some(3),
             bypass_worker_admission: true,
+            background: false,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v["runId"], "r");
@@ -537,6 +559,8 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.worker_concurrency, None);
         assert!(!legacy.bypass_worker_admission);
+        // Pre-S1 payloads (no background field) read foreground.
+        assert!(!legacy.background);
         // An unset limit is omitted on the wire; bypass always serializes.
         let bare = AgentRunParams {
             worker_concurrency: None,
@@ -706,6 +730,54 @@ mod tests {
         let back: ModelsListParams = serde_json::from_value(v).unwrap();
         assert!(back.custom_provider_synced);
         assert_eq!(back.custom_provider, None);
+    }
+
+    // parity: learnharness/src/agent/subscription-request-cycle.ts:69-82
+    // + teacher-agent.ts:407-422 — spec spikes/subscription-cycle.md
+    // §4 S1: `background` is additive and omitted unless set, so BYOK
+    // wire bytes are unchanged from pre-S1 payloads.
+    #[test]
+    fn background_field_is_additive_and_absent_when_unset() {
+        let foreground = AgentRunParams {
+            run_id: "r".into(),
+            model: ModelSpec {
+                provider: "faux".into(),
+                id: "faux".into(),
+                thinking_level: None,
+                faux: None,
+                custom_provider: None,
+            },
+            system_prompt: "s".into(),
+            tools: vec![],
+            messages: vec![],
+            prompt: None,
+            hooks: Hooks::default(),
+            tool_execution: None,
+            session_id: None,
+            worker_concurrency: None,
+            bypass_worker_admission: false,
+            background: false,
+        };
+        let v = serde_json::to_value(&foreground).unwrap();
+        assert!(v.get("background").is_none(), "unset omits the field: {v}");
+
+        // Set: rides the wire as camelCase `background: true`.
+        let background = AgentRunParams {
+            background: true,
+            ..foreground.clone()
+        };
+        let v = serde_json::to_value(&background).unwrap();
+        assert_eq!(v["background"], true);
+        let back: AgentRunParams = serde_json::from_value(v).unwrap();
+        assert!(back.background);
+
+        // Old payload without the field still parses, as foreground.
+        let legacy: AgentRunParams = serde_json::from_str(
+            r#"{"runId":"r","model":{"provider":"faux","id":"faux"},"systemPrompt":"s","tools":[],"messages":[],"bypassWorkerAdmission":true}"#,
+        )
+        .unwrap();
+        assert!(!legacy.background);
+        assert!(legacy.bypass_worker_admission);
     }
 
     #[test]

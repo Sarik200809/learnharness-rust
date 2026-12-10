@@ -2370,6 +2370,18 @@ pub(crate) fn spawn_turn(app: App, chat_id: String, input: TurnInput) {
     });
 }
 
+/// The prospective oversized-wake refusal decision, scoped exactly
+/// as TS scopes it: only subscription steers refuse pre-claim.
+///
+/// parity: learnharness/src/server/chat-handler.ts:602-608 —
+/// `sideContextBlocked && isSubscriptionProvider(provider) &&
+/// input.type === "steers"` answers 400 before any persist; BYOK
+/// oversized batches instead flow into the turn's local
+/// `validateContext` rejection (brief §3.3, D57 scope half).
+fn prospective_wake_refused(provider: &str, side_context_blocked: bool) -> bool {
+    side_context_blocked && crate::jobs::is_subscription_provider(provider)
+}
+
 /// Wake-turn admission (the pump's idle vehicle). TS: the `steers`
 /// composition in `handleChatInput` (chat-handler.ts admission steps
 /// 6-8, 15-18): peek-load -> filter delivered -> model/key/background
@@ -2426,10 +2438,13 @@ pub(crate) async fn start_wake_turn(
     // Hard side-context admission for the automatic batch (TS step 11,
     // chat-handler.ts:602-609): oversized prospective exchanges refuse
     // BEFORE claim/append — nothing is persisted, the pump keeps the
-    // steers pending. (TS scopes the refusal to subscription steers;
-    // Rust has no subscription cycle yet, so the wake seam refuses
-    // uniformly — delegated S2 law.)
-    {
+    // steers pending. S1 scopes the refusal to subscription steers
+    // only (brief §3.3, D57 scope half): a BYOK oversized batch is NOT
+    // refused here and flows on to the turn, where the local
+    // side-context budget rejection applies (the TS shape). The
+    // failure otherwise keeps its existing shape (`Failed` →
+    // defer/reject, as TS's 400 path).
+    let side_context_blocked = {
         let fresh = match app.load_chat(chat_id) {
             Ok(record) => record,
             Err(_) => return WakeStatus::Failed,
@@ -2438,14 +2453,17 @@ pub(crate) async fn start_wake_turn(
         let mut after_now = fresh.messages().to_vec();
         after_now.extend(pending_now.iter().cloned());
         let entries_now = crate::side_chat::prospective_side_entries(app, &fresh, &after_now);
-        if !entries_now.is_empty() {
+        if entries_now.is_empty() {
+            false
+        } else {
             let mut live = fresh.messages().to_vec();
             live.extend(entries_now.iter().cloned());
             live.extend(pending_now.iter().cloned());
-            if !crate::side_chat::fits_side_context(app, &fresh, &spec, &live, false) {
-                return WakeStatus::Failed;
-            }
+            !crate::side_chat::fits_side_context(app, &fresh, &spec, &live, false)
         }
+    };
+    if prospective_wake_refused(&spec.provider, side_context_blocked) {
+        return WakeStatus::Failed;
     }
     let lock = app.chat_lock(chat_id);
     let _g = lock.lock().await;
@@ -2794,6 +2812,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         // admission wrapper (D2a protocol; TS wraps only worker runs).
         worker_concurrency: None,
         bypass_worker_admission: false,
+        background: false,
     };
     // Register the live agent BEFORE the run (TS chat-handler.ts:826):
     // pending registry markers steer into this run's first boundary.
@@ -2993,6 +3012,22 @@ mod tests {
 
     fn message_end(message: Value) -> Value {
         json!({"type": "message_end", "message": message})
+    }
+
+    // parity: learnharness/src/server/chat-handler.ts:605-608 —
+    // spec spikes/subscription-cycle.md §3.3 (D57 scope half): the
+    // prospective oversized refusal applies to subscription steers
+    // ONLY; a BYOK oversized batch is not refused pre-claim and
+    // flows into the turn's local budget rejection instead.
+    #[test]
+    fn prospective_wake_refusal_is_subscription_scoped() {
+        for provider in ["chatgpt", "github-copilot-subscription", "xai-subscription"] {
+            assert!(prospective_wake_refused(provider, true), "{provider}");
+            assert!(!prospective_wake_refused(provider, false), "{provider}");
+        }
+        for provider in ["openai", "anthropic", "faux", "custom", "claude-code"] {
+            assert!(!prospective_wake_refused(provider, true), "{provider}");
+        }
     }
 
     // ─── submission image admission (E2) ──────────────────────────────

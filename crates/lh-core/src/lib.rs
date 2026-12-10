@@ -31,6 +31,7 @@ pub mod session_markdown;
 pub mod settings;
 pub mod side_chat;
 pub mod submission_images;
+pub mod subscription;
 pub mod tex_commands;
 pub mod text_decode;
 pub mod themes;

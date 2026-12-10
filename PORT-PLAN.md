@@ -351,6 +351,16 @@ Delegated defaults DD-1…DD-8 recorded in the brief; owner decisions OD-1
 GPUI sign-in UX, OD-4 ChatGPT OAuth shape flagged non-blocking. S1 queued
 after the Batch C wave (file-collision avoidance with plan-DAG in lh-core).
 
+**S1 done (10 Dec 2026):** protocol `AgentRunParams.background` (serde
+default-false, omitted on wire when false — BYOK bytes unchanged; mechanical
+`background: false` literals at 8 exhaustive sites) + DD-2 annotation const
+reserved + `lh-core::subscription` scope/status/registry-skeleton types
+(flip OFF) + exact `can_start_compaction` predicate (D14 consent half;
+Claude-Code key half deliberately excluded) + wake refusal narrowed to
+subscription providers (D57 scope half discharged). 688 scoped tests pass
+(orchestrator re-verified). No persisted shape changed. Next: S2 (gated on
+OD-1 owner decision) after Batch C completes.
+
 Demo/visual design (09 Dec 2026): V1 lh-media svg+annotation (resvg, headless) →
 V2 lh-browser thin CDP client (system Chrome only per spec 07 Option A; new
 unavailable wording + deviation since no Electron helper exists in Rust;

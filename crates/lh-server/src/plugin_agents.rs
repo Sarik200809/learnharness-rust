@@ -1218,6 +1218,7 @@ impl AgentService {
                 session_id: Some(session_id.clone()),
                 worker_concurrency: Some(concurrency),
                 bypass_worker_admission: false,
+                background: false,
             };
             app.sync_custom_key_env().await;
             let _ = app

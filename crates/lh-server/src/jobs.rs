@@ -246,11 +246,10 @@ fn still_running(app: &App, job_id: &str) -> bool {
 /// (subscription-connections.ts:5) — `chatgpt` plus the native
 /// logical ids (`github-copilot-subscription`, `xai-subscription`,
 /// contracts/subscriptions.ts:8-9); every other provider is allowed.
+/// The set itself is the pure `lh-core` law (S1); this wrapper keeps
+/// the server's existing call sites.
 pub(crate) fn is_subscription_provider(provider: &str) -> bool {
-    matches!(
-        provider,
-        "chatgpt" | "github-copilot-subscription" | "xai-subscription"
-    )
+    lh_core::subscription::is_subscription_provider(provider)
 }
 
 fn conversation_provider(app: &App, record: &lh_core::chat::ChatRecord) -> Option<String> {
@@ -261,14 +260,36 @@ fn conversation_provider(app: &App, record: &lh_core::chat::ChatRecord) -> Optio
     settings.model_slot("strong").map(|s| s.provider)
 }
 
+/// TS `connectionBackgroundAllowed` (subscription-connections.ts:11-15)
+/// against an injected registry. Production passes the DISABLED
+/// registry (S1 flip OFF, brief §4): subscription providers → false,
+/// all others → true — today's narrowing, preserved. Tests inject
+/// fake connection state through the same seam (brief DD-8).
+pub(crate) fn connection_background_allowed_in(
+    provider: &str,
+    registry: &lh_core::subscription::SubscriptionConnectionRegistry,
+) -> bool {
+    registry.connection_background_allowed(Some(provider))
+}
+
+/// Production consent read: the disabled registry, so this is exactly
+/// the pre-S1 narrowing until the S3 flip lands live state.
+pub(crate) fn connection_background_allowed(provider: &str) -> bool {
+    connection_background_allowed_in(
+        provider,
+        &lh_core::subscription::SubscriptionConnectionRegistry::disabled(),
+    )
+}
+
 /// TS `connectionBackgroundAllowed` narrowed by the D2 delegation:
-/// subscription providers → false, all others → true.
+/// subscription providers → false, all others → true. A chat that
+/// fails to load still refuses (existing Rust law, unchanged).
 pub(crate) fn background_allowed(app: &App, chat_id: &str) -> bool {
     let Ok(record) = app.load_chat(chat_id) else {
         return false;
     };
     match conversation_provider(app, &record) {
-        Some(p) => !is_subscription_provider(&p),
+        Some(p) => connection_background_allowed(&p),
         None => true,
     }
 }
@@ -1218,6 +1239,7 @@ async fn run_subagent_loop(
         session_id: Some(new_id("run")),
         worker_concurrency: Some(concurrency),
         bypass_worker_admission: false,
+        background: false,
     };
     // Keep the sidecar's custom-key env in step (see turn::run_turn).
     app.sync_custom_key_env().await;
@@ -1899,6 +1921,7 @@ async fn run_pdf_reader_driver(
             session_id: Some(session_id.clone()),
             worker_concurrency: Some(concurrency),
             bypass_worker_admission: false,
+            background: false,
         };
         app.sync_custom_key_env().await;
         let result = match app.inner.pi.run_agent(params, handler.clone()).await {
@@ -2791,6 +2814,7 @@ async fn run_visual_maker_driver(
             session_id: Some(session_id.clone()),
             worker_concurrency: Some(concurrency),
             bypass_worker_admission: false,
+            background: false,
         };
         app.sync_custom_key_env().await;
         let result = match app.inner.pi.run_agent(params, handler.clone()).await {
@@ -4473,6 +4497,37 @@ pub(crate) fn dispatch_job_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // parity: learnharness/src/agent/subscription-connections.ts:11-15
+    // — spec spikes/subscription-cycle.md §2.3/§4 (S1): production
+    // reads the DISABLED registry (subscription ⇒ false, BYOK ⇒
+    // true, exactly the pre-S1 narrowing); the injected-registry
+    // seam admits connected+consenting subscription providers.
+    #[test]
+    fn connection_background_allowed_seam() {
+        use lh_core::subscription::{SubscriptionConnectionRegistry, SubscriptionConnectionStatus};
+
+        assert!(connection_background_allowed("openai"));
+        assert!(connection_background_allowed("faux"));
+        for provider in ["chatgpt", "github-copilot-subscription", "xai-subscription"] {
+            assert!(!connection_background_allowed(provider), "{provider}");
+        }
+
+        let fake = SubscriptionConnectionRegistry::enabled_with_statuses([(
+            "chatgpt",
+            SubscriptionConnectionStatus {
+                connected: true,
+                allow_background_use: true,
+            },
+        )]);
+        assert!(connection_background_allowed_in("chatgpt", &fake));
+        assert!(!connection_background_allowed_in("xai-subscription", &fake));
+        assert!(connection_background_allowed_in("openai", &fake));
+
+        // The provider set delegates to the lh-core law unchanged.
+        assert!(is_subscription_provider("chatgpt"));
+        assert!(!is_subscription_provider("github-copilot"));
+    }
 
     // parity: learnharness/tests/jobs.test.ts wake/abort sections —
     // worker concurrency law (settings.ts:798-799,605).

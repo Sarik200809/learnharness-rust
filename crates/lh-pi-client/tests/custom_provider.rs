@@ -209,6 +209,7 @@ async fn custom_provider_runs_against_stub_with_env_key() {
         session_id: None,
         worker_concurrency: None,
         bypass_worker_admission: false,
+        background: false,
     };
     let result = client
         .run_agent(params, Arc::new(Quiet))
@@ -265,6 +266,7 @@ async fn custom_provider_keyless_uses_placeholder_despite_env_key() {
         session_id: None,
         worker_concurrency: None,
         bypass_worker_admission: false,
+        background: false,
     };
     let result = client.run_agent(params, Arc::new(Quiet)).await.expect("keyless run completes");
     assert_eq!(result.error_message, None);

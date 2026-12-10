@@ -324,6 +324,7 @@ impl SideAnswerer for PiSideAnswerer {
             session_id: (req.spec.provider != "claude-code").then(|| req.chat_id.clone()),
             worker_concurrency: None,
             bypass_worker_admission: true,
+            background: false,
         };
         let streamed_text = {
             let last_text = last_text.clone();
