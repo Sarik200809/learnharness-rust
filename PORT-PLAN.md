@@ -458,6 +458,30 @@ geometry pinned identical; stroke token gap D117). Deviations D117–D120.
 Next queue: graph hookup (app_view/home), stage live-check via VIS harness
 if input injection becomes available, S2 (gated OD-1).
 
+**VIS re-capture done (10 Dec 2026):** contrast fix confirmed visually +
+pixel probe (node fill `srgb(255,255,255)` → `srgb(28,28,28)`;
+`/tmp/opencode/lh-vis/shot-big-after.png`). Note: harness script must run
+with cwd=repo root (sidecar discovery is cwd-relative).
+
+**Wave 3 (10 Dec 2026):** graph hookup (owns app_view.rs/home.rs, runtime.rs
+only if a bridge fetch method is needed), VIS harness adoption
+(`scripts/headless-shot.sh` + extended seeds incl. teach-check reveal
+capture; tooling only, no app behavior change), graph initial-layout pure
+port (lh-core seeded-ring/initial positions for unpositioned nodes per
+oracle; closes G-UI1 gap 3). Disk watch: 9G free — no new worktrees.
+Agents: graph-wire `ses_da097a55bffeZAqb3LUs9g6hs5`, VIS2
+`ses_da097a559ffeYDqfcvJqDMGhoS`, layout `ses_da097a54bffesN5dss7tDwcF1A`.
+Status (10 Dec 2026): all three landed. Graph hookup (fetch on Ready/Home/
+run-finished/deletion; Home renders canvas; D121). VIS harness committed
+(`scripts/headless-shot.sh`); teach-check reveal VISUALLY PASS (invitation +
+reading field captured); wide block math scales-to-fit instead of scrolling
+(D122, fix queued); first-paint stable by t+2s. Initial-layout: settle-time
+seeds were already ported; render-time ring law (`graph-view.tsx:185-219`)
+ported to `lh-core::graph_initial_layout` with Node-verified pins (incl.
+plain-`*` vs `Math.imul` trap); spec 04 §2.19 updated in-change. Next queue:
+wide-math fix (math_plugin.rs), D110 reading-field dictation destination,
+graph_view placeholder → `seed_missing_node_positions` consumption.
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,

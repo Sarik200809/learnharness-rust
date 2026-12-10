@@ -58,6 +58,11 @@ pub enum UiEvent {
         generation: u64,
         result: Result<String, DictationSettleFailure>,
     },
+    // ─── graph UI (GUI2) ─── `App::graph_view()` fetch finished (Ok =
+    // the raw payload `Value`, projected UI-side by
+    // `crate::graph_view::project_graph_view`; Err = `AppError` text).
+    // parity: `fetch("/api/graph")` (`graph-view.tsx:1113-1124`).
+    GraphLoaded(Result<serde_json::Value, String>),
 }
 
 /// Thread-safe handle to the background Tokio runtime and in-process [`App`].
@@ -441,6 +446,27 @@ impl BackendBridge {
         self.handle.spawn(async move {
             let res = app.models().await.map_err(|e| e.to_string());
             let _ = tx.send(UiEvent::ModelsLoaded(res));
+        });
+    }
+
+    // ─── graph UI (GUI2) ─── Fetch the home graph payload
+    // (`App::graph_view()`, a fresh store read per call) on the Tokio
+    // runtime and report as [`UiEvent::GraphLoaded`] — the same spawn +
+    // UiEvent shape as [`Self::load_models`]; the sync store read runs
+    // inside the spawned task exactly like the sync `App` calls in
+    // `set_model_slot`. parity: `fetch("/api/graph")`
+    // (`graph-view.tsx:1115`).
+    pub fn fetch_graph(&self) {
+        let Some(app) = self.current_app() else {
+            let _ = self.tx.send(UiEvent::GraphLoaded(Err(
+                "Backend is still starting…".into()
+            )));
+            return;
+        };
+        let tx = self.tx.clone();
+        self.handle.spawn(async move {
+            let res = app.graph_view().map_err(|e| e.to_string());
+            let _ = tx.send(UiEvent::GraphLoaded(res));
         });
     }
 

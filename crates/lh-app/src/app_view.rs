@@ -3,15 +3,19 @@
 //! and backend event bridging.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // ─── pan/zoom stage (PZWIRE) ───
 use crate::mermaid_plugin::stage_replay_element;
 use crate::stage::{
-    stage_element, StageCallbacks, StageContent, StageKind, StageOpen, StageOpenCallback,
-    StageOpenRequest,
+    new_bounds_slot, stage_element, StageBoundsSlot, StageCallbacks, StageContent, StageKind,
+    StageOpen, StageOpenCallback, StageOpenRequest,
 };
+
+// ─── graph UI (GUI2) ───
+use crate::graph_view::{project_graph_view, GraphScene};
+use serde_json::Value;
 
 use gpui_kit::component::{
     h_flex,
@@ -92,6 +96,21 @@ pub struct LearnHarnessApp {
     // content + measured-bounds slot); None = closed. Oracle:
     // chat-page-owned overlay state (`session-overlay.tsx:24-28`).
     pub stage_open: Option<StageOpen>,
+    // ─── graph UI (GUI2) ─── phase-1 home graph canvas state (oracle:
+    // `GraphView` mounted by `Home`, `components/home.tsx:192-199`;
+    // snapshot state `graph-view.tsx:991`). `graph_scene` is the
+    // `project_graph_view` projection of the last `GraphLoaded` Ok;
+    // `graph_click_slot` carries node clicks from the component's
+    // plain `Fn(String)` callback (no `&mut App` — see
+    // `drain_graph_click`) to the ancestor `cx.listener` in `home.rs`.
+    pub graph_scene: Option<GraphScene>,
+    pub graph_selected: Option<String>,
+    pub graph_error: Option<String>,
+    pub graph_loading: bool,
+    pub graph_click_slot: Arc<Mutex<Option<String>>>,
+    /// Measured home-area bounds slot (stage measuring-canvas idiom,
+    /// `crate::stage::StageBoundsSlot`) sizing the graph box.
+    pub graph_bounds: StageBoundsSlot,
     pub composer_input: Entity<TextareaState>,
     /// STT3a dictation executor (RecorderMachine + capture + batch job);
     /// logic lives in `crate::dictation`, state lives here as the single
@@ -244,6 +263,13 @@ impl LearnHarnessApp {
             settings_view: None,
             plan_popup_open: false,
             stage_open: None, // ─── pan/zoom stage (PZWIRE) ───
+            // ─── graph UI (GUI2) ───
+            graph_scene: None,
+            graph_selected: None,
+            graph_error: None,
+            graph_loading: false,
+            graph_click_slot: Arc::new(Mutex::new(None)),
+            graph_bounds: new_bounds_slot(),
             composer_input,
             dictation: DictationExecutor::new(),
             question_draft: None,
@@ -305,6 +331,12 @@ impl LearnHarnessApp {
                         self.bridge.load_models();
                     }
                 }
+                // ─── graph UI (GUI2) ─── oracle fetches the graph on
+                // mount (`graph-view.tsx:1113-1124`); when Home is the
+                // initial route, Ready is this app's mount.
+                if matches!(self.route, Route::Home) {
+                    self.request_graph_fetch(cx);
+                }
                 cx.notify();
             }
             UiEvent::StartFailed(err) => {
@@ -314,6 +346,15 @@ impl LearnHarnessApp {
             UiEvent::AppEvent(app_event) => match app_event {
                 AppEvent::ChatsChanged => {
                     self.refresh_chat_list(window, cx);
+                    // ─── graph UI (GUI2) ─── deletion seam: Rust
+                    // deletions emit `ChatsChanged` (`deletion.rs`);
+                    // the oracle's analogue is the `lh:graph-revision`
+                    // announcement refetching the snapshot
+                    // (`graph-view.tsx:1226-1233`). Home-only; a
+                    // redundant fetch is free (oracle doctrine there).
+                    if matches!(self.route, Route::Home) {
+                        self.request_graph_fetch(cx);
+                    }
                 }
                 AppEvent::TurnStarted { chat_id } => {
                     if self.active_chat_id() == Some(chat_id.as_str()) {
@@ -352,9 +393,18 @@ impl LearnHarnessApp {
                         self.refresh_active_view(window, cx);
                     }
                 }
-                AppEvent::ExtractionChanged { chat_id, .. } => {
+                AppEvent::ExtractionChanged { chat_id, running } => {
                     if self.active_chat_id() == Some(chat_id.as_str()) {
                         self.refresh_active_view(window, cx);
+                    }
+                    // ─── graph UI (GUI2) ─── a finished extraction run
+                    // is the oracle's "run left the feed ⇒ refetch"
+                    // (`graph-view.tsx:1143-1168`, pushed via
+                    // `activity-changed` since the 2s poll retired);
+                    // `ExtractionChanged{running:false}` is that
+                    // finish. Home-only: entering Home refetches anyway.
+                    if !running && matches!(self.route, Route::Home) {
+                        self.request_graph_fetch(cx);
                     }
                 }
                 AppEvent::SideChatsChanged { chat_id } => {
@@ -366,6 +416,12 @@ impl LearnHarnessApp {
             UiEvent::Resync => {
                 self.refresh_chat_list(window, cx);
                 self.refresh_active_view(window, cx);
+                // ─── graph UI (GUI2) ─── resync heals missed events
+                // (oracle `useServerResync` re-reads pipeline status,
+                // `graph-view.tsx:1184`); on Home, re-read the graph too.
+                if matches!(self.route, Route::Home) {
+                    self.request_graph_fetch(cx);
+                }
             }
             UiEvent::ChatCreated(chat_id) => {
                 self.action_error = None;
@@ -415,6 +471,19 @@ impl LearnHarnessApp {
             }
             UiEvent::DictationSettled { generation, result } => {
                 self.handle_dictation_settled(generation, result, window, cx);
+            }
+            // ─── graph UI (GUI2) ─── apply the fetch result (pure
+            // transition in `graph_apply_loaded`); notify so Home
+            // repaints the scene / empty-state / error line.
+            UiEvent::GraphLoaded(result) => {
+                graph_apply_loaded(
+                    &mut self.graph_scene,
+                    &mut self.graph_selected,
+                    &mut self.graph_error,
+                    &mut self.graph_loading,
+                    result,
+                );
+                cx.notify();
             }
         }
     }
@@ -518,6 +587,10 @@ impl LearnHarnessApp {
         self.question_draft = None;
         self.plan_popup_open = false;
         self.action_error = None;
+        // ─── graph UI (GUI2) ─── entering Home refetches the graph
+        // (oracle mounts `GraphView` fresh per Home visit,
+        // `home.tsx:192-199` + fetch effect `graph-view.tsx:1113`).
+        self.request_graph_fetch(cx);
         self.sync_composer_placeholder(window, cx);
         cx.notify();
     }
@@ -1017,6 +1090,118 @@ impl LearnHarnessApp {
     }
 }
 
+// ─── graph UI (GUI2) ────────────────────────────────────────────────
+// Phase-1 home graph wiring: fetch lifecycle + node-click selection.
+// Oracle refresh law (`graph-view.tsx`): fetch on mount (`:1113-1124`),
+// refetch when a pipeline run LEAVES the status feed (`:1158-1168` —
+// push via `activity-changed`, 250ms debounce, `:1177-1184`; the old
+// standing 2s poll is retired), and refetch on deletion revision
+// (`lh:graph-revision`, `:1226-1233`). Rust mapping here: Ready-mount +
+// Home entry + `ExtractionChanged{running:false}` + `ChatsChanged`
+// (deletion) + `Resync`, each Home-only via `request_graph_fetch`.
+// Detail card, camera/pan-zoom stage for the graph, search/filter and
+// cost pill are phase 3 (out of GUI2 scope).
+impl LearnHarnessApp {
+    /// Start a graph fetch if the backend is Ready (no-op while
+    /// Starting/Failed — Ready itself re-requests on mount).
+    fn request_graph_fetch(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.backend_status, BackendStatus::Ready) {
+            return;
+        }
+        self.graph_loading = true;
+        self.bridge.fetch_graph();
+        cx.notify();
+    }
+
+    /// Drain a pending node click written by the graph component's
+    /// `on_node_click` closure into the selection, notifying on change.
+    ///
+    /// Why a slot: `GraphCallbacks::on_node_click` is a plain
+    /// `Fn(String)` invoked from the component's hit-div handler with
+    /// no `&mut App` (it discards the handler's `cx`), so unlike
+    /// `StageOpenCallback` (`Fn(StageOpenRequest, &mut App)`, see
+    /// `stage_open_callback`) a `WeakEntity` wrap cannot compile
+    /// there. The closure in `home.rs` therefore records the id in
+    /// `graph_click_slot`, and the ancestor `cx.listener` on the graph
+    /// region (clicks bubble hit-div → container) drains it here with
+    /// a real view `Context`. Phase-3 candidate: change the callback
+    /// to `Fn(String, &mut App)` mirroring the stage seam.
+    pub fn drain_graph_click(&mut self, cx: &mut Context<Self>) {
+        if graph_take_click(
+            &self.graph_click_slot,
+            &self.graph_scene,
+            &mut self.graph_selected,
+        ) {
+            cx.notify();
+        }
+    }
+}
+
+/// Pure `GraphLoaded` transition over the GUI2 fields: Ok projects the
+/// payload (clearing any error) and drops a selection the new scene no
+/// longer contains; Err records the error and clears the scene (Home
+/// shows the error line over an empty canvas). Loading clears either
+/// way. parity: oracle snapshot replacement on fetch resolve
+/// (`graph-view.tsx:1117-1120` — a failed fetch there only logs; the
+/// Rust home surfaces it via `graph_error`, phase-1 caller law from
+/// `graph_view.rs` module docs).
+fn graph_apply_loaded(
+    scene: &mut Option<GraphScene>,
+    selected: &mut Option<String>,
+    error: &mut Option<String>,
+    loading: &mut bool,
+    result: Result<Value, String>,
+) {
+    *loading = false;
+    match result {
+        Ok(payload) => {
+            let next = project_graph_view(&payload);
+            if let Some(id) = selected.as_deref() {
+                let still_valid = next.node(id).map(|n| !n.is_implication).unwrap_or(false);
+                if !still_valid {
+                    *selected = None;
+                }
+            }
+            *scene = Some(next);
+            *error = None;
+        }
+        Err(err) => {
+            *scene = None;
+            *selected = None;
+            *error = Some(err);
+        }
+    }
+}
+
+/// Take the pending click id out of `slot`; when it names a
+/// proposition node in `scene`, make it the selection. Returns true
+/// when the selection changed. Phantom/implication ids (the component
+/// never emits them) are dropped without a change.
+fn graph_take_click(
+    slot: &Arc<Mutex<Option<String>>>,
+    scene: &Option<GraphScene>,
+    selected: &mut Option<String>,
+) -> bool {
+    let pending = {
+        let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take()
+    };
+    let Some(id) = pending else {
+        return false;
+    };
+    let valid = scene
+        .as_ref()
+        .and_then(|s| s.node(&id))
+        .map(|n| !n.is_implication)
+        .unwrap_or(false);
+    if valid && selected.as_deref() != Some(id.as_str()) {
+        *selected = Some(id);
+        true
+    } else {
+        false
+    }
+}
+
 impl Render for LearnHarnessApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.scroll_bottom_frames > 0 {
@@ -1157,5 +1342,124 @@ impl Render for LearnHarnessApp {
             .when_some(self.settings_view.as_ref(), |el, sv| {
                 el.child(render_settings_modal(sv, cx))
             })
+    }
+}
+
+// ─── graph UI (GUI2) tests ──────────────────────────────────────────
+// Pure transitions only (no headless GPUI render tests exist in this
+// crate — precedent: `graph_view.rs` projection/fit unit tests).
+#[cfg(test)]
+mod graph_ui_tests {
+    use super::{graph_apply_loaded, graph_take_click, GraphScene};
+    use crate::graph_view::project_graph_view;
+    use serde_json::Value;
+    use std::sync::{Arc, Mutex};
+
+    fn payload(text: &str) -> Value {
+        serde_json::from_str(text).expect("fixture parses")
+    }
+
+    fn two_node_payload() -> Value {
+        payload(
+            r#"{"nodes":[
+                {"id":"n_a","name":"Alpha"},
+                {"id":"n_b","name":"Beta"},
+                {"id":"arg_x","name":"⟹"}
+            ]}"#,
+        )
+    }
+
+    #[test]
+    fn graph_apply_ok_projects_and_keeps_valid_selection() {
+        let mut scene: Option<GraphScene> = None;
+        let mut selected = Some("n_a".to_string());
+        let mut error = Some("stale".to_string());
+        let mut loading = true;
+        graph_apply_loaded(
+            &mut scene,
+            &mut selected,
+            &mut error,
+            &mut loading,
+            Ok(two_node_payload()),
+        );
+        assert!(!loading);
+        assert_eq!(error, None);
+        let scene = scene.expect("scene projected");
+        assert_eq!(scene.nodes.len(), 3);
+        assert_eq!(selected.as_deref(), Some("n_a"));
+    }
+
+    #[test]
+    fn graph_apply_ok_drops_stale_or_implication_selection() {
+        // Deleted node: selection cannot outlive its scene.
+        let mut scene = Some(project_graph_view(&two_node_payload()));
+        let mut selected = Some("n_gone".to_string());
+        let mut error = None;
+        let mut loading = true;
+        graph_apply_loaded(
+            &mut scene,
+            &mut selected,
+            &mut error,
+            &mut loading,
+            Ok(payload(r#"{"nodes":[{"id":"n_a","name":"Alpha"}]}"#)),
+        );
+        assert_eq!(selected, None);
+        // Implication ids are never selectable (oracle never picks them).
+        selected = Some("arg_x".to_string());
+        graph_apply_loaded(
+            &mut scene,
+            &mut selected,
+            &mut error,
+            &mut loading,
+            Ok(two_node_payload()),
+        );
+        assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn graph_apply_err_clears_scene_and_selection() {
+        let mut scene = Some(project_graph_view(&two_node_payload()));
+        let mut selected = Some("n_a".to_string());
+        let mut error: Option<String> = None;
+        let mut loading = true;
+        graph_apply_loaded(
+            &mut scene,
+            &mut selected,
+            &mut error,
+            &mut loading,
+            Err("Backend is still starting…".to_string()),
+        );
+        assert!(!loading);
+        assert_eq!(scene, None);
+        assert_eq!(selected, None);
+        assert_eq!(error.as_deref(), Some("Backend is still starting…"));
+    }
+
+    #[test]
+    fn graph_take_click_selects_only_known_propositions() {
+        let scene = Some(project_graph_view(&two_node_payload()));
+        let slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let mut selected: Option<String> = None;
+
+        // Empty slot: no change.
+        assert!(!graph_take_click(&slot, &scene, &mut selected));
+        // Known proposition: selects, slot drained.
+        *slot.lock().unwrap() = Some("n_b".to_string());
+        assert!(graph_take_click(&slot, &scene, &mut selected));
+        assert_eq!(selected.as_deref(), Some("n_b"));
+        assert_eq!(*slot.lock().unwrap(), None);
+        // Same id again: no change signal.
+        *slot.lock().unwrap() = Some("n_b".to_string());
+        assert!(!graph_take_click(&slot, &scene, &mut selected));
+        // Implication and phantom ids are dropped, selection kept.
+        for bad in ["arg_x", "n_ghost"] {
+            *slot.lock().unwrap() = Some(bad.to_string());
+            assert!(!graph_take_click(&slot, &scene, &mut selected), "{bad}");
+            assert_eq!(selected.as_deref(), Some("n_b"));
+        }
+        // No scene yet: click dropped.
+        *slot.lock().unwrap() = Some("n_a".to_string());
+        assert!(!graph_take_click(&slot, &None, &mut selected));
+        assert_eq!(selected.as_deref(), Some("n_b"));
     }
 }

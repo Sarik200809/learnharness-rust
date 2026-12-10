@@ -1,18 +1,50 @@
-//! Home screen (empty knowledge graph chrome) and New-session draft screens.
+//! Home screen (knowledge graph canvas + top-right chrome) and
+//! New-session draft screens.
 //!
-//! Mirrors `learnharness/components/home.tsx`, `components/graph-view.tsx` (empty state + top-right chrome),
-//! and `learnharness/components/new-session.tsx`.
+//! Mirrors `learnharness/components/home.tsx` (the graph is the home's
+//! main view, `home.tsx:192-199`; dock floats over it), `components/graph-view.tsx`
+//! (empty state + top-right chrome), and `learnharness/components/new-session.tsx`.
+//! The graph canvas itself is `crate::graph_view` (GUI2 wiring below).
+
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex, Icon};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use crate::app_view::LearnHarnessApp;
 use crate::composer::render_dock_shell_and_stats;
+use crate::graph_view::{
+    render_graph_scene_sized, GraphCallbacks, DEFAULT_GRAPH_HEIGHT, DEFAULT_GRAPH_WIDTH,
+};
 use crate::sidebar::render_sidebar_reopen_button;
-use crate::theme::{LhTheme, RADIUS_LG, TEXT_BASE, TEXT_SM, TEXT_XS};
+use crate::stage::bounds_snapshot;
+use crate::theme::{LhTheme, RADIUS_LG, TEXT_SM, TEXT_XS};
 
-/// Render the Home screen (`/`, graph-mode chrome without canvas yet).
+/// Box (px) for the graph canvas inside the measured Home area: the
+/// area minus this region's padding (`px_4` ⇒ 32 total horizontally,
+/// `py_2` ⇒ 16 vertically), clamped to the component's sane minimums
+/// (240×160, `render_graph_scene_sized`). An unmeasured/degenerate
+/// area (0 before the measuring canvas's first prepaint, non-finite)
+/// falls back to the component defaults (960×600) — one frame, then
+/// the measured size converges via the deferred notify.
+pub(crate) fn graph_box_size(width: f32, height: f32) -> (f32, f32) {
+    const PAD_W: f32 = 32.0;
+    const PAD_H: f32 = 16.0;
+    let w = if width.is_finite() && width > PAD_W {
+        (width - PAD_W).max(240.0)
+    } else {
+        DEFAULT_GRAPH_WIDTH
+    };
+    let h = if height.is_finite() && height > PAD_H {
+        (height - PAD_H).max(160.0)
+    } else {
+        DEFAULT_GRAPH_HEIGHT
+    };
+    (w, h)
+}
+
+/// Render the Home screen (`/`, graph canvas + chrome + dock).
 /// Matches `.scratch/ts-screens/home.png`.
 pub fn render_home_screen(
     app: &LearnHarnessApp,
@@ -23,6 +55,87 @@ pub fn render_home_screen(
     let fg = lh.text;
     let hover_bg = lh.hover_surface;
     let pill_bg = lh.surface.opacity(0.85);
+
+    // ─── graph UI (GUI2) ─── sized graph element + measuring canvas.
+    // Sizing: the component needs a concrete box, so the Home area is
+    // measured with the stage's bounds-slot idiom (absolute canvas,
+    // prepaint records, deferred one-frame notify only on change —
+    // `stage.rs` measuring canvas / `app_view` stage precedent) and
+    // `graph_box_size` converts it. Before the first measure (and on
+    // any degenerate read) the component defaults apply.
+    let graph_bounds = bounds_snapshot(&app.graph_bounds);
+    let (graph_w, graph_h) = graph_box_size(graph_bounds.w as f32, graph_bounds.h as f32);
+    // Node clicks: the component's plain `Fn(String)` callback has no
+    // `&mut App`/view Context (see `drain_graph_click` in app_view), so
+    // it records the id in the shared slot; the ancestor listener on
+    // the graph region below drains it into the selection. Poison in
+    // the slot falls back to the inner value (stage precedent).
+    let click_slot = app.graph_click_slot.clone();
+    let graph_callbacks = GraphCallbacks {
+        on_node_click: Arc::new(move |id: String| {
+            let mut guard = click_slot.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some(id);
+        }),
+    };
+    let graph_el: AnyElement = match &app.graph_scene {
+        // An empty scene renders the component's oracle empty state
+        // (`graph-view.tsx:1516-1527`) inside `render_graph_scene_sized`.
+        Some(scene) => render_graph_scene_sized(
+            scene,
+            &lh,
+            app.graph_selected.as_deref(),
+            &graph_callbacks,
+            graph_w,
+            graph_h,
+        ),
+        // Nothing fetched yet (loading): same chrome as the component
+        // container, empty — never the oracle empty-state copy, which
+        // would claim "start a session" before any fetch landed.
+        None => div()
+            .w(px(graph_w))
+            .h(px(graph_h))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(lh.border)
+            .bg(lh.background)
+            .into_any_element(),
+    };
+    // Measuring canvas (stage idiom): absolute inset-0 over the graph
+    // region, paints nothing, records bounds into the app's slot and
+    // defers exactly one notify per change to `on_next_frame`.
+    let measure_slot = app.graph_bounds.clone();
+    let measure_weak = cx.entity().downgrade();
+    let measure_el = div()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .child(
+            canvas(
+                move |bounds, window, _cx| {
+                    let changed = {
+                        let mut guard = measure_slot.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.record(
+                            f32::from(bounds.origin.x) as f64,
+                            f32::from(bounds.origin.y) as f64,
+                            f32::from(bounds.size.width) as f64,
+                            f32::from(bounds.size.height) as f64,
+                        )
+                    };
+                    if changed {
+                        let weak = measure_weak.clone();
+                        window.on_next_frame(move |_, cx| {
+                            let _ = weak.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .w_full()
+            .h_full(),
+        )
+        .into_any_element();
 
     div()
         .relative()
@@ -90,58 +203,81 @@ pub fn render_home_screen(
                         .child("Extract files…"),
                 ),
         )
-        // Centered empty Knowledge graph state
+        // ─── graph UI (GUI2) ─── the phase-1 canvas replaces the old
+        // hand-rolled empty-state branch (two empty states would
+        // otherwise show): an empty scene now renders the component's
+        // oracle empty state, a fetch error shows the composer-style
+        // action-error line over the empty canvas box. Sizing via the
+        // measuring canvas above; the ancestor `cx.listener` drains
+        // node clicks recorded by `graph_callbacks` (hit divs bubble
+        // here) into `graph_selected`.
+        // Outer `div` (gpui-kit `v_flex` has no `on_click`): ancestor
+        // click listener + measured relative box; inner `v_flex`
+        // centers the error line / canvas.
         .child(
-            v_flex()
+            div()
+                .relative()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .items_center()
-                .justify_center()
-                .pb(px(80.0))
-                .gap_2()
-                .font_family(lh.mono_font.clone())
+                .px_4()
+                .py_2()
+                .id("home-graph-region")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.drain_graph_click(cx);
+                }))
+                .child(measure_el)
                 .child(
-                    Icon::new(LucideIcon::Waypoints)
-                        .size(px(40.0))
-                        .text_color(muted.opacity(0.4)),
-                )
-                .child(
-                    div()
-                        .pt_1()
-                        .text_size(px(TEXT_BASE))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(fg)
-                        .child("Knowledge graph"),
-                )
-                .child(
-                    div()
-                        .text_size(px(TEXT_SM))
-                        .text_color(muted)
-                        .child("Start a session to begin learning."),
-                )
-                .child(
-                    div()
-                        .max_w(px(360.0))
-                        .text_center()
-                        .text_size(px(TEXT_XS))
-                        .text_color(muted.opacity(0.85))
-                        .child("Attach your material with the paperclip or drag and drop."),
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .font_family(lh.mono_font.clone())
+                        .when_some(app.graph_error.as_ref(), |el, err| {
+                            el.child(
+                                h_flex()
+                                    .w(px(graph_w))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .rounded(px(8.0))
+                                    .border_1()
+                                    .border_color(lh.lh_error.opacity(0.5))
+                                    .bg(lh.lh_error.opacity(0.10))
+                                    .px_3()
+                                    .py_2()
+                                    .font_family(lh.mono_font.clone())
+                                    .text_size(px(TEXT_XS))
+                                    .text_color(lh.lh_error)
+                                    .child(div().flex_1().child(err.clone()))
+                                    .child(
+                                        div()
+                                            .id("dismiss-graph-err")
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.graph_error = None;
+                                                cx.notify();
+                                            }))
+                                            .child(Icon::new(LucideIcon::X).size(px(14.0))),
+                                    ),
+                            )
+                        })
+                        .child(graph_el),
                 ),
         )
         // Bottom floating dock (max-w 46rem, pb-5, leading TEACH|PRACTICE switch)
-        .child(
-            div()
-                .w_full()
-                .pb_5()
-                .child(render_dock_shell_and_stats(
-                    app,
-                    true,  // is_home
-                    false, // is_session
-                    app.home_practice_mode,
-                    cx,
-                )),
-        )
+        .child(div().w_full().pb_5().child(render_dock_shell_and_stats(
+            app,
+            true,  // is_home
+            false, // is_session
+            app.home_practice_mode,
+            cx,
+        )))
 }
 
 /// Render the New Session draft screen (`/chat/new` or `/chat/new?mode=practice`).
@@ -210,16 +346,39 @@ pub fn render_new_session_screen(
                 ),
         )
         // Bottom dock (max-w 46rem, pb-4, no leading mode switch)
-        .child(
-            div()
-                .w_full()
-                .pb_4()
-                .child(render_dock_shell_and_stats(
-                    app,
-                    false, // is_home
-                    false, // is_session
-                    practice,
-                    cx,
-                )),
-        )
+        .child(div().w_full().pb_4().child(render_dock_shell_and_stats(
+            app, false, // is_home
+            false, // is_session
+            practice, cx,
+        )))
+}
+
+// ─── graph UI (GUI2) tests ──────────────────────────────────────────
+#[cfg(test)]
+mod graph_ui_tests {
+    use super::graph_box_size;
+    use crate::graph_view::{DEFAULT_GRAPH_HEIGHT, DEFAULT_GRAPH_WIDTH};
+
+    #[test]
+    fn graph_box_size_subtracts_padding_and_clamps() {
+        // Measured area minus px_4 (32) / py_2 (16) padding.
+        assert_eq!(graph_box_size(1032.0, 616.0), (1000.0, 600.0));
+        assert_eq!(graph_box_size(300.0, 200.0), (268.0, 184.0));
+        // Below the component minimums: clamped, never degenerate.
+        assert_eq!(graph_box_size(100.0, 100.0), (240.0, 160.0));
+    }
+
+    #[test]
+    fn graph_box_size_defaults_before_first_measure() {
+        // 0 = measuring canvas has not painted yet; non-finite never
+        // reaches geometry.
+        assert_eq!(
+            graph_box_size(0.0, 0.0),
+            (DEFAULT_GRAPH_WIDTH, DEFAULT_GRAPH_HEIGHT)
+        );
+        assert_eq!(
+            graph_box_size(f32::NAN, f32::INFINITY),
+            (DEFAULT_GRAPH_WIDTH, DEFAULT_GRAPH_HEIGHT)
+        );
+    }
 }

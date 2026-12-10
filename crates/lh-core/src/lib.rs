@@ -13,6 +13,7 @@ pub mod dictation;
 pub mod dock_state;
 pub mod graph;
 pub mod graph_deletion;
+pub mod graph_initial_layout;
 pub mod ids;
 pub mod jobs;
 pub mod layout;
