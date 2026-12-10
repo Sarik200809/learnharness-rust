@@ -334,6 +334,18 @@ device-px quantization). **Route B chosen:** hand-rolled plugin over
 `calc(100%+0.4em)` cap not computable in-plugin (no container width) —
 interim atomic wrap, deviation candidate recorded in spike.
 
+**C4 merman spike done (10 Dec 2026):** `spec/spikes/merman.md`. Adopt
+`merman =0.12.0` exact pin (0.12.3 breaks the feature combo:
+`native-compact+outlined-svg` without `native-fonts` → E0432; subcrates
+still resolve 0.12.3 under the facade — pin via lockfile), features amended
++`native-fonts, bundled-fonts`. Compile gate passes (release clean 261s
+jobs=2, stripped +2M→41M binary). Corpus 71: 63 rendered, all 8 errors
+intentional-invalid, 0 panics; median 142µs. **DrawList-first** wrapper
+(synthesized classic frontmatter, null interactions per D94, `themeVariables`
+from `--pele-*`), outlined→resvg fallback for mindmap/block/sankey.
+Deviations D93–D96. Next Batch C items: lh-ui-mermaid wrapper crate,
+C5 teach-check reveal in the dock batch.
+
 **Subscription-cycle design done (10 Dec 2026, read-only):**
 `spec/spikes/subscription-cycle.md` (736 lines). Key findings: TS cycle is
 admission/durability/accounting only (no pedagogy); `usageWasAdmitted` is
