@@ -309,6 +309,23 @@ gate. Deviations D90–D92. Next: C2 integration (thin `lh-ui-math` wrapper:
 literal fallback + 300em clamp per D91; `InlineElement` baseline alignment
 spike item 1.2 + `ratex-gpui 0.4.2` evaluation still open).
 
+**Subscription-cycle design done (10 Dec 2026, read-only):**
+`spec/spikes/subscription-cycle.md` (736 lines). Key findings: TS cycle is
+admission/durability/accounting only (no pedagogy); `usageWasAdmitted` is
+object identity (`WeakSet` on `globalThis`) and cannot cross the sidecar JSON
+seam — needs transient stripped wire annotation (DD-2); D10's synchronous-seam
+problem does **not** transfer (dispatch is awaitable via existing host
+round-trips), recommended topology is sidecar-resident cycle (DD-1, TS shape);
+compaction has NO cycle instance — its delta is the `canStart` consent half
+only (D14 reworded). Batches: **S1 (M)** protocol `background` field + core
+scope types + registry skeleton (disabled) + compaction consent + D57
+narrowing · **S2 (L)** sidecar bridges/streams/cycle + annotation consumers ·
+**S3 (L)** owners/catalog/extraction engine leg/routes enabled-branch.
+Delegated defaults DD-1…DD-8 recorded in the brief; owner decisions OD-1
+(rule-6 exception expansion, gates S2 only), OD-2 credential custody, OD-3
+GPUI sign-in UX, OD-4 ChatGPT OAuth shape flagged non-blocking. S1 queued
+after the Batch C wave (file-collision avoidance with plan-DAG in lh-core).
+
 Demo/visual design (09 Dec 2026): V1 lh-media svg+annotation (resvg, headless) →
 V2 lh-browser thin CDP client (system Chrome only per spec 07 Option A; new
 unavailable wording + deviation since no Electron helper exists in Rust;
