@@ -10,18 +10,51 @@
 
 A Rust port of [LearnHarness](https://github.com/amosblomqvist/learnharness). Pi still runs the
 agent, in a small Node sidecar (`sidecar/pi-host`); everything else is Rust. Read `AGENTS.md`
-and `spec/00-overview.md` before changing anything.
+and `spec/00-overview.md` before changing anything. `PORT-PLAN.md` tracks what is being ported
+and in what order; `spec/parity-deviations.md` records every deliberate behavior difference
+from the TypeScript original.
 
-## What works (first slice, 06 Dec 2026)
+## What works (10 Dec 2026)
 
 - Desktop app (`learnharness`, GPUI + gpui-kit): session list, new teaching or practice
   session, streaming tutor replies, question cards (choice, multi-select, free text,
-  "I don't know", confidence, skip), plan cards, stop / retry, model picker, API keys.
+  "I don't know", confidence, skip; teach-phase checks start collapsed behind the
+  "Check your understanding" reveal with a thinking-while-reading field), plan cards
+  with the dagre plan graph, stop / retry, model picker, API keys, settings.
+- Rendering: KaTeX-style math (RaTeX) inline and block — wide block formulas keep natural
+  size in a horizontal scroll region — and Mermaid diagrams (merman, canvas replay with
+  an outlined-SVG fallback), both visually verified headlessly. Clicking a diagram opens
+  the shared pan/zoom stage (fit floor, wheel zoom-to-cursor, drag pan, step zoom).
+- Turns: context compaction, usage/cost accounting, malformed tool-argument repair,
+  background jobs that actually run (`research`, `pdf`, `demo`, `visual` subagents),
+  image/`show_image` execution, PDF reading, side chats, and steer delivery.
+- Knowledge graph: coverage tracking, extraction + audit pipeline, notes import, and
+  the graph home view (canvas with oracle initial placement, click-select, node detail
+  card, session deep-links).
+- Plugins and themes: the native plugin host (compile-time plugins, workers/agents) and
+  theme files. Community JavaScript/core plugins are not executed — see D68/D79 in
+  `spec/parity-deviations.md`.
+- HTTP API (`lh-http`, `learnharness-server` binary): the Next.js route table (chats,
+  streaming events, settings, models, keys, jobs, graph, plugins transport, dictation)
+  served by axum, for parity testing and headless use.
+- Dictation: batch engines (OpenAI/Groq/custom) and Deepgram streaming, GPUI microphone
+  capture (cpal, 16 kHz mono), a 48-cell level meter, Mod+D toggle and Esc-cancel. The
+  on-device Parakeet model service is committed through its spike verdict (adopt,
+  worker-process design); the engine itself is in progress.
 - Command line (`lh`): the same turns without a window, for scripting and testing.
-- Reads and writes the TS app's data files unchanged (chats, settings, `auth.json`).
+- Reads and writes the TS app's data files unchanged (chats, settings, `auth.json`,
+  graph ledgers, job records) — round-trip fixture tests guard this.
 
-Not ported yet: see `spec/parity-deviations.md` (compaction, jobs, side chats, knowledge
-graph, media, plugins, themes, the HTTP API).
+Not ported yet / incomplete: subscriptions (design done, implementation gated), community
+plugin execution and the plugin catalog, the Parakeet worker, dock fold morphs and
+two-column layout, graph camera/search (see `spec/parity-deviations.md` G1–G11).
+
+## Status
+
+Experimental port in active development (autopilot loop, owner-delegated). Test suites
+run per crate (`lh-core`, `lh-server`, `lh-agent`, `lh-app`, `lh-ui-mermaid`, `lh-http`)
+plus the sidecar's Node tests; all green at the last commit. Visual rendering is gated
+by `scripts/headless-shot.sh` (nested sway + grim captures) rather than a display.
 
 ## Data location
 
@@ -50,16 +83,27 @@ Needs Node ≥ 22.19 on `PATH` (or `LH_NODE=/path/to/node`).
 
 ## Build and test
 
-Rust builds of the GPUI app are heavy, so they run on a GitHub Codespace through
-`scripts/remote`. Create one with `scripts/codespace-setup` (about 10 minutes; it checks out
-the TS oracle at `/workspaces/learnharness`) and delete it when done
+The GPUI app builds locally (cap parallelism on small machines:
+`CARGO_BUILD_JOBS=2 cargo build -p lh-app`); heavy/Codespace builds still run through
+`scripts/remote`. Create a Codespace with `scripts/codespace-setup` (about 10 minutes;
+it checks out the TS oracle at `/workspaces/learnharness`) and delete it when done
 (`gh cs delete -c <name> --force`).
 
 ```bash
-scripts/remote "cargo test --workspace"
+cargo test -p lh-core -p lh-store            # cheap pure crates
+cargo test -p lh-server -p lh-agent          # engine suites
+cargo test -p lh-app                         # desktop app (local builds confirmed)
+node --test sidecar/pi-host/test/            # sidecar (needs node_modules)
+scripts/remote "cargo test --workspace"      # full suite on a Codespace
 scripts/remote "cargo build --release -p lh-app -p lh-cli"
 scripts/package    # pull the release binaries back and assemble out/learnharness-rs
 ```
+
+Note: fresh git worktrees need two bridges before tests pass — the TS oracle sibling
+directory (lh-core tests `include_str!` golden fixtures from it) and
+`sidecar/pi-host/node_modules` (lh-server tests spawn the sidecar). Run
+`cargo test -p lh-app -p lh-server` as separate invocations (the combined form trips a
+pre-existing sidecar-spawn artifact in the lh-server lib tests).
 
 Tests never touch real data or a real model: they use temp data dirs and Pi's scripted
 faux provider.

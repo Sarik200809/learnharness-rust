@@ -537,6 +537,23 @@ artifact — separate-package gates pass: lh-app 121, lh-server 116+all
 binaries). Next queue: STT4b worker+supervisor, graph camera via stage,
 STT4c http faces (after 4b seam).
 
+**Session-end (10 Dec 2026):** owner stopped the loop mid-integration of
+wave 6. Committed/pushed: fork `loop`+`main` at `73bda53` (wave 5). Wave 6
+(STT4a model service, G-UI3B anchored card, D112 narrowed preview) is
+**fully staged in the index, verified, but NOT committed**: verify-worktree
+gates passed (lh-app 121, lh-server all binaries incl. 116 lib) after
+bridging the worktree's missing oracle symlink + `sidecar/node_modules`
+symlink (fresh worktrees lack both — lh-core tests include_str golden
+fixtures, lh-server tests spawn the sidecar). Resume = commit the staged
+diff as-is (message drafted in the stop inventory), remove
+`/home/amogh/lh-verify-w6`, push fork loop:loop + HEAD:main. No agents
+were running at stop. **Disk critical: 3.5G free, `target/` is 25G** —
+prune regenerable `target/debug/incremental` (and stale verify trees)
+before any resume build. Installed app (`~/.local/share/lh-rust`, from
+`64e902e`) untouched by stopping. Upstream PR #1 frozen, untouched.
+Resume: invoke `autopilot-loop` / say restart the loop; next session
+audits partials first (this staged wave-6 diff is the resume point).
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,
