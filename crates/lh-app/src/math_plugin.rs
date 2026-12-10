@@ -69,6 +69,45 @@ struct MathCaches {
     math: MathCache,
     /// Decoded GPUI images keyed on the full render tuple.
     raster: RasterCache,
+    /// Measured scroll-container widths per block-math node id, written by
+    /// the measuring canvas in `BlockMathPlugin::render` (stage idiom) and
+    /// read next frame by `block_math_width`. Poison-tolerant like the
+    /// raster cache: a poisoned slot just recomputes next prepaint.
+    block_widths: Mutex<HashMap<String, f32>>,
+}
+
+impl MathCaches {
+    /// Last measured container width for one block-math node, if its
+    /// measuring canvas has painted at least once.
+    fn block_width(&self, key: &str) -> Option<f32> {
+        self.block_widths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    /// Record a freshly measured container width; true only when it
+    /// changed — the repaint-loop guard (stage.rs `StageBounds::record`
+    /// idiom): the measuring canvas defers a notify exclusively on
+    /// `true`, so a stable width converges after one extra frame.
+    /// Non-finite/non-positive reads never overwrite a good value.
+    fn record_block_width(&self, key: &str, width: f32) -> bool {
+        if !width.is_finite() || width <= 0.0 {
+            return false;
+        }
+        let mut guard = self
+            .block_widths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.get(key) {
+            Some(&old) if old == width => false,
+            _ => {
+                guard.insert(key.to_string(), width);
+                true
+            }
+        }
+    }
 }
 
 fn shared_caches() -> Arc<MathCaches> {
@@ -78,6 +117,7 @@ fn shared_caches() -> Arc<MathCaches> {
             Arc::new(MathCaches {
                 math: MathCache::with_default_capacity(),
                 raster: RasterCache::new(RASTER_CAPACITY),
+                block_widths: Mutex::new(HashMap::new()),
             })
         })
         .clone()
@@ -384,14 +424,103 @@ impl MarkdownPlugin for InlineMathPlugin {
     }
 }
 
+/// Natural-width decision for one block formula: the scroll content is
+/// ALWAYS laid out at the formula's natural logical width — width overflow
+/// scrolls, it never shrinks the raster (oracle `overflow-x:auto` on
+/// `.katex-display`, `md-blocks.tsx:427`). `scrolls` is true when the
+/// natural width exceeds the measured container width; an unmeasured or
+/// invalid available width (first frame, before the measuring canvas has
+/// painted) assumes scrollable — the safe default that can only over-offer
+/// scrolling, never clip or shrink.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BlockMathWidth {
+    content_w: f32,
+    scrolls: bool,
+}
+
+fn block_math_width(logical_w: f32, avail_w: Option<f32>) -> BlockMathWidth {
+    let content_w = if logical_w.is_finite() && logical_w > 0.0 {
+        logical_w
+    } else {
+        0.0
+    };
+    let scrolls = match avail_w {
+        Some(avail) if avail.is_finite() && avail > 0.0 => content_w > avail,
+        _ => true,
+    };
+    BlockMathWidth { content_w, scrolls }
+}
+
+/// TeX of a sole-child `$$…$$` paragraph, for display promotion in
+/// `BlockMathPlugin::parse`: markdown-rs parses a SINGLE-LINE `$$…$$`
+/// fence as `Paragraph > InlineMath`, not flow `Node::Math` (verified
+/// against the `markdown` crate with gpui-base's own parse options,
+/// 10 Dec 2026 — only the multi-line fence reaches `Node::Math`). Left
+/// inline, gpui-base's inline flow fits the formula to the line width
+/// (the VIS2 wide-formula shrink, `lh-vis2/shots/wide2-t14.png`); the
+/// oracle (remark-math) treats single-line `$$…$$` as display math.
+/// So a paragraph whose ONLY child is an `InlineMath` whose source
+/// slice opens with `$$` is promoted to the block plugin and laid out
+/// in display mode. Mixed paragraphs and true `$…$` inline math are
+/// untouched (the inline plugin still owns them). `node_source` maps
+/// an mdast node to its document slice (`MarkdownParseContext::
+/// node_source` in production; a stub in tests).
+fn sole_display_math_tex<'x, 's>(
+    node: &'x markdown_ast::Node,
+    node_source: impl Fn(&markdown_ast::Node) -> Option<&'s str>,
+) -> Option<&'x str> {
+    let markdown_ast::Node::Paragraph(paragraph) = node else {
+        return None;
+    };
+    let [only] = paragraph.children.as_slice() else {
+        return None;
+    };
+    let markdown_ast::Node::InlineMath(math) = only else {
+        return None;
+    };
+    if !node_source(only)?.starts_with("$$") {
+        return None;
+    }
+    Some(math.value.as_str())
+}
+
 /// Block (`$$…$$`) math plugin. Claims `Node::Math`; renders display-style
-/// in an `overflow_x_scroll` row so wide formulas scroll horizontally
-/// (oracle `overflow-x:auto`) instead of shrinking. The container carries a
-/// stable per-node id (document source range) so GPUI retains its scroll
-/// offset across frames. Interim caveat: if the surrounding block layout
-/// measures the row at MaxContent rather than at the definite row width,
-/// the scroller degenerates to an atomic full-width row (no shrink) — this
-/// is the documented interim, verified visually only in a real window.
+/// at natural size in an `overflow_x_scroll` row so wide formulas scroll
+/// horizontally (oracle `overflow-x:auto`, `md-blocks.tsx:427`) instead of
+/// shrinking to fit the column. The container carries a stable per-node id
+/// (document source range) so GPUI retains its scroll offset across frames.
+///
+/// Layout mechanism (MATHWIDE — discharges D122's behavior half): the
+/// raster sits in an inner wrapper `div` held at the natural logical width
+/// (`w` + `min_w` + `flex_shrink_0`), not as a bare flex item of the
+/// scroller. The previous shape — `img(...).w(px(logical_w)).flex_shrink_0()`
+/// directly in the scroller — still shrank: the VIS2 capture (10 Dec 2026,
+/// `lh-vis2/shots/wide2-t14.png`) showed the ultra-wide formula at ~60%
+/// glyph height fitting the column, because the img's laid-out bounds were
+/// squeezed to the scroll viewport and GPUI's default `ObjectFit::Contain`
+/// paint (gpui-pre `img.rs`) scaled the glyphs into those bounds. A `div`
+/// wrapper with definite + minimum width + shrink-0 is the proven h-scroll
+/// content shape (gpui-component's scrollable tests size overflowing items
+/// exactly this way), and the img paints with `ObjectFit::Fill` so the
+/// raster fills the wrapper bounds exactly instead of being re-fitted.
+/// Container width comes from a measuring canvas (stage.rs/home.rs idiom:
+/// prepaint records bounds, change-only deferred notify, converges in one
+/// extra frame) feeding `block_math_width`; first frame is unmeasured →
+/// natural width in a scroll row, refinements only toggle scrollability.
+///
+/// Routing (MATHWIDE evidence, 10 Dec 2026): markdown-rs parses a
+/// single-line `$$…$$` fence as `Paragraph > InlineMath`, NOT flow
+/// `Node::Math` (only the multi-line fence reaches this plugin's `Math`
+/// arm — verified with the `markdown` crate under gpui-base's parse
+/// options, and by instrumented captures showing the VIS2 seed painting
+/// through the inline route, never this one). Left inline, gpui-base's
+/// inline flow fits the object to the line width — the actual shrink in
+/// the VIS2 capture. `parse` therefore also promotes a sole-child `$$`
+/// paragraph to this display claim (`sole_display_math_tex`), matching
+/// oracle remark-math; true inline `$…$` and mixed paragraphs keep the
+/// inline route untouched. Verified by VIS re-capture: wide formula at
+/// natural glyph size with the tail beyond the column, scrollable (see
+/// batch MATHWIDE report).
 #[derive(Clone)]
 pub struct BlockMathPlugin {
     snapshot: Arc<MathThemeSnapshot>,
@@ -410,13 +539,18 @@ impl MarkdownPlugin for BlockMathPlugin {
     fn parse(
         &self,
         node: &markdown_ast::Node,
-        _cx: &MarkdownParseContext<'_>,
+        cx: &MarkdownParseContext<'_>,
     ) -> Option<MarkdownNode> {
-        let markdown_ast::Node::Math(math) = node else {
-            return None;
+        // Multi-line `$$` fences arrive as flow `Node::Math`; single-line
+        // `$$…$$` arrives as a sole-child paragraph (see
+        // `sole_display_math_tex`) and is promoted to the same display
+        // claim, restoring oracle remark-math parity for both shapes.
+        let tex: &str = match node {
+            markdown_ast::Node::Math(math) => &math.value,
+            other => sole_display_math_tex(other, |n| cx.node_source(n))?,
         };
-        let rendered = claim(&math.value, DisplayMode::Display, &self.caches)?;
-        let source = format!("$${}$$", math.value);
+        let rendered = claim(tex, DisplayMode::Display, &self.caches)?;
+        let source = format!("$${}$$", tex);
         Some(
             MarkdownNode::new(BLOCK_MATH_NAME, rendered)
                 .text(source.clone())
@@ -440,12 +574,69 @@ impl MarkdownPlugin for BlockMathPlugin {
             let image = raster_image(&self.caches, &rendered, font_size, self.snapshot.fg, dpr)?;
             Some((image, logical_w, logical_h))
         });
-        let container = div().id(ElementId::Name(element_id.into())).w_full();
+        let width_key = element_id.clone();
+        let mut container = div()
+            .id(ElementId::Name(element_id.into()))
+            .relative()
+            .w_full();
         match rastered {
-            Some((image, logical_w, logical_h)) => container
-                .overflow_x_scroll()
-                .child(img(image).w(px(logical_w)).h(px(logical_h)).flex_shrink_0())
-                .into_any_element(),
+            Some((image, logical_w, logical_h)) => {
+                let decision = block_math_width(logical_w, self.caches.block_width(&width_key));
+                if decision.scrolls {
+                    container = container.overflow_x_scroll();
+                }
+                // Measuring canvas over the container (stage.rs/home.rs
+                // idiom): absolute inset-0, paints nothing, records the
+                // container width into the shared slot and defers exactly
+                // one notify per change to `on_next_frame`, so the width
+                // decision above converges one frame after first paint
+                // and never loops. The plugin has no view Context, so the
+                // notify targets the current view's entity id.
+                let measure_key = width_key.clone();
+                let measure_caches = self.caches.clone();
+                let measure_el = div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .child(
+                        canvas(
+                            move |bounds, window, _cx| {
+                                if measure_caches
+                                    .record_block_width(&measure_key, f32::from(bounds.size.width))
+                                {
+                                    let view = window.current_view();
+                                    window.on_next_frame(move |_, cx| cx.notify(view));
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .w_full()
+                        .h_full(),
+                    );
+                container
+                    .child(
+                        // Natural-width wrapper (see type docs): definite +
+                        // minimum width and shrink-0 pin the content at
+                        // `content_w` inside the scroll viewport; a bare
+                        // img flex item was squeezed to the viewport.
+                        div()
+                            .w(px(decision.content_w))
+                            .min_w(px(decision.content_w))
+                            .h(px(logical_h))
+                            .flex_shrink_0()
+                            .child(
+                                img(image)
+                                    .w(px(decision.content_w))
+                                    .h(px(logical_h))
+                                    .flex_shrink_0()
+                                    .object_fit(ObjectFit::Fill),
+                            ),
+                    )
+                    .child(measure_el)
+                    .into_any_element()
+            }
             None => container
                 .child(node.as_text().to_string())
                 .into_any_element(),
@@ -458,9 +649,10 @@ mod tests {
     // Explicit imports only: `use super::*` would pull the `gpui_kit::*` glob
     // (incl. GPUI's `#[test]` macro) into scope and shadow the std test macro.
     use super::{
-        MathCaches, RasterCache, claim, dpr_bucket, logical_geometry, raster_key, recolored,
-        tex_hash,
+        block_math_width, claim, dpr_bucket, logical_geometry, raster_key, recolored,
+        sole_display_math_tex, tex_hash, BlockMathWidth, MathCaches, RasterCache,
     };
+    use gpui_kit::component::text::markdown_ast;
     use gpui_kit::{Hsla, Rgba};
     use lh_ui_math::{DisplayList, DisplayMode, MathCache, RenderOutcome, RenderedMath};
     use ratex_types::{Color, DisplayItem};
@@ -617,8 +809,136 @@ mod tests {
         let caches = MathCaches {
             math: MathCache::new(8),
             raster: RasterCache::new(8),
+            block_widths: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         assert!(claim("\\includegraphics{x.png}", DisplayMode::Inline, &caches).is_none());
         assert!(claim("x+1", DisplayMode::Inline, &caches).is_some());
+    }
+
+    #[test]
+    fn block_math_width_never_shrinks_below_natural() {
+        // parity: VIS2 capture 10 Dec 2026 (lh-vis2/shots/wide2-t14.png) —
+        // the ultra-wide block shrank to ~60% glyph height to fit the
+        // column; the fix lays content out at natural width and scrolls.
+        // Oracle: learnharness md-blocks.tsx:427 — `.katex-display` in an
+        // overflow-x:auto region at natural size.
+        // Wider than the column: natural width kept, scroll on.
+        assert_eq!(
+            block_math_width(2000.0, Some(1200.0)),
+            BlockMathWidth {
+                content_w: 2000.0,
+                scrolls: true
+            }
+        );
+        // Fits: natural width kept, no scroll needed.
+        assert_eq!(
+            block_math_width(300.0, Some(1200.0)),
+            BlockMathWidth {
+                content_w: 300.0,
+                scrolls: false
+            }
+        );
+        // Exact fit: no scroll.
+        assert!(!block_math_width(1200.0, Some(1200.0)).scrolls);
+        // Unmeasured first frame (measuring canvas has not painted):
+        // natural width, scroll assumed on — never shrink or clip.
+        assert_eq!(
+            block_math_width(2000.0, None),
+            BlockMathWidth {
+                content_w: 2000.0,
+                scrolls: true
+            }
+        );
+        // Invalid available widths are treated as unmeasured.
+        assert!(block_math_width(2000.0, Some(f32::NAN)).scrolls);
+        assert!(block_math_width(2000.0, Some(0.0)).scrolls);
+        assert!(block_math_width(2000.0, Some(-5.0)).scrolls);
+        // Invalid natural widths are guarded to zero (callers already
+        // reject these via `logical_geometry`; the decision stays total).
+        assert_eq!(block_math_width(f32::NAN, Some(100.0)).content_w, 0.0);
+        assert_eq!(block_math_width(0.0, Some(100.0)).content_w, 0.0);
+        assert_eq!(block_math_width(-1.0, Some(100.0)).content_w, 0.0);
+    }
+
+    #[test]
+    fn block_width_slot_records_changes_only() {
+        // parity: stage.rs `StageBounds::record` convergence idiom — the
+        // measuring canvas notifies exclusively on change, so a stable
+        // container width settles after one extra frame.
+        let caches = MathCaches {
+            math: MathCache::new(8),
+            raster: RasterCache::new(8),
+            block_widths: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        assert_eq!(caches.block_width("n1"), None);
+        assert!(caches.record_block_width("n1", 1200.0));
+        assert_eq!(caches.block_width("n1"), Some(1200.0));
+        // Same width again: no change, no notify storm.
+        assert!(!caches.record_block_width("n1", 1200.0));
+        // Resize: change recorded.
+        assert!(caches.record_block_width("n1", 900.0));
+        assert_eq!(caches.block_width("n1"), Some(900.0));
+        // Invalid reads never overwrite a good value.
+        assert!(!caches.record_block_width("n1", 0.0));
+        assert!(!caches.record_block_width("n1", f32::NAN));
+        assert_eq!(caches.block_width("n1"), Some(900.0));
+        // Keys are per-node.
+        assert_eq!(caches.block_width("n2"), None);
+        assert!(caches.record_block_width("n2", 900.0));
+    }
+
+    #[test]
+    fn sole_display_math_promotes_only_single_line_display_fences() {
+        // parity: markdown-rs (gpui-base parse options, verified 10 Dec
+        // 2026) parses single-line `$$…$$` as Paragraph > InlineMath and
+        // multi-line fences as flow Node::Math; remark-math treats both
+        // as display. Only the sole-child `$$`-sourced paragraph promotes.
+        fn inline_math(value: &str) -> markdown_ast::Node {
+            markdown_ast::Node::InlineMath(markdown_ast::InlineMath {
+                value: value.into(),
+                position: None,
+            })
+        }
+        fn paragraph(children: Vec<markdown_ast::Node>) -> markdown_ast::Node {
+            markdown_ast::Node::Paragraph(markdown_ast::Paragraph {
+                children,
+                position: None,
+            })
+        }
+        let display = paragraph(vec![inline_math("x^2")]);
+        assert_eq!(
+            sole_display_math_tex(&display, |_| Some("$$x^2$$")),
+            Some("x^2")
+        );
+        // True inline math ($…$) stays inline.
+        let inline = paragraph(vec![inline_math("x^2")]);
+        assert_eq!(sole_display_math_tex(&inline, |_| Some("$x^2$")), None);
+        // No source slice (positionless node): no promotion.
+        assert_eq!(sole_display_math_tex(&display, |_| None), None);
+        // Mixed paragraph (math + prose): no promotion.
+        let mixed = paragraph(vec![
+            inline_math("x^2"),
+            markdown_ast::Node::Text(markdown_ast::Text {
+                value: " and more".into(),
+                position: None,
+            }),
+        ]);
+        assert_eq!(sole_display_math_tex(&mixed, |_| Some("$$x^2$$")), None);
+        // Sole non-math child, empty paragraph, and non-paragraph roots.
+        let text_only = paragraph(vec![markdown_ast::Node::Text(markdown_ast::Text {
+            value: "$$x^2$$".into(),
+            position: None,
+        })]);
+        assert_eq!(sole_display_math_tex(&text_only, |_| Some("$$x^2$$")), None);
+        assert_eq!(
+            sole_display_math_tex(&paragraph(vec![]), |_| Some("$$x^2$$")),
+            None
+        );
+        let flow = markdown_ast::Node::Math(markdown_ast::Math {
+            value: "x^2".into(),
+            meta: None,
+            position: None,
+        });
+        assert_eq!(sole_display_math_tex(&flow, |_| Some("$$x^2$$")), None);
     }
 }

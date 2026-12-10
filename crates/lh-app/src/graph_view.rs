@@ -38,12 +38,16 @@
 //!   [`LABEL_MAX_CHARS`]; the oracle never truncates — it word-wraps at
 //!   170 world units (`graph-canvas.ts:297,1312-1322`). Wrapping needs the
 //!   camera scale and is phase 2.
-//! - Nodes missing from the `positions` ledger get a deterministic
-//!   golden-angle ring fallback around the stored centroid (see
-//!   [`FALLBACK_RING_RADIUS`]). The oracle seeds missing nodes on a ring
-//!   and falls back to a synchronous `incrementalLayout` when the ledger
-//!   is absent (spec 06 §2.5); the real layout pass is phase 2, and this
-//!   projection never invents a store.
+//! - Initial positions follow the two oracle laws
+//!   (`graph-view.tsx:1300-1320`): with a (partial) ledger, missing
+//!   nodes are seeded on the render-time straggler ring
+//!   (`seedMissingNodePositions`, `graph-view.tsx:185-219` →
+//!   `lh_core::graph_initial_layout::seed_missing_node_positions`);
+//!   with an absent/empty ledger the view runs ONE synchronous
+//!   bootstrap settle (`incrementalLayout(nodes, edges, new Map())`
+//!   with no options → `lh_core::layout::incremental_layout` with empty
+//!   `previous` and no clusters). Seeded/bootstrapped nodes carry
+//!   `has_stored_position = false`; stored points are never moved.
 //! - Cluster hulls/labels are carried in the projection
 //!   ([`GraphClusterView`]) but not painted yet; `graph_view` ships only
 //!   member lists (hull geometry is a renderer concern,
@@ -72,6 +76,10 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, v_flex};
 use gpui_kit::*;
 use serde_json::Value;
+
+use lh_core::graph::{GraphEdge as CoreGraphEdge, Position as CorePosition};
+use lh_core::graph_initial_layout::seed_missing_node_positions;
+use lh_core::layout::incremental_layout;
 
 use crate::theme::LhTheme;
 
@@ -107,14 +115,6 @@ pub const EDGE_WIDTH_PX: f32 = 1.2;
 pub const ARROWHEAD_LENGTH_PX: f32 = 7.0;
 /// See [`ARROWHEAD_LENGTH_PX`].
 pub const ARROWHEAD_WIDTH_PX: f32 = 5.0;
-/// Radius (world units) of the deterministic ring fallback for nodes
-/// with no stored position; the i-th missing node sits at
-/// `FALLBACK_RING_RADIUS + 24·√i` from the stored centroid (or the
-/// origin) at golden-angle multiples.
-pub const FALLBACK_RING_RADIUS: f64 = 120.0;
-/// Golden angle (radians) spacing the ring fallback.
-const GOLDEN_ANGLE: f64 = 2.399_963_229_728_653;
-
 /// Oracle empty-state copy. parity:
 /// `learnharness/components/graph-view.tsx:1521-1524`.
 pub const EMPTY_GRAPH_TITLE: &str = "Knowledge graph";
@@ -136,10 +136,12 @@ pub struct GraphNodeView {
     /// Provenance source ids (`chatId`s), first-seen order, deduped —
     /// the detail card's "Sessions" list input (phase 2).
     pub session_ids: Vec<String>,
-    /// World position: the stored ledger point when present and finite,
-    /// else the deterministic ring fallback (module docs).
+    /// World position: the stored ledger point when present and finite;
+    /// else the oracle seed/bootstrap position for the ledger shape
+    /// (module docs).
     pub position: (f64, f64),
-    /// Whether `position` came from the `positions` ledger.
+    /// Whether `position` came from the `positions` ledger (false for
+    /// straggler-seeded and bootstrap-settled points).
     pub has_stored_position: bool,
     /// Implication (junction) node: pure geometry, no disc/label/pick.
     /// parity: `isImpNodeId` (`graph-canvas.ts:105`) plus the derived
@@ -265,9 +267,11 @@ impl GraphScene {
 /// `id` are skipped; duplicate ids keep the first occurrence. Edges
 /// with a missing/blank endpoint or an endpoint naming no projected
 /// node are dropped (the oracle drops chains with a missing member the
-/// same way, `derive_view`). Invalid position entries (non-object,
-/// non-numeric or non-finite `x`/`y`) count as missing and take the
-/// ring fallback. Extra payload keys are ignored.
+/// same way, `derive_view`). Initial positions follow the two oracle
+/// laws (module docs): invalid position entries (non-object,
+/// non-numeric or non-finite `x`/`y`) count as missing, and ledger
+/// entries naming no projected node are filtered out before either law
+/// runs. Extra payload keys are ignored.
 pub fn project_graph_view(payload: &Value) -> GraphScene {
     let Some(root) = payload.as_object() else {
         return GraphScene::default();
@@ -302,10 +306,9 @@ pub fn project_graph_view(payload: &Value) -> GraphScene {
 
     let mut nodes: Vec<GraphNodeView> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    // Ring-fallback bookkeeping: centroid of stored positions first.
-    let mut stored_sum = (0.0_f64, 0.0_f64);
-    let mut stored_count = 0usize;
-    let mut missing: Vec<usize> = Vec::new();
+    // Positions are filled by the oracle initial-layout pass after
+    // edges are parsed (module docs); nodes start at origin placeholders
+    // with `has_stored_position = false`.
     for value in node_values {
         let Some(node) = value.as_object() else {
             continue;
@@ -342,45 +345,15 @@ pub fn project_graph_view(payload: &Value) -> GraphScene {
             }
         }
         let is_implication = id.starts_with("arg_") || name == "⟹";
-        let (position, has_stored_position) = match positions.get(id) {
-            Some(&point) => {
-                stored_sum.0 += point.0;
-                stored_sum.1 += point.1;
-                stored_count += 1;
-                (point, true)
-            }
-            None => ((0.0, 0.0), false),
-        };
-        if !has_stored_position {
-            missing.push(nodes.len());
-        }
         nodes.push(GraphNodeView {
             id: id.to_string(),
             label,
             statement,
             session_ids,
-            position,
-            has_stored_position,
+            position: (0.0, 0.0),
+            has_stored_position: false,
             is_implication,
         });
-    }
-
-    // Deterministic ring fallback for unpositioned nodes (module docs).
-    let centroid = if stored_count > 0 {
-        (
-            stored_sum.0 / stored_count as f64,
-            stored_sum.1 / stored_count as f64,
-        )
-    } else {
-        (0.0, 0.0)
-    };
-    for (i, &node_idx) in missing.iter().enumerate() {
-        let angle = i as f64 * GOLDEN_ANGLE;
-        let radius = FALLBACK_RING_RADIUS + 24.0 * (i as f64).sqrt();
-        nodes[node_idx].position = (
-            centroid.0 + radius * angle.cos(),
-            centroid.1 + radius * angle.sin(),
-        );
     }
 
     let index: HashMap<&str, bool> = nodes
@@ -447,6 +420,65 @@ pub fn project_graph_view(payload: &Value) -> GraphScene {
                     .map(str::to_string),
                 members,
             });
+        }
+    }
+
+    // Initial positions: the two oracle laws (graph-view.tsx:1300-1320,
+    // module docs). The seed law sees a ledger map filtered to the
+    // projected nodes — the oracle builds it from `snapshot.nodes`
+    // only (:1301-1305) — so ghost entries neither count as stored nor
+    // widen the ring's bounding box, and a ledger naming none of the
+    // nodes falls through to the bootstrap settle exactly as the
+    // oracle's `positions.size > 0` check does (:1306).
+    if !nodes.is_empty() {
+        let node_ids: Vec<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        let mut ledger: HashMap<String, CorePosition> = node_ids
+            .iter()
+            .filter_map(|id| {
+                positions
+                    .get(id)
+                    .map(|&(x, y)| (id.clone(), CorePosition { x, y }))
+            })
+            .collect();
+        if !ledger.is_empty() {
+            // Partial/full ledger: render-time straggler ring
+            // (graph-view.tsx:185-219). Stored points are never
+            // overwritten; the returned seeded ids drive
+            // `has_stored_position`.
+            let seeded = seed_missing_node_positions(&node_ids, &mut ledger);
+            let seeded_ids: HashSet<&str> = seeded.iter().map(String::as_str).collect();
+            for node in &mut nodes {
+                if let Some(point) = ledger.get(&node.id) {
+                    node.position = (point.x, point.y);
+                    node.has_stored_position = !seeded_ids.contains(node.id.as_str());
+                }
+            }
+        } else {
+            // Absent/empty ledger: one synchronous bootstrap settle
+            // with an empty previous and no options (the oracle call
+            // at graph-view.tsx:1320 passes no clusters/depth/etc.).
+            // Projected edges already have dangling endpoints dropped,
+            // so the settle's `NodeNotFound` error is unreachable; on
+            // Err the origin placeholders stand — this projection
+            // never fails.
+            let layout_edges: Vec<CoreGraphEdge> = edges
+                .iter()
+                .map(|e| CoreGraphEdge {
+                    from: e.from.clone(),
+                    to: e.to.clone(),
+                })
+                .collect();
+            if let Ok(settled) =
+                incremental_layout(&node_ids, &layout_edges, &HashMap::new(), &[])
+            {
+                let settled: HashMap<String, CorePosition> = settled.into_iter().collect();
+                for node in &mut nodes {
+                    if let Some(point) = settled.get(&node.id) {
+                        node.position = (point.x, point.y);
+                        node.has_stored_position = false;
+                    }
+                }
+            }
         }
     }
 
@@ -1153,8 +1185,8 @@ mod tests {
 
         let imp = scene.node("arg_ccc").expect("imp");
         assert!(imp.is_implication);
-        // No stored position for the imp node in this fixture: ring
-        // fallback must still place it (finite, off-centroid).
+        // No stored position for the imp node in this fixture: the
+        // straggler ring must still place it (finite, off-centre).
         assert!(!imp.has_stored_position);
         assert!(imp.position.0.is_finite() && imp.position.1.is_finite());
         assert_ne!(imp.position, (50.0, -5.0)); // centroid of the 2 stored
@@ -1293,34 +1325,133 @@ mod tests {
     }
 
     #[test]
-    fn projection_position_defaults_are_deterministic_and_finite() {
-        // No positions key at all: every node takes the ring fallback
-        // around the origin; same input → identical output.
+    fn projection_empty_ledger_bootstraps_via_incremental_layout() {
+        // parity: graph-view.tsx:1316-1320 — an absent ledger runs ONE
+        // synchronous `incrementalLayout(nodes, edges, new Map())` with
+        // no options; Rust: `lh_core::layout::incremental_layout` with
+        // empty `previous` and no clusters. Same input → identical
+        // output (seeded, deterministic).
         let payload = j(r#"{
             "nodes": [
                 {"id": "n_a", "name": "A"},
                 {"id": "n_b", "name": "B"},
                 {"id": "n_c", "name": "C"}
+            ],
+            "edges": [
+                {"from": "n_a", "to": "n_b"},
+                {"from": "n_b", "to": "n_c"}
             ]
         }"#);
         let scene = project_graph_view(&payload);
         let again = project_graph_view(&payload);
         assert_eq!(scene, again);
-        let points: Vec<(f64, f64)> = scene.nodes.iter().map(|n| n.position).collect();
+
+        let expected = lh_core::layout::incremental_layout(
+            &["n_a".to_string(), "n_b".to_string(), "n_c".to_string()],
+            &[
+                lh_core::graph::GraphEdge {
+                    from: "n_a".to_string(),
+                    to: "n_b".to_string(),
+                },
+                lh_core::graph::GraphEdge {
+                    from: "n_b".to_string(),
+                    to: "n_c".to_string(),
+                },
+            ],
+            &std::collections::HashMap::new(),
+            &[],
+        )
+        .expect("bootstrap settles");
+        let expected: std::collections::HashMap<String, lh_core::graph::Position> =
+            expected.into_iter().collect();
         for node in &scene.nodes {
-            assert!(!node.has_stored_position);
+            assert!(!node.has_stored_position, "{}", node.id);
             assert!(node.position.0.is_finite() && node.position.1.is_finite());
+            let p = expected[&node.id];
+            assert_eq!(node.position, (p.x, p.y), "{}", node.id);
         }
-        // Ring points are pairwise distinct and none sits at the center.
-        let mut dedup = points.clone();
-        dedup.sort_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap()
-                .then(a.1.partial_cmp(&b.1).unwrap())
-        });
-        dedup.dedup();
-        assert_eq!(dedup.len(), 3);
-        assert!(points.iter().all(|p| *p != (0.0, 0.0)));
+
+        // A ledger naming only ghost ids filters to empty at the
+        // oracle's node join (graph-view.tsx:1301-1306) and therefore
+        // bootstraps identically.
+        let ghost = j(r#"{
+            "nodes": [
+                {"id": "n_a", "name": "A"},
+                {"id": "n_b", "name": "B"},
+                {"id": "n_c", "name": "C"}
+            ],
+            "edges": [
+                {"from": "n_a", "to": "n_b"},
+                {"from": "n_b", "to": "n_c"}
+            ],
+            "positions": {"n_ghost": {"x": 5.0, "y": 5.0}}
+        }"#);
+        assert_eq!(project_graph_view(&ghost), scene);
+    }
+
+    #[test]
+    fn projection_straggler_ring_matches_pinned_oracle_spots() {
+        // parity: graph-view.tsx:185-219 (`seedMissingNodePositions`)
+        // + graph-rename-labels.test.ts:67-120; pinned values are the
+        // lh-core `graph_initial_layout` test expectations for the
+        // same TS scenario (n1/n2 stored, n_new/n_newer stragglers).
+        let payload = j(r#"{
+            "nodes": [
+                {"id": "n1", "name": "One"},
+                {"id": "n2", "name": "Two"},
+                {"id": "n_new", "name": "New"},
+                {"id": "n_newer", "name": "Newer"}
+            ],
+            "positions": {
+                "n1": {"x": -100.0, "y": 0.0},
+                "n2": {"x": 100.0, "y": 40.0},
+                "n_ghost": {"x": 10000.0, "y": 10000.0}
+            }
+        }"#);
+        let scene = project_graph_view(&payload);
+
+        // Stored points untouched (and the ghost entry must not widen
+        // the ring bbox — the oracle filters the ledger by node id
+        // first, graph-view.tsx:1301-1305).
+        let n1 = scene.node("n1").unwrap();
+        assert!(n1.has_stored_position);
+        assert_eq!(n1.position, (-100.0, 0.0));
+        let n2 = scene.node("n2").unwrap();
+        assert!(n2.has_stored_position);
+        assert_eq!(n2.position, (100.0, 40.0));
+
+        // Pinned ring spots: bbox centre (0, 20), radius 160.
+        let close = |actual: (f64, f64), expected: (f64, f64), id: &str| {
+            assert!(
+                (actual.0 - expected.0).abs() < 1e-9,
+                "{id}.x got {} want {}",
+                actual.0,
+                expected.0
+            );
+            assert!(
+                (actual.1 - expected.1).abs() < 1e-9,
+                "{id}.y got {} want {}",
+                actual.1,
+                expected.1
+            );
+        };
+        let new = scene.node("n_new").unwrap();
+        assert!(!new.has_stored_position);
+        close(new.position, (88.99875726933732, 152.96323252882195), "n_new");
+        let newer = scene.node("n_newer").unwrap();
+        assert!(!newer.has_stored_position);
+        close(
+            newer.position,
+            (-142.87703336666402, 92.01495217203977),
+            "n_newer",
+        );
+    }
+
+    #[test]
+    fn projection_invalid_position_entries_seed_like_missing() {
+        use std::collections::HashMap;
+
+        use lh_core::graph::Position;
 
         // Invalid stored entries count as missing; valid ones are kept
         // verbatim. Golden fixture shape (`positions.json` at
@@ -1345,11 +1476,33 @@ mod tests {
         let good = scene.node("n_good").unwrap();
         assert!(good.has_stored_position);
         assert_eq!(good.position, (-452.69105982104526, -589.3541178844017));
+
+        // Expected ring from the lh-core law over the single filtered
+        // stored point (ghost excluded), same inputs ⇒ exact equality.
+        let ids: Vec<String> = ["n_good", "n_str", "n_half", "n_arr"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut expected_map: HashMap<String, Position> = [(
+            "n_good".to_string(),
+            Position {
+                x: -452.69105982104526,
+                y: -589.3541178844017,
+            },
+        )]
+        .into_iter()
+        .collect();
+        let seeded =
+            lh_core::graph_initial_layout::seed_missing_node_positions(&ids, &mut expected_map);
+        assert_eq!(seeded, ["n_str", "n_half", "n_arr"]);
+
         for id in ["n_str", "n_half", "n_arr"] {
             let node = scene.node(id).unwrap();
-            assert!(!node.has_stored_position, "{id} must fall back");
+            assert!(!node.has_stored_position, "{id} must seed");
             assert!(node.position.0.is_finite() && node.position.1.is_finite());
             assert_ne!(node.position, good.position);
+            let p = expected_map[id];
+            assert_eq!(node.position, (p.x, p.y), "{id} on the seeded ring");
         }
     }
 

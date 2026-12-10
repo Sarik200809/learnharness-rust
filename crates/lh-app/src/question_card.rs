@@ -130,20 +130,17 @@ impl QuestionDraft {
                 _ => {}
             },
         ));
-        // C5R: Enter in the reading field opens the waiting check
+        // C5R/DICTREAD: Enter in the reading field opens the waiting check
         // (`onOpen`, chat.tsx:2958-2966). The oracle finishes live
         // dictation FIRST (the flush lands in this field, its live
-        // claim); dictation claiming for this field is the dictation
-        // wave's — no destination wired here.
+        // claim); `request_reveal_after_dictation` gates on a
+        // reading-targeted run and reveals immediately when idle.
         subscriptions.push(cx.subscribe_in(
             &reading_input,
             window,
             |this, _, event: &InputEvent, _window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => {
-                    if let Some(d) = this.question_draft.as_mut() {
-                        d.reveal(cx);
-                    }
-                    cx.notify();
+                    this.request_reveal_after_dictation(cx);
                 }
                 InputEvent::Change => cx.notify(),
                 _ => {}
@@ -958,8 +955,9 @@ pub fn render_answered_question(
 /// above-shell mount is a recorded deviation candidate. Its value
 /// lives in the draft, so it survives the reveal toggle untouched.
 /// Dictation claim while reveal-pending (`claim={revealPending}`,
-/// chat.tsx:2967) is NOT wired — dictation.rs is this wave's
-/// dictation-owned file (deviation candidate).
+/// chat.tsx:2967) is wired DICTREAD-side: the executor captures the
+/// reading destination at toggle time (`destination_for_reveal_pending`)
+/// and settles join-appends into this field (dictation.rs).
 fn render_reading_thinking_field(draft: &QuestionDraft, lh: &LhTheme) -> impl IntoElement {
     v_flex()
         .mx_2()
@@ -999,7 +997,7 @@ fn render_reading_thinking_field(draft: &QuestionDraft, lh: &LhTheme) -> impl In
 /// (`QuestionDockBar` reveal variant, question-dock.tsx:338-359):
 /// play disc, "Check your understanding", one-line question preview,
 /// "Open" + chevron. Click expands+reveals (oracle finishes dictation
-/// first — dictation-owned, see reading field note). The oracle
+/// first, DICTREAD gate — question-dock.tsx:274-276). The oracle
 /// preview is a measured one-liner (`question-preview.tsx`); here it
 /// is whitespace-flattened text with ellipsis (deviation candidate).
 fn render_reveal_invitation(
@@ -1021,10 +1019,9 @@ fn render_reveal_invitation(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg.opacity(0.4)))
         .on_click(cx.listener(|this, _, _, cx| {
-            if let Some(d) = this.question_draft.as_mut() {
-                d.reveal(cx);
-            }
-            cx.notify();
+            // DICTREAD: finish a reading-targeted dictation run first,
+            // then reveal (question-dock.tsx:274-276); idle reveals now.
+            this.request_reveal_after_dictation(cx);
         }))
         .child(
             div()

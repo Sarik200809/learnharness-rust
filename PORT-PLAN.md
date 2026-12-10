@@ -482,6 +482,22 @@ plain-`*` vs `Math.imul` trap); spec 04 §2.19 updated in-change. Next queue:
 wide-math fix (math_plugin.rs), D110 reading-field dictation destination,
 graph_view placeholder → `seed_missing_node_positions` consumption.
 
+**Wave 4 (10 Dec 2026):** wide-math natural-width fix (owns math_plugin.rs;
+VIS re-capture with lh-vis2 seed required), D110 reading-field dictation
+destination (owns dictation.rs + question_card.rs claim sites), graph
+placeholder consumption (owns graph_view.rs only; empty-ledger bootstrap
+via incremental_layout if pure-callable, else reported). Agents: MATHWIDE
+`ses_da08de553ffebXihE0NmCvd6Ww`, DICTREAD `ses_da08de544ffeZDq1RhZtEPmUPK`,
+G-LAYOUT1 `ses_da08de51dffexnbJKaXOlPqd60`.
+Status (10 Dec 2026): all landed. MATHWIDE (routing fix: sole-child `$$`
+paragraph promotion + natural-width scroll wrapper; VIS PASS, D122
+discharged). DICTREAD (QuestionReading destination + finish-then-reveal
+gate; D110 discharged; post-reveal dock claim = new D123). G-LAYOUT1
+(graph_view placeholder replaced by both oracle laws incl. empty-ledger
+incremental_layout bootstrap; no residue). lh-app 100 tests green.
+Next queue: D123 question thinking/answer dictation destinations, graph
+detail card (phase 3), STT4 Parakeet spike (read-only).
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,

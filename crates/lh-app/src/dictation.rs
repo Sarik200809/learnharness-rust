@@ -809,10 +809,61 @@ pub struct BatchJob {
     pub pcm: Vec<u8>,
 }
 
+/// Where a settled transcript lands, captured at dictation start (oracle:
+/// the destination captured at start receives the append, never a later
+/// claim — `components/dictation.tsx:249-250`). DICTREAD adds the
+/// reading-thinking destination; the composer's machine id stays `"main"`
+/// so the existing composer law (including `finishFor("main")` tests) is
+/// untouched.
+/// parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictationDestination {
+    /// The bottom composer (machine id `"main"`).
+    Composer,
+    /// The reading-thinking field of a reveal-pending teach check.
+    QuestionReading,
+}
+
+impl DictationDestination {
+    /// The [`RecorderMachine`] destination id captured at start.
+    pub fn id(&self) -> &'static str {
+        match self {
+            DictationDestination::Composer => "main",
+            DictationDestination::QuestionReading => "question-reading",
+        }
+    }
+
+    /// Map a machine destination id back to the typed destination.
+    /// Unknown/absent ids keep the composer default (today's only other
+    /// destination).
+    fn from_machine_id(id: Option<&str>) -> Self {
+        match id {
+            Some("question-reading") => DictationDestination::QuestionReading,
+            _ => DictationDestination::Composer,
+        }
+    }
+}
+
+/// Destination selection at toggle time (DICTREAD): while a teach check
+/// waits unrevealed, the reading-thinking field owns dictated speech
+/// (`claim={revealPending}`, chat.tsx:2967); once revealed the dock
+/// reclaims in the oracle (`dictationClaim={!revealPending}`, :3004) —
+/// in Rust the dock's own dictation claim is a separate owed wave, so
+/// the post-reveal fallback here is today's composer destination.
+/// parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
+pub fn destination_for_reveal_pending(reveal_pending: bool) -> DictationDestination {
+    if reveal_pending {
+        DictationDestination::QuestionReading
+    } else {
+        DictationDestination::Composer
+    }
+}
+
 /// Executor for [`RecorderMachine`] effects over the batch (non-Deepgram)
-/// and streaming (Deepgram, STT3b) paths. Single destination (the
-/// composer, machine id `"main"`); question/side destinations arrive with
-/// their features. The machine owns transition law; this struct owns the
+/// and streaming (Deepgram, STT3b) paths. The destination is captured at
+/// start (composer, machine id `"main"`, or the reading-thinking field,
+/// DICTREAD); question thinking/answer destinations arrive with their
+/// features. The machine owns transition law; this struct owns the
 /// capture, the active sink (batch PCM or streaming channel), and the
 /// recording-time snapshot.
 pub struct DictationExecutor {
@@ -831,6 +882,13 @@ pub struct DictationExecutor {
     /// settle fails (draft retained, explicit resend — continuations
     /// law), and on cancel/navigation.
     pending_submit_gen: Option<u64>,
+    /// A reveal (reading-field Enter / collapsed-bar open, DICTREAD) is
+    /// waiting for this run — which targets the reading field — to
+    /// settle, so the spoken flush lands in the field before the check
+    /// opens (oracle `finishDictation().then(expandAndReveal)`,
+    /// chat.tsx:2961). Cleared on failed settle (oracle's reject arm
+    /// does not reveal), on cancel, and when the reveal is taken.
+    pending_reveal: bool,
     /// STT3c meter ring (48 cells, 60 ms ticks, reset on activate).
     meter: MeterRing,
     /// The 60 ms meter tick task while a run is active (STT3c).
@@ -908,6 +966,7 @@ impl DictationExecutor {
             setup_error: false,
             in_flight: false,
             pending_submit_gen: None,
+            pending_reveal: false,
             meter: MeterRing::new(),
             meter_task: None,
             meter_running: false,
@@ -916,6 +975,12 @@ impl DictationExecutor {
 
     pub fn phase(&self) -> RecorderPhase {
         self.machine.phase
+    }
+
+    /// The destination captured at the current/last start (DICTREAD).
+    /// Before any start this is the composer default.
+    pub fn destination(&self) -> DictationDestination {
+        DictationDestination::from_machine_id(self.machine.destination.as_deref())
     }
 
     pub fn error(&self) -> Option<&str> {
@@ -953,12 +1018,26 @@ impl DictationExecutor {
     /// (`tests/dictation-flow.test.tsx:258`). Keyed Deepgram refuses
     /// here for lack of a streaming opener ([`ERR_DEEPGRAM_NOT_YET`]);
     /// the production toggle uses [`Self::start_streaming`] for it.
+    #[allow(dead_code)] // composer-default entry; production toggle uses start_with_destination
     pub fn start(
         &mut self,
         snapshot: RecordingSnapshot,
         capture: Box<dyn AudioCapture>,
     ) -> Result<u64, DictationRefusal> {
-        self.start_inner(snapshot, capture, None)
+        self.start_inner(snapshot, capture, None, DictationDestination::Composer)
+    }
+
+    /// Batch entry with an explicit destination captured at start
+    /// (DICTREAD: the reading-thinking field while a teach check waits
+    /// unrevealed). parity: learnharness/components/chat.tsx:2951-2972 —
+    /// spec 06 §2.10
+    pub fn start_with_destination(
+        &mut self,
+        snapshot: RecordingSnapshot,
+        capture: Box<dyn AudioCapture>,
+        destination: DictationDestination,
+    ) -> Result<u64, DictationRefusal> {
+        self.start_inner(snapshot, capture, None, destination)
     }
 
     /// Streaming entry (Deepgram engine, STT3b): open the backend
@@ -973,13 +1052,32 @@ impl DictationExecutor {
     /// toggle, stop, and finish paths treat exactly like `Recording`,
     /// and the oracle `DictationBar` likewise has no connecting label
     /// (active = Stop pill, `dictation.tsx:365-369`).
+    #[allow(dead_code)] // composer-default entry; production toggle uses start_streaming_with_destination
     pub fn start_streaming(
         &mut self,
         snapshot: RecordingSnapshot,
         capture: Box<dyn AudioCapture>,
         opener: &mut dyn StreamingOpener,
     ) -> Result<u64, DictationRefusal> {
-        self.start_inner(snapshot, capture, Some(opener))
+        self.start_inner(
+            snapshot,
+            capture,
+            Some(opener),
+            DictationDestination::Composer,
+        )
+    }
+
+    /// Streaming entry with an explicit destination captured at start
+    /// (DICTREAD). parity: learnharness/components/chat.tsx:2951-2972 —
+    /// spec 06 §2.10
+    pub fn start_streaming_with_destination(
+        &mut self,
+        snapshot: RecordingSnapshot,
+        capture: Box<dyn AudioCapture>,
+        opener: &mut dyn StreamingOpener,
+        destination: DictationDestination,
+    ) -> Result<u64, DictationRefusal> {
+        self.start_inner(snapshot, capture, Some(opener), destination)
     }
 
     fn start_inner(
@@ -987,6 +1085,7 @@ impl DictationExecutor {
         snapshot: RecordingSnapshot,
         mut capture: Box<dyn AudioCapture>,
         opener: Option<&mut dyn StreamingOpener>,
+        destination: DictationDestination,
     ) -> Result<u64, DictationRefusal> {
         if self.machine.phase != RecorderPhase::Idle {
             return Ok(self.machine.generation);
@@ -1005,7 +1104,7 @@ impl DictationExecutor {
             self.setup_error = true;
             return Err(refusal);
         };
-        let (gen, _effects) = match self.machine.start("main", engine) {
+        let (gen, _effects) = match self.machine.start(destination.id(), engine) {
             Ok(pair) => pair,
             Err(ActiveElsewhere) => {
                 let refusal = DictationRefusal {
@@ -1188,21 +1287,30 @@ impl DictationExecutor {
         self.in_flight = false;
         self.setup_error = false;
         self.pending_submit_gen = None;
+        self.pending_reveal = false;
     }
 
     /// Finish-before-submit gate (oracle `finishFor("main")`,
     /// `dictation.tsx:315-316`): a composer submit while this run is
     /// active must wait for its settle — the transcript lands in the
     /// field first, then the submit proceeds reading the updated value.
-    /// Idle (nothing to wait for; wrong-destination finishes resolve at
-    /// once in the oracle, and the composer is this executor's only
-    /// destination) → `Proceed`. Active → stop now (dispatching the
-    /// batch job when one is produced) and `Wait`; the caller must not
-    /// submit until [`Self::take_pending_submit`] fires after settle.
-    /// An empty batch recording settles synchronously inside `stop`,
-    /// so it resolves `Proceed` immediately.
+    /// Idle → `Proceed`. A run targeting another destination (DICTREAD:
+    /// the reading field) is a wrong-destination finish for the composer
+    /// and resolves at once without stopping it (oracle `finishFor`
+    /// wrong-destination law, `dictation.tsx:315`). Active composer run
+    /// → stop now (dispatching the batch job when one is produced) and
+    /// `Wait`; the caller must not submit until
+    /// [`Self::take_pending_submit`] fires after settle. An empty batch
+    /// recording settles synchronously inside `stop`, so it resolves
+    /// `Proceed` immediately.
     /// parity: learnharness/tests/dictation-continuations.test.tsx:98-119 — spec 06 §2.10
     pub fn begin_finish_for_submit(&mut self) -> SubmitGate {
+        if self.machine.phase != RecorderPhase::Idle
+            && self.destination() != DictationDestination::Composer
+        {
+            self.pending_submit_gen = None;
+            return SubmitGate::Proceed;
+        }
         match self.machine.phase {
             RecorderPhase::Idle => {
                 self.pending_submit_gen = None;
@@ -1237,6 +1345,65 @@ impl DictationExecutor {
         self.pending_submit_gen.take().is_some()
     }
 
+    /// Finish-before-reveal gate (DICTREAD; oracle reading-field `onOpen`,
+    /// chat.tsx:2961: `finishDictation().then(expandAndReveal)`): opening
+    /// a reveal-pending teach check while a run targeting the reading
+    /// field is active must wait for its settle — the spoken flush lands
+    /// in the reading field first, then the reveal proceeds. Idle → the
+    /// caller reveals immediately (`RevealGate::Proceed`, today's
+    /// behavior). A run targeting another destination resolves at once
+    /// without stopping it (wrong-destination finish law). Active
+    /// reading run → stop now (dispatching the batch job when one is
+    /// produced) and `Wait`; the caller must not reveal until
+    /// [`Self::take_pending_reveal`] fires after settle. An empty batch
+    /// recording settles synchronously inside `stop`, so it resolves
+    /// `Proceed` immediately.
+    /// parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
+    pub fn begin_finish_for_reveal(&mut self) -> RevealGate {
+        match self.machine.phase {
+            RecorderPhase::Idle => {
+                self.pending_reveal = false;
+                RevealGate::Proceed
+            }
+            RecorderPhase::Connecting | RecorderPhase::Recording | RecorderPhase::Stopping => {
+                if self.destination() != DictationDestination::QuestionReading {
+                    self.pending_reveal = false;
+                    return RevealGate::Proceed;
+                }
+                match self.machine.phase {
+                    RecorderPhase::Stopping => {
+                        self.pending_reveal = true;
+                        RevealGate::Wait(None)
+                    }
+                    _ => {
+                        self.pending_reveal = true;
+                        let job = self.stop();
+                        if self.machine.phase == RecorderPhase::Idle {
+                            self.pending_reveal = false;
+                            RevealGate::Proceed
+                        } else {
+                            RevealGate::Wait(job)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// After a settle has been folded in (and any transcript appended):
+    /// has a gated reveal cleared to run? Fires once, only on a
+    /// successful settle back to idle. A failed settle clears the gate
+    /// (the oracle's finish reject arm does not reveal,
+    /// chat.tsx:2961 `() => {}`).
+    pub fn take_pending_reveal(&mut self) -> bool {
+        if self.machine.phase != RecorderPhase::Idle || self.machine.error.is_some() {
+            return false;
+        }
+        let pending = self.pending_reveal;
+        self.pending_reveal = false;
+        pending
+    }
+
     /// A settle landed: fold through the machine (stale generations are
     /// ignored completely) and hand the effects to the caller. This is
     /// the one settle shape both engines share; the batch/stream
@@ -1267,6 +1434,9 @@ impl DictationExecutor {
                     if self.pending_submit_gen == Some(gen) {
                         self.pending_submit_gen = None;
                     }
+                    // Likewise a gated reveal (DICTREAD): the oracle's
+                    // finish reject arm does not reveal (chat.tsx:2961).
+                    self.pending_reveal = false;
                 }
                 self.machine
                     .on_session_error(gen, &failure.transcript, &failure.message)
@@ -1300,6 +1470,16 @@ impl DictationExecutor {
     ) -> Vec<RecorderEffect> {
         self.on_dictation_settled(gen, result.map_err(DictationSettleFailure::from_transport))
     }
+}
+
+/// Outcome of [`DictationExecutor::begin_finish_for_reveal`] (DICTREAD).
+#[derive(Debug, PartialEq)]
+pub enum RevealGate {
+    /// Nothing to wait for: reveal now.
+    Proceed,
+    /// Reveal is gated on the reading-field run's settle. `Some(job)`
+    /// (batch only) must be dispatched by the caller before returning.
+    Wait(Option<BatchJob>),
 }
 
 /// Outcome of [`DictationExecutor::begin_finish_for_submit`].
@@ -1492,15 +1672,29 @@ impl LearnHarnessApp {
                     cx.notify();
                     return;
                 };
+                // DICTREAD: capture the destination at start — while a
+                // teach check waits unrevealed the reading-thinking
+                // field owns dictated speech (chat.tsx:2967 claim).
+                let destination = destination_for_reveal_pending(
+                    self.question_draft
+                        .as_ref()
+                        .map(|d| d.reveal_pending())
+                        .unwrap_or(false),
+                );
                 let started = if snapshot.engine == Some(DictationEngine::Deepgram) {
                     let mut opener = BridgeStreamingOpener::new(self.bridge.clone());
-                    self.dictation.start_streaming(
+                    self.dictation.start_streaming_with_destination(
                         snapshot,
                         Box::new(CpalCapture::new()),
                         &mut opener,
+                        destination,
                     )
                 } else {
-                    self.dictation.start(snapshot, Box::new(CpalCapture::new()))
+                    self.dictation.start_with_destination(
+                        snapshot,
+                        Box::new(CpalCapture::new()),
+                        destination,
+                    )
                 };
                 match started {
                     Ok(_) => {
@@ -1539,13 +1733,39 @@ impl LearnHarnessApp {
         cx.notify();
     }
 
+    /// Finish-then-reveal sequencing for the reading field (DICTREAD;
+    /// oracle `onOpen` when collapsed, chat.tsx:2958-2966, and the
+    /// collapsed-bar click, question-dock.tsx:274-276): while a run
+    /// targeting the reading field is live, finish it first — the
+    /// settle appends to the reading field, then
+    /// [`Self::handle_dictation_settled`] reveals. Idle (or a
+    /// wrong-destination run) reveals immediately, today's behavior.
+    /// parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
+    pub(crate) fn request_reveal_after_dictation(&mut self, cx: &mut Context<Self>) {
+        match self.dictation.begin_finish_for_reveal() {
+            RevealGate::Proceed => {
+                if let Some(d) = self.question_draft.as_mut() {
+                    d.reveal(cx);
+                }
+            }
+            RevealGate::Wait(job) => {
+                if let Some(job) = job {
+                    self.dispatch_batch_job(job);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     /// Settle (batch or streaming) → machine effects → end-append insert
-    /// into the composer (`join_dictation` + `set_value`; read-modify-write
-    /// at settle time, never a stale mirror), warm the next Deepgram
-    /// token, and finally release a gated composer submit — the
-    /// transcript is in the field before the submit reads it
-    /// (finish-before-submit, oracle `finish` waiter law
-    /// `dictation.tsx:307-316`).
+    /// into the destination captured at start (`join_dictation` +
+    /// `set_value`; read-modify-write at settle time, never a stale
+    /// mirror) — the composer, or DICTREAD the reading-thinking field
+    /// while a teach check waits unrevealed — warm the next Deepgram
+    /// token, and finally release a gated reveal (reading field first)
+    /// or composer submit — the transcript is in its field before the
+    /// gated action reads it (finish-before-submit, oracle `finish`
+    /// waiter law `dictation.tsx:307-316`).
     /// parity: learnharness/components/chat.tsx:972 — spec 06 §2.10
     pub(crate) fn handle_dictation_settled(
         &mut self,
@@ -1557,13 +1777,36 @@ impl LearnHarnessApp {
         let effects = self.dictation.on_dictation_settled(generation, result);
         for effect in effects {
             match effect {
-                RecorderEffect::AppendText { text, .. } => {
-                    let current = self.composer_input.read(cx).value().to_string();
-                    let joined = join_dictation(&current, &text);
-                    self.composer_input.update(cx, |input, cx| {
-                        input.set_value(joined, window, cx);
-                    });
-                    self.composer_input.focus_handle(cx).focus(window, cx);
+                RecorderEffect::AppendText { dest, text } => {
+                    match DictationDestination::from_machine_id(Some(&dest)) {
+                        // DICTREAD: the reading-thinking field owns the
+                        // flush while the check waits unrevealed
+                        // (chat.tsx:2967 claim; oracle append joins into
+                        // the field, reading-thinking.tsx:59-62). No
+                        // focus steal — the composer branch's focus law
+                        // is composer-only.
+                        DictationDestination::QuestionReading => {
+                            let reading_input = self
+                                .question_draft
+                                .as_ref()
+                                .map(|d| d.reading_input.clone());
+                            if let Some(reading_input) = reading_input {
+                                let current = reading_input.read(cx).value().to_string();
+                                let joined = join_dictation(&current, &text);
+                                reading_input.update(cx, |input, cx| {
+                                    input.set_value(joined, window, cx);
+                                });
+                            }
+                        }
+                        DictationDestination::Composer => {
+                            let current = self.composer_input.read(cx).value().to_string();
+                            let joined = join_dictation(&current, &text);
+                            self.composer_input.update(cx, |input, cx| {
+                                input.set_value(joined, window, cx);
+                            });
+                            self.composer_input.focus_handle(cx).focus(window, cx);
+                        }
+                    }
                 }
                 // TS: `warmDeepgram()` after a Deepgram-owned cleanup
                 // (`dictation.tsx:212`) — refreshes the App-level cache.
@@ -1573,6 +1816,16 @@ impl LearnHarnessApp {
         }
         if let Some(message) = self.dictation.error().map(str::to_string) {
             self.action_error = Some(message);
+        }
+        // DICTREAD: a gated reveal fires after its reading-field append
+        // above (finish-then-reveal, chat.tsx:2961). Destination-keyed
+        // gates make this and the submit gate mutually exclusive.
+        if self.dictation.take_pending_reveal() {
+            if let Some(d) = self.question_draft.as_mut() {
+                d.reveal(cx);
+            }
+            cx.notify();
+            return;
         }
         if self.dictation.take_pending_submit() {
             // The gated submit now reads the field with the transcript
@@ -1590,12 +1843,12 @@ mod tests {
     // Targeted imports only: `use super::*` would re-export gpui-kit's
     // `test` proc-macro over the builtin #[test] (recursion-limit error).
     use super::{
-        dictation_key_action, downmix_mono, meter_cell_height_px, pre_mic_refusal,
-        run_deepgram_forwarder, AudioCapture, BatchSink, CaptureError, CapturePipeline,
-        DictationExecutor, DictationKeyAction, FrameSink, LinearResampler, MeterRing,
-        RecordingSnapshot, StreamCmd, StreamingOpener, StreamingSink, SubmitGate, METER_CELLS,
-        ERR_CUSTOM_UNCONFIGURED, ERR_DEEPGRAM_NOT_YET, ERR_KEYLESS_DEEPGRAM, ERR_MIC_DENIED,
-        ERR_NO_ENGINE,
+        destination_for_reveal_pending, dictation_key_action, downmix_mono, meter_cell_height_px,
+        pre_mic_refusal, run_deepgram_forwarder, AudioCapture, BatchSink, CaptureError,
+        CapturePipeline, DictationDestination, DictationExecutor, DictationKeyAction, FrameSink,
+        LinearResampler, MeterRing, RecordingSnapshot, RevealGate, StreamCmd, StreamingOpener,
+        StreamingSink, SubmitGate, ERR_CUSTOM_UNCONFIGURED, ERR_DEEPGRAM_NOT_YET,
+        ERR_KEYLESS_DEEPGRAM, ERR_MIC_DENIED, ERR_NO_ENGINE, METER_CELLS,
     };
     use lh_core::dictation::{
         join_dictation, DictationEngine, DictationTransportError, RecorderEffect, RecorderPhase,
@@ -2827,5 +3080,204 @@ mod tests {
             DictationKeyAction::None,
             "idle Esc keeps its other owners (settings close etc.)"
         );
+    }
+
+    // ─── DICTREAD: reading-thinking destination + claim ───────────────────
+
+    // parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
+    #[test]
+    fn dictread_destination_selection_follows_reveal_pending_claim() {
+        // Reveal-pending teach check: the reading field owns speech.
+        assert_eq!(
+            destination_for_reveal_pending(true),
+            DictationDestination::QuestionReading
+        );
+        // Revealed (or no draft at all): today's composer destination.
+        assert_eq!(
+            destination_for_reveal_pending(false),
+            DictationDestination::Composer
+        );
+        // Machine ids round-trip; composer keeps the legacy "main".
+        assert_eq!(DictationDestination::Composer.id(), "main");
+        assert_eq!(
+            DictationDestination::QuestionReading.id(),
+            "question-reading"
+        );
+        assert_eq!(
+            DictationDestination::from_machine_id(Some("question-reading")),
+            DictationDestination::QuestionReading
+        );
+        assert_eq!(
+            DictationDestination::from_machine_id(Some("main")),
+            DictationDestination::Composer
+        );
+        assert_eq!(
+            DictationDestination::from_machine_id(None),
+            DictationDestination::Composer
+        );
+    }
+
+    // parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
+    #[test]
+    fn dictread_reading_destination_settle_appends_to_reading_id() {
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start_with_destination(
+                groq_snapshot(),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                DictationDestination::QuestionReading,
+            )
+            .expect("start");
+        assert_eq!(exec.destination(), DictationDestination::QuestionReading);
+        let job = exec.stop().expect("job");
+        assert_eq!(job.generation, gen);
+        let effects = exec.on_batch_settled(gen, Ok("dictated thought".into()));
+        assert_eq!(
+            effects,
+            vec![RecorderEffect::AppendText {
+                dest: "question-reading".into(),
+                text: "dictated thought".into(),
+            }],
+            "settle appends to the destination captured at start"
+        );
+        // The settle-time insert joins into the reading field's current
+        // text with the same join law as the composer insert.
+        assert_eq!(
+            join_dictation("typed while reading", "dictated thought"),
+            "typed while reading dictated thought"
+        );
+    }
+
+    // parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
+    #[test]
+    fn dictread_reading_destination_streaming_settle_keeps_reading_id() {
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming_with_destination(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 2048]])),
+                &mut opener,
+                DictationDestination::QuestionReading,
+            )
+            .expect("streaming start");
+        assert_eq!(exec.destination(), DictationDestination::QuestionReading);
+        assert!(exec.stop().is_none());
+        let effects = exec.on_stream_settled(gen, Ok("streamed thought".into()));
+        assert_eq!(
+            effects[0],
+            RecorderEffect::AppendText {
+                dest: "question-reading".into(),
+                text: "streamed thought".into(),
+            }
+        );
+    }
+
+    // parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
+    #[test]
+    fn dictread_reveal_gate_waits_only_for_reading_runs() {
+        // Idle → reveal immediately (today's behavior), nothing gated.
+        let mut idle = DictationExecutor::new();
+        assert_eq!(idle.begin_finish_for_reveal(), RevealGate::Proceed);
+        assert!(!idle.take_pending_reveal());
+
+        // Active reading run → finish first: gated until settle, then
+        // the reveal fires exactly once (after the append at settle).
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start_with_destination(
+                groq_snapshot(),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                DictationDestination::QuestionReading,
+            )
+            .expect("start");
+        match exec.begin_finish_for_reveal() {
+            RevealGate::Wait(Some(job)) => assert_eq!(job.generation, gen),
+            other => panic!("expected Wait(Some(job)), got {other:?}"),
+        }
+        assert_eq!(exec.phase(), RecorderPhase::Stopping);
+        assert!(!exec.take_pending_reveal(), "still gated while stopping");
+        let effects = exec.on_batch_settled(gen, Ok("spoken thought".into()));
+        assert!(effects.iter().any(
+            |e| matches!(e, RecorderEffect::AppendText { dest, .. } if dest == "question-reading")
+        ));
+        assert!(exec.take_pending_reveal(), "released after settle+append");
+        assert!(!exec.take_pending_reveal(), "fires exactly once");
+
+        // Failed settle aborts the gated reveal (oracle reject arm).
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start_with_destination(
+                groq_snapshot(),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                DictationDestination::QuestionReading,
+            )
+            .expect("start");
+        assert!(matches!(
+            exec.begin_finish_for_reveal(),
+            RevealGate::Wait(Some(_))
+        ));
+        let _ = exec.on_batch_settled(gen, Err("Transcription failed".into()));
+        assert!(!exec.take_pending_reveal(), "failure must not reveal");
+
+        // Cancel while gated drops the reveal; late settle ignored.
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start_with_destination(
+                groq_snapshot(),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                DictationDestination::QuestionReading,
+            )
+            .expect("start");
+        assert!(matches!(
+            exec.begin_finish_for_reveal(),
+            RevealGate::Wait(Some(_))
+        ));
+        exec.cancel();
+        assert!(!exec.take_pending_reveal());
+        assert!(exec.on_batch_settled(gen, Ok("late".into())).is_empty());
+        assert!(!exec.take_pending_reveal());
+
+        // Empty reading recording settles synchronously → reveal now.
+        let mut exec = DictationExecutor::new();
+        exec.start_with_destination(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, Vec::new())),
+            DictationDestination::QuestionReading,
+        )
+        .expect("start");
+        assert_eq!(exec.begin_finish_for_reveal(), RevealGate::Proceed);
+        assert_eq!(exec.phase(), RecorderPhase::Idle);
+    }
+
+    // parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
+    #[test]
+    fn dictread_gates_ignore_wrong_destination_runs() {
+        // Reveal gate vs a composer run: proceed at once, run untouched.
+        let mut exec = DictationExecutor::new();
+        exec.start(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+        )
+        .expect("composer start");
+        assert_eq!(exec.begin_finish_for_reveal(), RevealGate::Proceed);
+        assert_eq!(
+            exec.phase(),
+            RecorderPhase::Recording,
+            "wrong-destination finish never stops the run"
+        );
+        assert!(!exec.take_pending_reveal());
+
+        // Submit gate vs a reading run: proceed at once, run untouched.
+        let mut exec = DictationExecutor::new();
+        exec.start_with_destination(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+            DictationDestination::QuestionReading,
+        )
+        .expect("reading start");
+        assert_eq!(exec.begin_finish_for_submit(), SubmitGate::Proceed);
+        assert_eq!(exec.phase(), RecorderPhase::Recording);
+        assert!(!exec.take_pending_submit());
     }
 }
