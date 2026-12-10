@@ -373,6 +373,17 @@ subscription providers (D57 scope half discharged). 688 scoped tests pass
 (orchestrator re-verified). No persisted shape changed. Next: S2 (gated on
 OD-1 owner decision) after Batch C completes.
 
+**STT3 assessment done (10 Dec 2026, read-only):**
+`spec/spikes/stt3-assessment.md`. Backend contract fully formed (mono
+s16le 16kHz, 2048-sample frames; finals-only — no interim events, nothing
+renders during recording; `finish()`=CloseStream+3s settle). lh-app side
+greenfield behind the inert "Dictate" slot: no cpal in tree, insertion is
+end-append (`join_dictation`, no cursor API needed). Plan: STT3a (M)
+capture trait+cpal+linear resample+batch sink · STT3b (M) streaming wiring
+(spawn-inside-Tokio trap; async finish-before-submit) · STT3c (S–M) RMS
+meter + key handling. Five stale spec 06 spots listed in the assessment —
+corrections ride the STT3a commit. STT3a queued after C2 leaves lh-app.
+
 Demo/visual design (09 Dec 2026): V1 lh-media svg+annotation (resvg, headless) →
 V2 lh-browser thin CDP client (system Chrome only per spec 07 Option A; new
 unavailable wording + deviation since no Electron helper exists in Rust;
