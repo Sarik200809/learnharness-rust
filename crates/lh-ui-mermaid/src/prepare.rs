@@ -499,6 +499,18 @@ fn synthesize_frontmatter(recipe: Recipe, theme: &MermaidTheme, ctx: &RenderCont
         };
         var("background", &theme.bg);
         var("primaryColor", &theme.surface);
+        // MERMAID-CONTRAST (VIS probe 10 Dec 2026, /tmp/opencode/lh-vis/
+        // REPORT.md §6): merman's compact flowchart scene fills nodes from
+        // `themeVariables.mainBkg` (merman-render-flow `fill_color` →
+        // `CompatibilityBinding.main_bkg`), NOT from `primaryColor` — with
+        // only primaryColor authored, the fill resolves to staged white
+        // (255,255,255) on every theme, so dark-theme labels (fg
+        // near-white) vanish. Emitting mainBkg = surface fixes both the
+        // DrawList and outlined routes (shared prepared source) with
+        // viewBox-identical geometry (bisected against merman 0.12.0 /
+        // render-flow 0.12.2: `theme: base|default|dark` also derives a
+        // fill but changes height 495→505, so no theme switch is added).
+        var("mainBkg", &theme.surface);
         var("secondaryColor", &theme.surface_alt);
         var("primaryTextColor", &theme.fg);
         var("textColor", &theme.fg);
@@ -633,6 +645,9 @@ mod tests {
         assert!(p.text.contains("layout: dagre"), "{}", p.text);
         assert!(p.text.contains("curve: linear"), "{}", p.text);
         assert!(p.text.contains("primaryColor: '#445566'"), "{}", p.text);
+        // MERMAID-CONTRAST: node fill reads mainBkg, not primaryColor
+        // (VIS probe 10 Dec 2026, /tmp/opencode/lh-vis/REPORT.md §6).
+        assert!(p.text.contains("mainBkg: '#445566'"), "{}", p.text);
         assert!(p.text.contains("fontSize: 16"), "{}", p.text);
         assert!(!p.text.contains("dark"), "{}", p.text);
         assert_eq!(p.header.as_deref(), Some("flowchart LR"));

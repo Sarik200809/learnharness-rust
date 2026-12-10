@@ -69,6 +69,7 @@ use lh_ui_mermaid::{
     RenderedDiagram,
 };
 
+use crate::stage::{StageOpenCallback, StageOpenRequest};
 use crate::theme::{LhTheme, RADIUS_MD};
 
 const MERMAID_NAME: &str = "lh-mermaid";
@@ -129,6 +130,7 @@ pub fn mermaid_plugin(snapshot: Arc<MermaidThemeSnapshot>) -> MermaidPlugin {
     MermaidPlugin {
         snapshot,
         caches: shared_caches(),
+        stage_open: None,
     }
 }
 
@@ -1115,11 +1117,22 @@ pub(crate) fn stage_replay_element(plan: &Arc<ReplayPlan>, prose_font: SharedStr
     .into_any_element()
 }
 
+/// Build the stage-open request for a click on `plan`'s diagram:
+/// `Some` only for a plan with a usable viewBox (the plugin's click
+/// guard). parity: batch PZWIRE — oracle opens the focus overlay
+/// from the mermaid block (`md-blocks.tsx:199-207` expand button;
+/// `session-overlay.tsx:118-130` overlay props).
+pub(crate) fn stage_open_request(
+    plan: &Arc<ReplayPlan>,
+    prose_font: SharedString,
+) -> Option<StageOpenRequest> {
+    StageOpenRequest::diagram(plan.clone(), prose_font)
+}
+
 /// Natural diagram size (viewBox w×h): the pan/zoom stage's `box`
 /// in `lh_core::pan_zoom::Size` terms. A degenerate viewBox reports
 /// `(0, 0)` so `fit_zoom_for` takes its guard instead of dividing
 /// by zero dimensions the stage would then position at.
-#[allow(dead_code)] // stage wiring (crate::stage) consumes it; tests pin it meanwhile
 pub(crate) fn replay_box_size(plan: &ReplayPlan) -> (f64, f64) {
     let [_, _, w, h] = plan.view_box;
     if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
@@ -1367,6 +1380,23 @@ fn skeleton_element(snapshot: &MermaidThemeSnapshot) -> AnyElement {
 pub struct MermaidPlugin {
     snapshot: Arc<MermaidThemeSnapshot>,
     caches: Arc<MermaidCaches>,
+    /// PZWIRE: injected by transcript/question construction sites
+    /// (from the view's WeakEntity) so a diagram click can open the
+    /// pan/zoom stage despite `render` seeing only `&mut App`
+    /// (deviation D105 seam). `None` = pre-wiring behavior: the
+    /// diagram renders exactly as before, with no click target.
+    stage_open: Option<StageOpenCallback>,
+}
+
+impl MermaidPlugin {
+    /// Attach the stage-open callback (builder; construction sites
+    /// chain it onto `mermaid_plugin_for_theme`). parity: batch
+    /// PZWIRE — oracle `openMermaid` context
+    /// (`session-overlay.tsx:42-46`, `md-blocks.tsx:204`).
+    pub fn with_stage_open(mut self, callback: StageOpenCallback) -> Self {
+        self.stage_open = Some(callback);
+        self
+    }
 }
 
 impl MermaidPlugin {
@@ -1378,7 +1408,7 @@ impl MermaidPlugin {
         window: &mut Window,
     ) -> AnyElement {
         let scroll = div()
-            .id(ElementId::Name(element_id.into()))
+            .id(ElementId::Name(element_id.clone().into()))
             .w_full()
             .overflow_x_scroll();
         match diagram.route {
@@ -1405,7 +1435,7 @@ impl MermaidPlugin {
                 let cap = holder_cap_px(diagram.holder_em(), self.snapshot.prose_size);
                 let aspect = (vb_w / vb_h) as f32;
                 let canvas_el = stage_replay_element(plan, self.snapshot.prose_font.clone());
-                scroll
+                let inner = scroll
                     .child(
                         div()
                             .w_full()
@@ -1413,7 +1443,36 @@ impl MermaidPlugin {
                             .aspect_ratio(aspect)
                             .child(canvas_el),
                     )
-                    .into_any_element()
+                    .into_any_element();
+                // PZWIRE: diagram click opens the pan/zoom stage —
+                // only with an injected callback AND a valid plan
+                // box (both checked above / in `stage_open_request`).
+                // No callback => `inner` returned untouched, exactly
+                // the pre-wiring element. Oracle opens via a hover
+                // expand button (`md-blocks.tsx:199-207`); whole-block
+                // click is the PZWIRE-directed GPUI equivalent
+                // (deviation candidate for the orchestrator).
+                // OutlinedSvg route never reaches here (no plan) and
+                // stays inert.
+                match (
+                    &self.stage_open,
+                    stage_open_request(plan, self.snapshot.prose_font.clone()),
+                ) {
+                    (Some(callback), Some(request)) => {
+                        let callback = callback.clone();
+                        div()
+                            .id(ElementId::Name(format!("{element_id}-stage-open").into()))
+                            .cursor_pointer()
+                            .on_click(move |event, _, cx| {
+                                if event.standard_click() {
+                                    callback(request.clone(), cx);
+                                }
+                            })
+                            .child(inner)
+                            .into_any_element()
+                    }
+                    _ => inner,
+                }
             }
             RenderRoute::OutlinedSvg => {
                 let Some(svg) = diagram.outlined_svg.as_deref() else {
@@ -1680,6 +1739,65 @@ mod tests {
         let mut degenerate = plan.clone();
         degenerate.view_box = [0.0, 0.0, 0.0, 200.0];
         assert_eq!(replay_box_size(&degenerate), (0.0, 0.0));
+    }
+
+    // parity: batch PZWIRE — the plugin click guard: a valid plan
+    // yields a stage-open request carrying the viewBox size as the
+    // stage box; a degenerate plan yields None (no click target, no
+    // stage). The click dispatch itself is GPUI `on_click` (no
+    // headless window harness exists in lh-app tests to drive it).
+    // Oracle: `session-overlay.tsx:161` box + `:118-130` overlay.
+    #[test]
+    fn stage_open_request_carries_box_and_rejects_degenerate() {
+        use std::sync::Arc;
+
+        use super::stage_open_request;
+        use crate::stage::{StageContent, StageOpen};
+        use lh_core::pan_zoom::Size;
+
+        let plan = Arc::new(plan_draw_list(&typed_fixture()));
+        let font: gpui_kit::SharedString = "Inter".into();
+        let request = stage_open_request(&plan, font.clone())
+            .expect("valid viewBox must produce a stage request");
+        assert_eq!(request.box_size, Size { w: 400.0, h: 200.0 });
+        match &request.content {
+            StageContent::Diagram {
+                plan: p,
+                prose_font,
+            } => {
+                assert_eq!(replay_box_size(p), (400.0, 200.0));
+                assert_eq!(&**prose_font, "Inter");
+            }
+        }
+
+        let mut degenerate = (*plan).clone();
+        degenerate.view_box = [0.0, 0.0, 0.0, 200.0];
+        assert!(stage_open_request(&Arc::new(degenerate), font.clone()).is_none());
+
+        // Open-state transition: valid request opens an unsettled
+        // stage at the request box; measured bounds then fit it
+        // (ResizeObserver -> refit, session-overlay.tsx:175-180).
+        let mut open = StageOpen::from_request(request).expect("valid request opens");
+        assert_eq!(open.viewport.box_size(), Size { w: 400.0, h: 200.0 });
+        assert!(!open.viewport.settled());
+        {
+            let mut slot = open.bounds.lock().unwrap();
+            assert!(slot.record(10.0, 20.0, 400.0, 300.0));
+        }
+        assert!(open.sync_size());
+        assert!(open.viewport.settled());
+        assert!(open.viewport.at_floor());
+        assert!(!open.sync_size());
+
+        // Degenerate request bypassing the constructor is refused.
+        let bad = crate::stage::StageOpenRequest {
+            content: StageContent::Diagram {
+                plan: plan.clone(),
+                prose_font: font,
+            },
+            box_size: Size { w: 0.0, h: 200.0 },
+        };
+        assert!(StageOpen::from_request(bad).is_none());
     }
 
     #[test]

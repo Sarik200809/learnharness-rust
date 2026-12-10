@@ -590,7 +590,8 @@ pub fn render_answered_question(
     let exp_md_id = ElementId::Name(format!("ans-exp-{chat_id}-{}", q.tool_call_id).into());
     let comm_md_id = ElementId::Name(format!("ans-comm-{chat_id}-{}", q.tool_call_id).into());
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
-    let mermaid = mermaid_plugin_for_theme(&lh);
+    let mermaid =
+        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)); // PZWIRE
 
     let why_key = format!("{chat_id}/{}", q.tool_call_id);
     let why_open = app.open_why.contains(&why_key);
@@ -1100,7 +1101,8 @@ pub fn render_active_question_dock(
     let q_md_id = ElementId::Name(format!("active-q-{chat_id}-{}", q.tool_call_id).into());
     let det_md_id = ElementId::Name(format!("active-q-det-{chat_id}-{}", q.tool_call_id).into());
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
-    let mermaid = mermaid_plugin_for_theme(&lh);
+    let mermaid =
+        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)); // PZWIRE
 
     let hover_bg = lh.hover_surface;
     let fg = lh.text;

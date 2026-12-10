@@ -458,7 +458,8 @@ pub fn render_transcript(
     if view.running {
         if let Some(partial) = view.streaming.as_ref().filter(|s| !s.is_empty()) {
             let (math_inline, math_block) = math_plugins_for_theme(&lh);
-            let mermaid = mermaid_plugin_for_theme(&lh);
+            let mermaid = mermaid_plugin_for_theme(&lh)
+                .with_stage_open(LearnHarnessApp::stage_open_callback(cx)); // PZWIRE
             content = content.child(
                 div()
                     .w_full()
@@ -564,7 +565,8 @@ fn render_assistant_message(
     let fg = lh.text;
     let muted = lh.text_muted;
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
-    let mermaid = mermaid_plugin_for_theme(&lh);
+    let mermaid =
+        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)); // PZWIRE
 
     v_flex()
         .w_full()
@@ -645,7 +647,8 @@ fn render_problem_card(
     let lh = LhTheme::global(cx);
     let md_id = ElementId::Name(format!("problem-{chat_id}-{idx}").into());
     let (math_inline, math_block) = math_plugins_for_theme(lh);
-    let mermaid = mermaid_plugin_for_theme(lh);
+    let mermaid =
+        mermaid_plugin_for_theme(lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)); // PZWIRE
     v_flex()
         .w_full()
         .my_1()
@@ -712,7 +715,8 @@ fn render_conclude_card(
     let verdict_id = ElementId::Name(format!("conc-verd-{chat_id}-{idx}").into());
     let sol_id = ElementId::Name(format!("conc-sol-{chat_id}-{idx}").into());
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
-    let mermaid = mermaid_plugin_for_theme(&lh);
+    let mermaid =
+        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)); // PZWIRE
 
     v_flex()
         .w_full()

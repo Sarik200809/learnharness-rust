@@ -16,37 +16,41 @@
 //!   strings. Handlers are plain callbacks ([`StageCallbacks`]) so the
 //!   future app wiring supplies `cx.listener`-backed closures.
 //!
-//! NOT wired yet (deliberate, see the PZ report): opening this stage
-//! from a mermaid click, and attaching wheel/drag listeners. Both need
-//! plumbing this batch deliberately avoids:
-//! - `MarkdownPlugin::render` receives `&mut App`, not a view
-//!   `Context` (deviation D105 seam — the same reason the mermaid
-//!   error card's Retry is inert), so a plugin-side `on_click` cannot
-//!   `cx.listener` into `LearnHarnessApp` state. The channel needs an
-//!   injected callback/`WeakEntity` from the plugin construction
-//!   sites (`transcript.rs` ×5, `question_card.rs` ×3) plus an
-//!   open-state field + overlay branch in `app_view.rs`.
-//! - Wheel/drag handlers need the container's origin+size to convert
-//!   window coordinates to viewport focus points; gpui-pre 0.3.15
-//!   `div` has no `on_prepaint` bounds hook, so size feedback would
-//!   have to ride a measuring `canvas` prepaint mutation.
-//! - The oracle's 180ms transform settle (`session-overlay.tsx:294-297`,
-//!   suppressed while panning / before first fit) has no GPUI
-//!   transition wired here — a deviation candidate, not silently
-//!   folded in.
-//!
-//! Until that wiring lands this module is exercised by its unit tests
-//! only; the element fn is ready for the app_view overlay branch.
+//! Wired live (batch PZWIRE):
+//! - Opening: `MarkdownPlugin::render` receives `&mut App`, not a view
+//!   `Context` (deviation D105 seam), so the mermaid plugin carries an
+//!   injected [`StageOpenCallback`] (builder: `with_stage_open`) wired
+//!   at every transcript/question construction site from the view's
+//!   `WeakEntity`. The plugin wraps the diagram in a click target only
+//!   when a callback is present and the replay plan's box is valid;
+//!   with no callback the rendered element is unchanged. Only the
+//!   DrawList route can open the stage today (it is the only route
+//!   carrying a [`ReplayPlan`]); the outlined-SVG route stays inert —
+//!   oracle parity gap recorded for the orchestrator.
+//! - Wheel/drag: attached in [`stage_element`] over plain callbacks
+//!   that receive `&mut App` (app_view backs them with WeakEntity
+//!   updates). Container origin+size come from a measuring `canvas`
+//!   inside the viewport whose prepaint records bounds into a shared
+//!   [`StageBoundsSlot`] and fires `on_measure_changed` ONLY when the
+//!   bounds changed; app_view turns that into one deferred
+//!   `on_next_frame` notify, so the feedback converges in one extra
+//!   frame instead of looping. gpui-pre 0.3.15 `div` has no
+//!   `on_prepaint` bounds hook (verified in registry sources).
+//! - Still NOT ported: the oracle's 180ms transform settle
+//!   (`session-overlay.tsx:294-297`, suppressed while panning /
+//!   before first fit) has no GPUI transition here — deviation
+//!   candidate, not silently folded in.
 
 #![allow(dead_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex, Icon};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use lh_core::pan_zoom::{fit_graph_view, fit_zoom_for, zoomed_graph_view, Point, Size, Viewport};
 
+use crate::mermaid_plugin::ReplayPlan;
 use crate::theme::{LhTheme, TEXT_BASE, TEXT_SM, TEXT_XS};
 
 /// Step-button zoom factor (in and out by reciprocal).
@@ -87,6 +91,68 @@ pub fn wheel_factor(delta_y: f64, line_mode: bool) -> f64 {
         delta_y
     };
     (-dy * WHEEL_ZOOM_RATE).exp()
+}
+
+/// Map a GPUI scroll delta to the oracle wheel inputs `(delta_y,
+/// line_mode)`: `Pixels` is exact (DOM `deltaMode === 0`), `Lines`
+/// is the line-mode case (DOM `deltaMode === 1`, scaled by 16 inside
+/// [`wheel_factor`]). TS: `session-overlay.tsx:187`.
+/// parity: learnharness/components/session-overlay.tsx:187-188
+pub fn scroll_delta_y_line(delta: &ScrollDelta) -> (f64, bool) {
+    match delta {
+        ScrollDelta::Pixels(p) => (f64::from(f32::from(p.y)), false),
+        ScrollDelta::Lines(p) => (f64::from(p.y), true),
+    }
+}
+
+/// Measured stage-viewport bounds in window coordinates, written by
+/// the measuring canvas prepaint and read by wheel-focus conversion
+/// and size sync. The ResizeObserver pair (`clientWidth/Height` at
+/// `session-overlay.tsx:156`, rect origin at `:189-191`) in one slot.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StageBounds {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl StageBounds {
+    /// Record new bounds; returns true only when they changed — the
+    /// repaint-loop guard: the measuring canvas fires its change
+    /// callback (and thus the deferred view notify) exclusively on
+    /// `true`, so a stable size converges after one extra frame.
+    pub fn record(&mut self, x: f64, y: f64, w: f64, h: f64) -> bool {
+        let next = Self { x, y, w, h };
+        if next == *self {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
+
+/// Shared bounds slot between the measuring canvas, the wheel/drag
+/// handlers, and app_view's size sync (poison-tolerant reads).
+pub type StageBoundsSlot = Arc<Mutex<StageBounds>>;
+
+pub fn new_bounds_slot() -> StageBoundsSlot {
+    Arc::new(Mutex::new(StageBounds::default()))
+}
+
+/// Snapshot the shared bounds (poison falls back to the inner value;
+/// bounds are recomputed every prepaint, so a poison is self-healing).
+pub fn bounds_snapshot(slot: &StageBoundsSlot) -> StageBounds {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Window point → viewport-local focus point (oracle
+/// `e.clientX - rect.left` / `e.clientY - rect.top`,
+/// `session-overlay.tsx:191`).
+pub fn viewport_focus(bounds: &StageBounds, window_x: f64, window_y: f64) -> (f64, f64) {
+    (window_x - bounds.x, window_y - bounds.y)
 }
 
 /// Which media the stage is focusing — selects the oracle's exact
@@ -371,27 +437,142 @@ impl StageViewport {
     }
 }
 
-/// Callbacks the stage element invokes. The future app_view wiring
-/// backs these with `cx.listener` closures over the app's
-/// `StageViewport`; plain `Fn` is what GPUI `div` handlers accept
-/// without a view context (see module docs).
+/// Payload an open request carries into the stage. Diagram mode is
+/// the only wired content today (the mermaid plugin's replay plan);
+/// image/figure modes join when their producers land. TS:
+/// `MermaidOverlay` props (`components/session-overlay.tsx:118-130`).
+#[derive(Debug, Clone)]
+pub enum StageContent {
+    /// A mermaid diagram: replay plan + prose font for text shaping.
+    Diagram {
+        plan: Arc<ReplayPlan>,
+        prose_font: SharedString,
+    },
+}
+
+/// Injection channel from a markdown plugin (which only sees
+/// `&mut App`, deviation D105) to the view that owns the stage:
+/// app_view builds one from its `WeakEntity` and hands it to every
+/// mermaid plugin construction. The plugin invokes it from its
+/// `on_click` with the `&mut App` already in hand.
+pub type StageOpenCallback = Arc<dyn Fn(StageOpenRequest, &mut App) + Send + Sync>;
+
+/// "Open this content in the stage" — content plus its natural box
+/// (TS `box`, `session-overlay.tsx:161`). Construct via
+/// [`StageOpenRequest::diagram`], which refuses degenerate boxes so
+/// the stage never opens on a zero-size fit.
+#[derive(Debug, Clone)]
+pub struct StageOpenRequest {
+    pub content: StageContent,
+    pub box_size: Size,
+}
+
+impl StageOpenRequest {
+    /// Diagram request from a replay plan; `None` when the plan's
+    /// viewBox carries no usable size (`replay_box_size` == (0, 0)).
+    pub fn diagram(plan: Arc<ReplayPlan>, prose_font: SharedString) -> Option<Self> {
+        let (w, h) = crate::mermaid_plugin::replay_box_size(&plan);
+        if w > 0.0 && h > 0.0 {
+            Some(Self {
+                content: StageContent::Diagram { plan, prose_font },
+                box_size: Size { w, h },
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Live stage state owned by app_view: viewport machine + content +
+/// the measuring-canvas bounds slot feeding size into the machine
+/// (TS ResizeObserver, `session-overlay.tsx:153-159`).
+#[derive(Debug, Clone)]
+pub struct StageOpen {
+    pub viewport: StageViewport,
+    pub content: StageContent,
+    pub bounds: StageBoundsSlot,
+}
+
+impl StageOpen {
+    /// Open from a request; `None` for a degenerate box (defense in
+    /// depth — [`StageOpenRequest::diagram`] already refuses them).
+    pub fn from_request(request: StageOpenRequest) -> Option<Self> {
+        let b = request.box_size;
+        if !(b.w.is_finite() && b.h.is_finite() && b.w > 0.0 && b.h > 0.0) {
+            return None;
+        }
+        Some(Self {
+            viewport: StageViewport::new(b),
+            content: request.content,
+            bounds: new_bounds_slot(),
+        })
+    }
+
+    /// Feed the latest measured size into the viewport (refits
+    /// unless user-adjusted, per TS `:175-180`). Returns true when a
+    /// new nonzero size was applied.
+    pub fn sync_size(&mut self) -> bool {
+        let b = bounds_snapshot(&self.bounds);
+        if b.w > 0.0
+            && b.h > 0.0
+            && (b.w != self.viewport.size().w || b.h != self.viewport.size().h)
+        {
+            self.viewport.on_resize(b.w, b.h);
+            return true;
+        }
+        false
+    }
+}
+
+/// Callbacks the stage element invokes. App_view wiring backs these
+/// with `WeakEntity` updates over its [`StageOpen`]; the `&mut App`
+/// parameter is what the GPUI `div` handlers already receive, so a
+/// plain `Fn` suffices without a view `Context` (see module docs).
 #[derive(Clone)]
 pub struct StageCallbacks {
     /// Close (X) button. TS: `onClose` (`session-overlay.tsx:257`).
-    pub on_close: Arc<dyn Fn() + Send + Sync>,
+    pub on_close: Arc<dyn Fn(&mut App) + Send + Sync>,
     /// Step buttons: `1.25` in, `1.0 / 1.25` out. TS: `stepZoom` (`:226`).
-    pub on_step: Arc<dyn Fn(f64) + Send + Sync>,
+    pub on_step: Arc<dyn Fn(f64, &mut App) + Send + Sync>,
     /// Fit (maximize) button. TS: `fitView` (`:230`).
-    pub on_fit: Arc<dyn Fn() + Send + Sync>,
+    pub on_fit: Arc<dyn Fn(&mut App) + Send + Sync>,
+    /// Wheel zoom: viewport-local focus `(x, y)`, raw `delta_y`,
+    /// line-mode flag (already mapped from GPUI `ScrollDelta`).
+    /// TS: the wheel handler (`session-overlay.tsx:185-194`).
+    pub on_wheel: Arc<dyn Fn(f64, f64, f64, bool, &mut App) + Send + Sync>,
+    /// Drag pan start at a WINDOW point (deltas only — the machine
+    /// applies start-relative movement, TS `:204`). The button-0 and
+    /// not-on-a-button guards (`:201-202`) are enforced by the
+    /// handler wiring in [`stage_element`]; the floor guard lives in
+    /// `StageViewport::drag_start`.
+    pub on_drag_start: Arc<dyn Fn(f64, f64, &mut App) + Send + Sync>,
+    /// Drag pan move at a window point. TS: `:209-216`.
+    pub on_drag_move: Arc<dyn Fn(f64, f64, &mut App) + Send + Sync>,
+    /// Drag pan end (mouse-up / release outside). TS: `:217-225`.
+    pub on_drag_end: Arc<dyn Fn(&mut App) + Send + Sync>,
+    /// Measuring-canvas slot: when `Some`, [`stage_element`] mounts
+    /// the canvas that records viewport bounds here on every
+    /// prepaint. `None` keeps the element handler-free (tests).
+    pub measure_bounds: Option<StageBoundsSlot>,
+    /// Fired from the measuring canvas prepaint ONLY when the bounds
+    /// changed (state mutated during paint; deferred notify is the
+    /// caller's job — app_view schedules `on_next_frame`).
+    pub on_measure_changed: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
 }
 
 impl StageCallbacks {
     /// Inert callbacks (preview/tests before wiring).
     pub fn noop() -> Self {
         Self {
-            on_close: Arc::new(|| {}),
-            on_step: Arc::new(|_| {}),
-            on_fit: Arc::new(|| {}),
+            on_close: Arc::new(|_| {}),
+            on_step: Arc::new(|_, _| {}),
+            on_fit: Arc::new(|_| {}),
+            on_wheel: Arc::new(|_, _, _, _, _| {}),
+            on_drag_start: Arc::new(|_, _, _| {}),
+            on_drag_move: Arc::new(|_, _, _| {}),
+            on_drag_end: Arc::new(|_| {}),
+            measure_bounds: None,
+            on_measure_changed: Arc::new(|_, _| {}),
         }
     }
 }
@@ -403,7 +584,7 @@ fn chrome_button(
     id: &'static str,
     icon: LucideIcon,
     tooltip: &'static str,
-    on_click: Arc<dyn Fn() + Send + Sync>,
+    on_click: Arc<dyn Fn(&mut App) + Send + Sync>,
 ) -> impl IntoElement {
     let muted = lh.text_muted;
     let fg = lh.text;
@@ -422,12 +603,17 @@ fn chrome_button(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).text_color(fg))
         .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
-        .on_click(move |_, _, _| on_click())
+        // Oracle drag guard (`session-overlay.tsx:202`,
+        // `closest("button")`): a press starting on a chrome button
+        // must never begin a pan — stop the bubble here (plan-popup
+        // card precedent, `transcript.rs` on_any_mouse_down).
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| on_click(cx))
         .child(Icon::new(icon).size(px(14.0)))
 }
 
-/// The shared stage shell (presentation only — see module docs for
-/// the deferred listener wiring).
+/// The shared stage shell plus its wheel/drag listeners and the
+/// measuring canvas (see module docs for the PZWIRE wiring).
 ///
 /// Structure mirrors `session-overlay.tsx:236-367`: header row
 /// (media name, "from this lesson", close), the bordered viewport
@@ -462,6 +648,50 @@ pub fn stage_element(
     let on_fit = callbacks.on_fit.clone();
     let on_step_in = callbacks.on_step.clone();
     let on_step_out = callbacks.on_step.clone();
+    let on_wheel = callbacks.on_wheel.clone();
+    let wheel_slot = callbacks.measure_bounds.clone();
+    let drag_start = callbacks.on_drag_start.clone();
+    let drag_move = callbacks.on_drag_move.clone();
+    let drag_end = callbacks.on_drag_end.clone();
+    let drag_end_out = callbacks.on_drag_end.clone();
+
+    // Measuring canvas (PZWIRE size feedback): absolute inset-0 in
+    // the viewport, paints nothing; its prepaint records bounds into
+    // the shared slot and fires `on_measure_changed` only on change
+    // (ResizeObserver equivalent, `session-overlay.tsx:153-159`).
+    let measure_el = callbacks.measure_bounds.as_ref().map(|slot| {
+        let slot = slot.clone();
+        let on_changed = callbacks.on_measure_changed.clone();
+        div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let changed = {
+                            let mut guard =
+                                slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.record(
+                                f32::from(bounds.origin.x) as f64,
+                                f32::from(bounds.origin.y) as f64,
+                                f32::from(bounds.size.width) as f64,
+                                f32::from(bounds.size.height) as f64,
+                            )
+                        };
+                        if changed {
+                            on_changed(window, cx);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .w_full()
+                .h_full(),
+            )
+            .into_any_element()
+    });
 
     // Positioned content: box × zoom at the view offset. A degenerate
     // box (content not loaded yet) fills the viewport instead — the
@@ -529,7 +759,7 @@ pub fn stage_element(
                         .cursor_pointer()
                         .hover(move |s| s.text_color(fg))
                         .tooltip(|window, cx| Tooltip::new("Close").build(window, cx))
-                        .on_click(move |_, _, _| on_close())
+                        .on_click(move |_, _, cx| on_close(cx))
                         .child(Icon::new(LucideIcon::X).size(px(16.0))),
                 ),
         )
@@ -547,6 +777,48 @@ pub fn stage_element(
                 .border_color(lh.border)
                 .when(panning, |el| el.cursor_grabbing())
                 .when(!panning && !at_floor, |el| el.cursor_grab())
+                // Wheel zoom-to-cursor (TS `:185-194`): focus is the
+                // pointer in viewport-local coords via the measured
+                // origin; delta mapping lives in `scroll_delta_y_line`.
+                .on_scroll(move |event, _, cx| {
+                    let (dy, line_mode) = scroll_delta_y_line(&event.delta);
+                    let bounds = wheel_slot
+                        .as_ref()
+                        .map(|slot| bounds_snapshot(slot))
+                        .unwrap_or_default();
+                    let (fx, fy) = viewport_focus(
+                        &bounds,
+                        f32::from(event.position.x) as f64,
+                        f32::from(event.position.y) as f64,
+                    );
+                    on_wheel(fx, fy, dy, line_mode, cx);
+                })
+                // Drag pan (TS `:200-225`): primary button only here;
+                // the not-on-a-button guard is the chrome buttons'
+                // mouse-down stop-propagation (oracle `:202`); the
+                // floor guard lives in `drag_start`. Positions are
+                // window coords — the machine only uses deltas.
+                // Move/up ride the viewport; release outside ends via
+                // `on_mouse_up_out` (oracle pointer capture `:207` is
+                // approximated: re-entering resumes at the absolute
+                // delta, so no drift accumulates).
+                .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                    drag_start(
+                        f32::from(event.position.x) as f64,
+                        f32::from(event.position.y) as f64,
+                        cx,
+                    );
+                })
+                .on_mouse_move(move |event, _, cx| {
+                    drag_move(
+                        f32::from(event.position.x) as f64,
+                        f32::from(event.position.y) as f64,
+                        cx,
+                    );
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| drag_end(cx))
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| drag_end_out(cx))
+                .when_some(measure_el, |el, m| el.child(m))
                 .child(content)
                 // Bottom chrome (TS `:323-357`).
                 .child(
@@ -574,7 +846,7 @@ pub fn stage_element(
                                     "stage-zoom-out",
                                     LucideIcon::Minus,
                                     "Zoom out",
-                                    Arc::new(move || on_step_out(1.0 / STEP_FACTOR)),
+                                    Arc::new(move |cx| on_step_out(1.0 / STEP_FACTOR, cx)),
                                 ))
                                 .child(chrome_button(
                                     lh,
@@ -588,7 +860,7 @@ pub fn stage_element(
                                     "stage-zoom-in",
                                     LucideIcon::Plus,
                                     "Zoom in",
-                                    Arc::new(move || on_step_in(STEP_FACTOR)),
+                                    Arc::new(move |cx| on_step_in(STEP_FACTOR, cx)),
                                 )),
                         ),
                 ),
@@ -771,6 +1043,51 @@ mod tests {
         assert!(stage.at_floor());
         stage.view.zoom = fit + 2e-9;
         assert!(!stage.at_floor());
+    }
+
+    // parity: session-overlay.tsx:187-188 — GPUI scroll deltas map
+    // to (delta_y, line_mode): Pixels is exact, Lines is DOM
+    // deltaMode===1 (scaled ×16 inside wheel_factor).
+    #[test]
+    fn scroll_delta_maps_pixels_and_lines() {
+        use gpui_kit::{point, px, ScrollDelta as GPScrollDelta};
+
+        use super::scroll_delta_y_line;
+
+        let (dy, line) = scroll_delta_y_line(&GPScrollDelta::Pixels(point(px(0.0), px(-120.0))));
+        assert_eq!((dy, line), (-120.0, false));
+        assert_eq!(wheel_factor(dy, line), wheel_factor(-120.0, false));
+
+        let (dy, line) = scroll_delta_y_line(&GPScrollDelta::Lines(point(0.0f32, 2.0f32)));
+        assert_eq!((dy, line), (2.0, true));
+        assert_eq!(wheel_factor(dy, line), (-32.0f64 * 0.0015).exp());
+    }
+
+    // parity: session-overlay.tsx:153-159 + 189-191 — measured
+    // bounds feed focus conversion; recording identical bounds is
+    // NOT a change (the repaint-loop guard for notify-on-change).
+    #[test]
+    fn bounds_record_reports_change_only() {
+        use super::{bounds_snapshot, new_bounds_slot, viewport_focus, StageBounds};
+
+        let slot = new_bounds_slot();
+        let mut guard = slot.lock().unwrap();
+        assert!(guard.record(10.0, 20.0, 400.0, 300.0));
+        assert!(!guard.record(10.0, 20.0, 400.0, 300.0));
+        assert!(guard.record(10.0, 20.0, 401.0, 300.0));
+        drop(guard);
+
+        let snap = bounds_snapshot(&slot);
+        assert_eq!(
+            snap,
+            StageBounds {
+                x: 10.0,
+                y: 20.0,
+                w: 401.0,
+                h: 300.0
+            }
+        );
+        assert_eq!(viewport_focus(&snap, 110.0, 70.0), (100.0, 50.0));
     }
 
     // parity: session-overlay.tsx:161,175-180 — a box change refits

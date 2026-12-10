@@ -3,7 +3,15 @@
 //! and backend event bridging.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
+
+// ─── pan/zoom stage (PZWIRE) ───
+use crate::mermaid_plugin::stage_replay_element;
+use crate::stage::{
+    stage_element, StageCallbacks, StageContent, StageKind, StageOpen, StageOpenCallback,
+    StageOpenRequest,
+};
 
 use gpui_kit::component::{
     h_flex,
@@ -80,6 +88,10 @@ pub struct LearnHarnessApp {
     pub models_loading: bool,
     pub settings_view: Option<Entity<SettingsView>>,
     pub plan_popup_open: bool,
+    // ─── pan/zoom stage (PZWIRE) ─── live stage state (viewport +
+    // content + measured-bounds slot); None = closed. Oracle:
+    // chat-page-owned overlay state (`session-overlay.tsx:24-28`).
+    pub stage_open: Option<StageOpen>,
     pub composer_input: Entity<TextareaState>,
     /// STT3a dictation executor (RecorderMachine + capture + batch job);
     /// logic lives in `crate::dictation`, state lives here as the single
@@ -231,6 +243,7 @@ impl LearnHarnessApp {
             models_loading: false,
             settings_view: None,
             plan_popup_open: false,
+            stage_open: None, // ─── pan/zoom stage (PZWIRE) ───
             composer_input,
             dictation: DictationExecutor::new(),
             question_draft: None,
@@ -856,6 +869,154 @@ fn composer_placeholder_for(
     }
 }
 
+// ─── pan/zoom stage (PZWIRE) ────────────────────────────────────────
+// Live wiring for `crate::stage`: open/close state, the WeakEntity
+// callback injected into every mermaid plugin, and the overlay
+// element. Oracle: `components/session-overlay.tsx` (chat page owns
+// open state, `:24-28`; Esc/X close via interaction layer,
+// `:145-148`; wheel `:185-194`; drag `:200-225`; step/fit `:226-234`).
+impl LearnHarnessApp {
+    /// Stage-open callback for mermaid plugin construction sites:
+    /// updates this view from the plugin's `&mut App` (plugin render
+    /// has no view Context — deviation D105 seam).
+    pub fn stage_open_callback(cx: &Context<Self>) -> StageOpenCallback {
+        let weak = cx.entity().downgrade();
+        Arc::new(move |request, app| {
+            let _ = weak.update(app, |this, cx| this.open_stage(request, cx));
+        })
+    }
+
+    /// Open the stage on a request (degenerate boxes refused by
+    /// `StageOpen::from_request`, no-op otherwise).
+    pub fn open_stage(&mut self, request: StageOpenRequest, cx: &mut Context<Self>) {
+        if let Some(open) = StageOpen::from_request(request) {
+            self.stage_open = Some(open);
+            cx.notify();
+        }
+    }
+
+    /// Close the stage (X button / Esc while dictation idle).
+    /// TS: `onClose` (`session-overlay.tsx:129,257`).
+    pub fn close_stage(&mut self, cx: &mut Context<Self>) {
+        if self.stage_open.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Feed measured bounds into the viewport (ResizeObserver →
+    /// refit unless user-adjusted, `session-overlay.tsx:153-180`).
+    fn sync_stage_size(&mut self) {
+        if let Some(open) = self.stage_open.as_mut() {
+            open.sync_size();
+        }
+    }
+
+    /// Build the overlay element from live state, syncing measured
+    /// size first (the measuring canvas scheduled this render via a
+    /// deferred one-frame notify; see `stage_element` docs).
+    fn render_stage_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let lh = LhTheme::global(cx).clone();
+        let open = self.stage_open.as_mut()?;
+        open.sync_size();
+
+        let weak = cx.entity().downgrade();
+        let close_weak = weak.clone();
+        let step_weak = weak.clone();
+        let fit_weak = weak.clone();
+        let wheel_weak = weak.clone();
+        let down_weak = weak.clone();
+        let move_weak = weak.clone();
+        let end_weak = weak.clone();
+        let measure_weak = weak.clone();
+        let callbacks = StageCallbacks {
+            on_close: Arc::new(move |app| {
+                let _ = close_weak.update(app, |this, cx| this.close_stage(cx));
+            }),
+            on_step: Arc::new(move |factor, app| {
+                let _ = step_weak.update(app, |this, cx| {
+                    if let Some(open) = this.stage_open.as_mut() {
+                        open.viewport.step_zoom(factor);
+                    }
+                    cx.notify();
+                });
+            }),
+            on_fit: Arc::new(move |app| {
+                let _ = fit_weak.update(app, |this, cx| {
+                    if let Some(open) = this.stage_open.as_mut() {
+                        open.viewport.fit();
+                    }
+                    cx.notify();
+                });
+            }),
+            on_wheel: Arc::new(move |fx, fy, dy, line_mode, app| {
+                let _ = wheel_weak.update(app, |this, cx| {
+                    this.sync_stage_size();
+                    if let Some(open) = this.stage_open.as_mut() {
+                        open.viewport.on_wheel_delta(fx, fy, dy, line_mode);
+                    }
+                    cx.notify();
+                });
+            }),
+            on_drag_start: Arc::new(move |x, y, app| {
+                let _ = down_weak.update(app, |this, cx| {
+                    let started = this
+                        .stage_open
+                        .as_mut()
+                        .map(|open| open.viewport.drag_start(x, y))
+                        .unwrap_or(false);
+                    if started {
+                        cx.notify();
+                    }
+                });
+            }),
+            on_drag_move: Arc::new(move |x, y, app| {
+                let _ = move_weak.update(app, |this, cx| {
+                    if let Some(open) = this.stage_open.as_mut() {
+                        if open.viewport.is_panning() {
+                            open.viewport.drag_move(x, y);
+                            cx.notify();
+                        }
+                    }
+                });
+            }),
+            on_drag_end: Arc::new(move |app| {
+                let _ = end_weak.update(app, |this, cx| {
+                    if let Some(open) = this.stage_open.as_mut() {
+                        if open.viewport.is_panning() {
+                            open.viewport.drag_end();
+                            cx.notify();
+                        }
+                    }
+                });
+            }),
+            measure_bounds: Some(open.bounds.clone()),
+            // Bounds changed during prepaint: defer the notify to
+            // after the frame (never notify mid-paint), exactly once
+            // per change — the next prepaint sees equal bounds and
+            // stays silent, so size feedback converges.
+            on_measure_changed: Arc::new(move |window, _app| {
+                let weak = measure_weak.clone();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                });
+            }),
+        };
+
+        let child = match &open.content {
+            StageContent::Diagram { plan, prose_font } => {
+                stage_replay_element(plan, prose_font.clone())
+            }
+        };
+        Some(stage_element(
+            child,
+            &open.viewport,
+            StageKind::Diagram,
+            &lh,
+            &callbacks,
+        ))
+    }
+}
+
 impl Render for LearnHarnessApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.scroll_bottom_frames > 0 {
@@ -875,6 +1036,14 @@ impl Render for LearnHarnessApp {
         if self.dictation.phase() != lh_core::dictation::RecorderPhase::Idle {
             self.ensure_meter_tick(cx);
         }
+
+        // ─── pan/zoom stage (PZWIRE) ─── the stage is session-scoped
+        // (oracle `session-overlay.tsx:13-28`): only mounted inside
+        // the chat session area; leaving the chat route closes it.
+        if !matches!(self.route, Route::Chat(_)) {
+            self.stage_open = None;
+        }
+        let stage_overlay = self.render_stage_overlay(cx);
 
         let main_pane: AnyElement = match &self.route {
             Route::Home => render_home_screen(self, cx).into_any_element(),
@@ -899,7 +1068,14 @@ impl Render for LearnHarnessApp {
                                 .min_h_0()
                                 .w_full()
                                 .child(render_transcript(self, view, cx))
-                                .child(render_session_dock_overlay(self, cx)),
+                                .child(render_session_dock_overlay(self, cx))
+                                // ─── pan/zoom stage (PZWIRE) ─── session-scoped
+                                // overlay: absolute sibling of the transcript
+                                // inside the session area (never covers the
+                                // top bar/sidebar — oracle `:241-245`).
+                                .when_some(stage_overlay, |el, s| {
+                                    el.child(div().absolute().inset_0().child(s))
+                                }),
                         )
                         .when(self.plan_popup_open, |el| {
                             el.child(render_plan_popup(view, cx))
@@ -951,6 +1127,25 @@ impl Render for LearnHarnessApp {
                         this.cancel_dictation(cx);
                     }
                     crate::dictation::DictationKeyAction::None => {}
+                }
+            }))
+            // ─── pan/zoom stage (PZWIRE) ─── Esc closes the stage
+            // only while dictation is idle (dictation cancel wins
+            // while active — its handler above claims Esc first in
+            // that state; this handler independently rechecks).
+            // TS: interaction-layer Esc close
+            // (`session-overlay.tsx:145-148`, onClose at `:147`).
+            // No backdrop-click close: the oracle overlay root has
+            // no click handler (`:236-250`) — X/Esc only.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                let key = &event.keystroke.key;
+                let is_escape =
+                    key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc");
+                let dictation_active =
+                    this.dictation.phase() != lh_core::dictation::RecorderPhase::Idle;
+                if is_escape && !dictation_active && this.stage_open.is_some() {
+                    cx.stop_propagation();
+                    this.close_stage(cx);
                 }
             }))
             .child(

@@ -482,6 +482,37 @@ mod tests {
     }
 
     #[test]
+    fn outlined_route_takes_surface_fill_from_main_bkg() {
+        // parity: spec/spikes/merman.md — VIS probe 10 Dec 2026,
+        // /tmp/opencode/lh-vis/REPORT.md §6 (MERMAID-CONTRAST). The outlined
+        // route shares the prepared source, so the surface `mainBkg` must
+        // reach its node fills too (bisected: classic theme staging derives
+        // mainBkg=white/#ECECFF from primaryColor alone — never the surface).
+        let theme = MermaidTheme {
+            surface: "#1a1d23".into(),
+            fg: "#e8edf5".into(),
+            ..MermaidTheme::default()
+        };
+        let src = "flowchart TD\n    A[Start] --> B{Math ok?}\n    B -->|yes| C[Render block]\n    B -->|no| D[Fallback text]\n    C --> E[Done]";
+        let prepared = crate::prepare::prepare(src, &theme, &RenderContext::default());
+        assert!(
+            prepared.text.contains("mainBkg: '#1a1d23'"),
+            "{}",
+            prepared.text
+        );
+        let renderer = outlined_renderer().as_ref().expect("outlined renderer");
+        let out = renderer
+            .render_outlined_svg(&prepared.text)
+            .expect("flowchart renders outlined for comparison");
+        let svg = out.svg().to_lowercase();
+        assert!(
+            svg.contains("#1a1d23"),
+            "outlined node fill must be the surface token: {:.300}",
+            out.svg()
+        );
+    }
+
+    #[test]
     fn outlined_route_carries_no_typed_draw_list() {
         let out = render(
             "mindmap\n  root((mind))\n    A\n    B",

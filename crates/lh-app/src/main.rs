@@ -9,6 +9,7 @@ mod assets;
 mod composer;
 mod dictation;
 mod format;
+mod graph_view;
 mod home;
 mod math_plugin;
 mod mermaid_plugin;

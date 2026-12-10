@@ -368,6 +368,174 @@ fn theme_tokens_reach_preparation_and_payload() {
     assert_eq!(pr.view_box, tr.view_box);
 }
 
+/// VIS probe chart (`/tmp/opencode/lh-vis/REPORT.md` §4/§6): the exact
+/// flowchart whose dark-theme nodes rendered white-on-white.
+const VIS_PROBE: &str = "flowchart TD\n    A[Start] --> B{Math ok?}\n    B -->|yes| C[Render block]\n    B -->|no| D[Fallback text]\n    C --> E[Done]";
+
+fn dark_theme() -> MermaidTheme {
+    // Dark `--card`/`--foreground` shape: near-black bg, dark surface,
+    // near-white fg (VIS pixel probe: text srgb(232,237,245)).
+    MermaidTheme {
+        bg: "#101216".into(),
+        fg: "#e8edf5".into(),
+        muted: "#8d94a3".into(),
+        line: "#3a4152".into(),
+        surface: "#1a1d23".into(),
+        surface_alt: "#22262f".into(),
+        border: "#333a47".into(),
+        accent: "#7aa2f7".into(),
+        font: "sans-serif".into(),
+        ..MermaidTheme::default()
+    }
+}
+
+fn light_theme() -> MermaidTheme {
+    MermaidTheme {
+        bg: "#ffffff".into(),
+        fg: "#1a1d23".into(),
+        muted: "#6b7280".into(),
+        line: "#9aa3b2".into(),
+        surface: "#f2f4f8".into(),
+        surface_alt: "#e8ecf2".into(),
+        border: "#c9cfda".into(),
+        accent: "#3366cc".into(),
+        font: "sans-serif".into(),
+        ..MermaidTheme::default()
+    }
+}
+
+fn rgb(c: lh_ui_mermaid::draw_list::DrawColor) -> (u8, u8, u8) {
+    (
+        c.red.round() as u8,
+        c.green.round() as u8,
+        c.blue.round() as u8,
+    )
+}
+
+/// Every filled paint color on `DrawRole::Node` shape items, in order.
+fn node_shape_fills(r: &lh_ui_mermaid::RenderedDiagram) -> Vec<(u8, u8, u8)> {
+    use lh_ui_mermaid::draw_list::{DrawItem, DrawRole};
+    let typed = r.draw_list_typed.as_ref().expect("typed draw list");
+    let mut fills = Vec::new();
+    for group in typed.groups() {
+        if group.role != DrawRole::Node {
+            continue;
+        }
+        for item in &group.items {
+            let paint = match item {
+                DrawItem::Rect { paint, .. }
+                | DrawItem::Circle { paint, .. }
+                | DrawItem::Ellipse { paint, .. }
+                | DrawItem::Polygon { paint, .. } => Some(paint),
+                DrawItem::Path(p) => Some(&p.paint),
+                DrawItem::WindowedPath { path, .. } => Some(&path.paint),
+                DrawItem::Text(_) | DrawItem::TextRuns(_) => None,
+            };
+            if let Some(fill) = paint.and_then(|p| p.fill) {
+                fills.push(rgb(fill));
+            }
+        }
+    }
+    fills
+}
+
+/// Every text fill color on `DrawRole::Node` text items, in order.
+fn node_text_fills(r: &lh_ui_mermaid::RenderedDiagram) -> Vec<(u8, u8, u8)> {
+    use lh_ui_mermaid::draw_list::{DrawItem, DrawRole};
+    let typed = r.draw_list_typed.as_ref().expect("typed draw list");
+    let mut fills = Vec::new();
+    for group in typed.groups() {
+        if group.role != DrawRole::Node {
+            continue;
+        }
+        for item in &group.items {
+            match item {
+                DrawItem::Text(t) => fills.push(rgb(t.style.fill)),
+                DrawItem::TextRuns(runs) => fills.push(rgb(runs.style.fill)),
+                _ => {}
+            }
+        }
+    }
+    fills
+}
+
+#[test]
+fn dark_theme_flowchart_nodes_fill_with_surface_not_white() {
+    // parity: spec/spikes/merman.md — VIS probe 10 Dec 2026,
+    // /tmp/opencode/lh-vis/REPORT.md §6. Regression: on the dark theme the
+    // DrawList node fill was srgb(255,255,255) against fg
+    // srgb(232,237,245) (≈1.15:1, labels invisible) because the wrapper
+    // authored only `primaryColor`, which merman's compact flowchart
+    // scene ignores for node fill (it reads `themeVariables.mainBkg`).
+    let r = match render(VIS_PROBE, &dark_theme(), &ctx()) {
+        RenderOutcome::Rendered(r) => *r,
+        other => panic!("expected Rendered, got {}", kind_name(&other)),
+    };
+    assert_eq!(r.route, RenderRoute::DrawList);
+    assert!(
+        r.prepared_source.contains("mainBkg: '#1a1d23'"),
+        "{}",
+        r.prepared_source
+    );
+    let fills = node_shape_fills(&r);
+    assert!(!fills.is_empty(), "expected filled node shapes");
+    assert!(
+        fills.iter().all(|&f| f == (0x1a, 0x1d, 0x23)),
+        "dark node fill must be the surface token #1a1d23, got {fills:?}"
+    );
+    assert!(
+        !fills.contains(&(255, 255, 255)),
+        "dark node fill must not be white (VIS §6 defect): {fills:?}"
+    );
+    let texts = node_text_fills(&r);
+    assert!(!texts.is_empty(), "expected node labels");
+    assert!(
+        texts.iter().all(|&f| f == (232, 237, 245)),
+        "dark node text must be the fg token #e8edf5, got {texts:?}"
+    );
+    assert_interactions_nulled(r.draw_list.as_ref().expect("draw_list present"));
+}
+
+#[test]
+fn light_theme_flowchart_fill_is_surface_and_geometry_matches_dark() {
+    // parity: spec/spikes/merman.md — VIS probe 10 Dec 2026,
+    // /tmp/opencode/lh-vis/REPORT.md §6. Light theme keeps working (fill
+    // follows the light surface token, dark text on it) and themeVariables
+    // must not move geometry: light/dark/default viewBoxes are identical
+    // for the same source.
+    let dark = match render(VIS_PROBE, &dark_theme(), &ctx()) {
+        RenderOutcome::Rendered(r) => *r,
+        other => panic!("expected Rendered, got {}", kind_name(&other)),
+    };
+    let light = match render(VIS_PROBE, &light_theme(), &ctx()) {
+        RenderOutcome::Rendered(r) => *r,
+        other => panic!("expected Rendered, got {}", kind_name(&other)),
+    };
+    let fills = node_shape_fills(&light);
+    assert!(!fills.is_empty(), "expected filled node shapes");
+    assert!(
+        fills.iter().all(|&f| f == (0xf2, 0xf4, 0xf8)),
+        "light node fill must be the surface token #f2f4f8, got {fills:?}"
+    );
+    let texts = node_text_fills(&light);
+    assert!(
+        texts.iter().all(|&f| f == (0x1a, 0x1d, 0x23)),
+        "light node text must be the fg token #1a1d23, got {texts:?}"
+    );
+    assert_eq!(
+        dark.view_box, light.view_box,
+        "viewBox must not change across themes (spike invariant)"
+    );
+    let plain = match render(VIS_PROBE, &theme(), &ctx()) {
+        RenderOutcome::Rendered(r) => *r,
+        other => panic!("expected Rendered, got {}", kind_name(&other)),
+    };
+    assert_eq!(
+        plain.view_box, dark.view_box,
+        "viewBox must not change vs the unthemed render"
+    );
+}
+
 #[test]
 fn cache_hits_evicts_and_keys_theme() {
     let cache = MermaidCache::new(2);

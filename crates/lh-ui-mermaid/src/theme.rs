@@ -36,7 +36,14 @@ pub const FONT_SIZE_PX: f64 = 16.0;
 /// | field | themeVariables key |
 /// |---|---|
 /// | `bg` (`--pele-bg`) | `background` |
-/// | `surface` (`--pele-surface`) | `primaryColor` |
+/// | `surface` (`--pele-surface`) | `primaryColor`, `mainBkg` |
+///
+/// `mainBkg` is load-bearing, not redundant: merman's compact flowchart
+/// scene paints node fills from `mainBkg` and ignores `primaryColor` for
+/// the fill (staging it to white), which made dark-theme node labels
+/// invisible (MERMAID-CONTRAST, VIS probe 10 Dec 2026,
+/// `/tmp/opencode/lh-vis/REPORT.md` §6). `primaryColor` still feeds the
+/// families/roles that do read it.
 /// | `surface_alt` (`--pele-surface-alt`) | `secondaryColor` |
 /// | `fg` (`--pele-fg`) | `primaryTextColor`, `textColor` |
 /// | `line` (`--pele-line`) | `lineColor` |

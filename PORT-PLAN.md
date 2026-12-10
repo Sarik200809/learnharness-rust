@@ -439,7 +439,24 @@ only; app_view hookup next wave by design, mirroring the stage.rs
 precedent), visual-verification probe (scratch LH_DATA_DIR only, debug
 build jobs=2, never touch/rebuild the installed app in
 `~/.local/share/lh-rust`; timeboxed environment report if headless
-capture is impossible).
+capture is impossible). Agents: PZ-wire `ses_da0a39541ffebNFTTUJcfC6oQ5`,
+graph-UI `ses_da0a39540ffe4GQM3muJcsr4F9`, VIS `ses_da0a3953fffeDdNoojYJrJRpUO`.
+VIS done: headless sway+grim capture WORKED (`/tmp/opencode/lh-vis/`,
+recipe reusable as standing gate). Math inline+block render correctly
+(baselines sane at 200% crop). **Mermaid defect found:** node fill white +
+text near-white on dark theme (~1.15:1, pixel-probed) — fix agent
+`ses_da09fdf17ffe98MG64Nq5SwixB` on lh-ui-mermaid (fill ignores surface
+token on DrawList route, hypothesis). Re-capture with same seed after fix.
+
+Status (10 Dec 2026): VIS re-capture pending post-commit. Wave 2 landed:
+PZ-wire (click callback at 6 sites, measuring-canvas size feed, wheel/drag/
+step/fit live in stage overlay; runtime paint loop unverified — no input
+injection headless), graph-UI phase-1 component (`graph_view.rs`, projection
++ canvas + oracle empty state; app_view hookup next wave), mermaid contrast
+fix (`mainBkg` emission in lh-ui-mermaid prepare; fill now surface token,
+geometry pinned identical; stroke token gap D117). Deviations D117–D120.
+Next queue: graph hookup (app_view/home), stage live-check via VIS harness
+if input injection becomes available, S2 (gated OD-1).
 
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
