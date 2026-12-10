@@ -931,8 +931,13 @@ async fn compact(app: &App, deps: CompactionDeps, chat_id: &str) {
             .map_err(|e| e.to_string())?;
         drop(_guard);
         // Notify-then-fetch: the record gained the marker (the
-        // client's dividers appear) — TS `record-changed` analogue.
+        // client's dividers appear). parity: compaction.ts:291 emits
+        // `record-changed` after the marker + usage writes, before
+        // the finally `compaction-changed {running:false}`.
         app.emit(AppEvent::Updated {
+            chat_id: chat_id.to_string(),
+        });
+        app.emit(AppEvent::RecordChanged {
             chat_id: chat_id.to_string(),
         });
         Ok(())

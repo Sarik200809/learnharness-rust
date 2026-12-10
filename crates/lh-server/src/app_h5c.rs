@@ -507,8 +507,9 @@ pub(crate) fn take_parked_dismissal(app: &App, chat_id: &str) -> Option<DismissI
 /// Apply the chat's parked dismissal against the CURRENT record (TS
 /// `applyParkedDismissal`, dismissal-park.ts:69-87): validation at
 /// apply time; a refusal means the dismissed thing never materialized
-/// — the park drops silently. Emits `Updated` (the `record-changed`
-/// analogue) exactly when something was written. Drains from
+/// — the park drops silently. Emits `Updated` +
+/// [`AppEvent::RecordChanged`] exactly when something was written.
+/// Drains from
 /// `crate::turn::spawn_turn`'s settlement tail.
 pub(crate) async fn apply_parked_dismissal(app: &App, chat_id: &str) {
     let Some(input) = take_parked_dismissal(app, chat_id) else {
@@ -539,6 +540,11 @@ pub(crate) async fn apply_parked_dismissal(app: &App, chat_id: &str) {
         return;
     }
     app.emit(AppEvent::Updated {
+        chat_id: chat_id.to_string(),
+    });
+    // parity: dismissal-park.ts:82 — `record-changed` exactly when
+    // something was written (the save above), before turn-settled.
+    app.emit(AppEvent::RecordChanged {
         chat_id: chat_id.to_string(),
     });
 }
@@ -589,6 +595,11 @@ impl App {
             .save(&record)
             .map_err(|e| AppError::Store(e.to_string()))?;
         self.emit(AppEvent::Updated {
+            chat_id: chat_id.to_string(),
+        });
+        // parity: app/api/chats/[id]/dismiss/route.ts:80 — the
+        // turn-less write-ahead emits `record-changed` post-save.
+        self.emit(AppEvent::RecordChanged {
             chat_id: chat_id.to_string(),
         });
         Ok(DismissOutcome::Done)

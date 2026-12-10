@@ -59,6 +59,11 @@ pub const ERR_CUSTOM_UNCONFIGURED: &str = "Set up the transcription server";
 /// keyed Deepgram records stream instead of refusing.
 pub const ERR_DEEPGRAM_NOT_YET: &str =
     "Deepgram dictation is not available in the desktop app yet.";
+/// Parakeet model not ready (missing or downloading). TS:
+/// `DictationSetupError("Download the Parakeet speech model", "dictation")`
+/// (`components/dictation-engines.ts:209`); refuses before the mic, no
+/// fallback engine (`components/dictation-engines.ts:198,206-209`).
+pub const ERR_PARAKEET_MODEL_NOT_DOWNLOADED: &str = "Download the Parakeet speech model";
 
 // ─── capture seam (assessment §5) ───────────────────────────────────────────
 
@@ -719,6 +724,10 @@ pub struct RecordingSnapshot {
     pub custom_model: String,
     pub groq_model: String,
     pub deepgram_key_present: bool,
+    /// STT4d gate: Parakeet model downloaded (status `ready`). `false`
+    /// covers both `missing` and `downloading` — the oracle refuses any
+    /// state other than `"ready"` (`components/dictation-engines.ts:209`).
+    pub parakeet_model_ready: bool,
     pub keys_present: Vec<String>,
 }
 
@@ -751,12 +760,26 @@ pub struct DictationRefusal {
     pub setup: bool,
 }
 
+// ─── STT4d gate ─────────────────────────────────────────────────────────────
+
+/// Parakeet readiness derived from the backend model status: only
+/// `ready` passes; `missing` and `downloading` both refuse (oracle
+/// `status.model?.state !== "ready"`, `components/dictation-engines.ts:209`).
+/// parity: learnharness/components/dictation-engines.ts:206-209 — spec 06 §2.10
+pub(crate) fn parakeet_model_ready(status: &lh_server::local_stt::LocalSttStatus) -> bool {
+    matches!(
+        status.state,
+        lh_server::local_stt::LocalSttModelState::Ready
+    )
+}
+
 /// Refuse missing setup before opening the mic, mirroring
 /// `startDictationSession` (`components/dictation-engines.ts:198-218`):
 /// no engine, keyless Deepgram, unconfigured custom, missing cloud key —
-/// and Parakeet (backend honestly unavailable until STT4, message from
-/// the backend constant). Keyed Deepgram passes the gate (STT3b streams
-/// it); the batch-only entry refuses it separately for lack of an opener.
+/// and Parakeet whose model is not `ready` (STT4d: status-aware, oracle
+/// client string, setup deep-link like the keyless refusal). Keyed
+/// Deepgram passes the gate (STT3b streams it); the batch-only entry
+/// refuses it separately for lack of an opener.
 fn pre_mic_refusal(snapshot: &RecordingSnapshot) -> Option<DictationRefusal> {
     let setup = |message: &str| {
         Some(DictationRefusal {
@@ -773,7 +796,13 @@ fn pre_mic_refusal(snapshot: &RecordingSnapshot) -> Option<DictationRefusal> {
                 setup(ERR_KEYLESS_DEEPGRAM)
             }
         }
-        Some(DictationEngine::Parakeet) => setup(lh_server::stt::PARAKEET_UNAVAILABLE_MESSAGE),
+        Some(DictationEngine::Parakeet) => {
+            if snapshot.parakeet_model_ready {
+                None
+            } else {
+                setup(ERR_PARAKEET_MODEL_NOT_DOWNLOADED)
+            }
+        }
         Some(DictationEngine::Custom) => {
             if snapshot.custom_base_url.is_empty() || snapshot.custom_model.is_empty() {
                 setup(ERR_CUSTOM_UNCONFIGURED)
@@ -1965,16 +1994,18 @@ mod tests {
     // `test` proc-macro over the builtin #[test] (recursion-limit error).
     use super::{
         destination_for_question_state, destination_for_reveal_pending, dictation_key_action,
-        downmix_mono, meter_cell_height_px, pre_mic_refusal, run_deepgram_forwarder, AudioCapture,
-        BatchSink, CaptureError, CapturePipeline, DictationDestination, DictationExecutor,
-        DictationKeyAction, FrameSink, LinearResampler, MeterRing, RecordingSnapshot, RevealGate,
-        StreamCmd, StreamingOpener, StreamingSink, SubmitGate, ERR_CUSTOM_UNCONFIGURED,
-        ERR_DEEPGRAM_NOT_YET, ERR_KEYLESS_DEEPGRAM, ERR_MIC_DENIED, ERR_NO_ENGINE, METER_CELLS,
+        downmix_mono, meter_cell_height_px, parakeet_model_ready, pre_mic_refusal,
+        run_deepgram_forwarder, AudioCapture, BatchSink, CaptureError, CapturePipeline,
+        DictationDestination, DictationExecutor, DictationKeyAction, FrameSink, LinearResampler,
+        MeterRing, RecordingSnapshot, RevealGate, StreamCmd, StreamingOpener, StreamingSink,
+        SubmitGate, ERR_CUSTOM_UNCONFIGURED, ERR_DEEPGRAM_NOT_YET, ERR_KEYLESS_DEEPGRAM,
+        ERR_MIC_DENIED, ERR_NO_ENGINE, ERR_PARAKEET_MODEL_NOT_DOWNLOADED, METER_CELLS,
     };
     use lh_core::dictation::{
         join_dictation, DictationEngine, DictationTransportError, RecorderEffect, RecorderPhase,
         DICTATION_MAX_PCM_BYTES,
     };
+    use lh_server::local_stt::{LocalSttModelState, LocalSttStatus};
     use lh_server::stt::{
         DeepgramConn, DeepgramMint, DeepgramRecv, DeepgramSessionConfig, DeepgramSessionHandle,
         DeepgramSocket,
@@ -2079,6 +2110,7 @@ mod tests {
             custom_model: String::new(),
             groq_model: "whisper-large-v3-turbo".into(),
             deepgram_key_present: false,
+            parakeet_model_ready: false,
             keys_present: vec!["GROQ_API_KEY".into()],
         }
     }
@@ -2249,7 +2281,7 @@ mod tests {
                 (no_engine, ERR_NO_ENGINE),
                 (deepgram_keyless, ERR_KEYLESS_DEEPGRAM),
                 (deepgram_keyed, ERR_DEEPGRAM_NOT_YET),
-                (parakeet, lh_server::stt::PARAKEET_UNAVAILABLE_MESSAGE),
+                (parakeet, ERR_PARAKEET_MODEL_NOT_DOWNLOADED),
                 (custom_empty, ERR_CUSTOM_UNCONFIGURED),
                 (openai_keyless, "Dictation needs an OpenAI API key"),
                 (groq_keyless, "Dictation needs a Groq API key"),
@@ -2282,6 +2314,105 @@ mod tests {
         keyed.engine = Some(DictationEngine::Deepgram);
         keyed.deepgram_key_present = true;
         assert!(pre_mic_refusal(&keyed).is_none());
+    }
+
+    // ─── STT4d gate ─────────────────────────────────────────────────────────
+
+    fn parakeet_snapshot(parakeet_model_ready: bool) -> RecordingSnapshot {
+        RecordingSnapshot {
+            engine: Some(DictationEngine::Parakeet),
+            language: "en".into(),
+            custom_base_url: String::new(),
+            custom_model: String::new(),
+            groq_model: String::new(),
+            deepgram_key_present: false,
+            parakeet_model_ready,
+            keys_present: vec![],
+        }
+    }
+
+    fn parakeet_status(state: LocalSttModelState) -> LocalSttStatus {
+        LocalSttStatus {
+            state,
+            total_bytes: 670_576_784,
+            id: "parakeet-tdt-0.6b-v3-int8".into(),
+            label: "Parakeet v3".into(),
+        }
+    }
+
+    // parity: learnharness/components/dictation-engines.ts:206-209 — spec 06 §2.10
+    #[test]
+    fn parakeet_missing_and_downloading_refuse_before_mic() {
+        // Both non-ready states derive `false` and refuse through the
+        // production toggle entry (`DictationExecutor::start`, the batch
+        // arm of `toggle_dictation`): oracle client string, setup class
+        // (Settings deep-link), capture never opens, no fallback engine.
+        for state in [
+            LocalSttModelState::Missing { error: None },
+            LocalSttModelState::Downloading {
+                received_bytes: 123,
+            },
+        ] {
+            let ready = parakeet_model_ready(&parakeet_status(state));
+            assert!(!ready, "only ready passes the gate");
+            let starts = Arc::new(AtomicUsize::new(0));
+            let mut exec = DictationExecutor::new();
+            let capture =
+                ScriptedCapture::with_probe(1, 16000, vec![vec![0.0; 16]], Arc::clone(&starts));
+            let refusal = exec
+                .start(parakeet_snapshot(ready), Box::new(capture))
+                .expect_err("must refuse before the mic");
+            assert_eq!(refusal.message, ERR_PARAKEET_MODEL_NOT_DOWNLOADED);
+            assert!(refusal.setup, "setup/deep-link class: {refusal:?}");
+            assert!(exec.error_is_setup());
+            assert_eq!(exec.error(), Some(ERR_PARAKEET_MODEL_NOT_DOWNLOADED));
+            assert_eq!(exec.phase(), RecorderPhase::Idle);
+            assert_eq!(
+                starts.load(Ordering::SeqCst),
+                0,
+                "capture must never open on refusal"
+            );
+        }
+    }
+
+    // parity: learnharness/components/dictation-engines.ts:206-209 — spec 06 §2.10
+    #[test]
+    fn parakeet_ready_proceeds_through_batch_path() {
+        assert!(parakeet_model_ready(&parakeet_status(
+            LocalSttModelState::Ready
+        )));
+        assert!(pre_mic_refusal(&parakeet_snapshot(true)).is_none());
+        let starts = Arc::new(AtomicUsize::new(0));
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start(
+                parakeet_snapshot(true),
+                Box::new(ScriptedCapture::with_probe(
+                    1,
+                    16000,
+                    vec![vec![0.25; 4000]],
+                    Arc::clone(&starts),
+                )),
+            )
+            .expect("ready parakeet starts");
+        assert_eq!(starts.load(Ordering::SeqCst), 1, "capture opens once ready");
+        assert_eq!(exec.phase(), RecorderPhase::Recording);
+        let job = exec.stop().expect("job");
+        assert_eq!(job.generation, gen);
+        assert_eq!(job.engine_id, "parakeet");
+        assert_eq!(job.config["engine"], "parakeet");
+        assert!(!job.pcm.is_empty() && job.pcm.len() % 2 == 0);
+        // Batch settle, driven as the existing batch tests drive it:
+        // the transcript appends exactly once.
+        let effects = exec.on_batch_settled(gen, Ok("on device words".into()));
+        assert_eq!(
+            effects,
+            vec![RecorderEffect::AppendText {
+                dest: "main".into(),
+                text: "on device words".into(),
+            }]
+        );
+        assert_eq!(exec.phase(), RecorderPhase::Idle);
     }
 
     #[test]
@@ -2474,6 +2605,7 @@ mod tests {
             custom_model: String::new(),
             groq_model: String::new(),
             deepgram_key_present: key_present,
+            parakeet_model_ready: false,
             keys_present: vec![],
         }
     }

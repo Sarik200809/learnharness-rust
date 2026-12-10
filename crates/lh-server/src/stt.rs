@@ -498,7 +498,7 @@ pub const PARAKEET_UNAVAILABLE_MESSAGE: &str = "The on-device speech model is no
 
 const STALE_MESSAGE: &str =
     "Dictation settings changed during recording. Record again with the current settings.";
-const GENERIC_TRANSCRIPTION_FAILURE: &str =
+pub(crate) const GENERIC_TRANSCRIPTION_FAILURE: &str =
     "Transcription could not be completed. Check your dictation provider settings and try again.";
 
 /// The immutable per-recording dictation configuration, captured when the
@@ -736,8 +736,9 @@ pub trait LocalTranscriber: Send + Sync {
     async fn transcribe(&self, pcm: &[i16]) -> Result<String, SttError>;
 }
 
-/// The until-STT4 production local transcriber: honestly unavailable with
-/// the TS model-missing message — never a silent cloud substitution.
+/// Honestly-unavailable local transcriber with the TS model-missing
+/// message — never a silent cloud substitution. Retained for tests;
+/// production uses the App-owned `LocalSttService` (STT4b).
 #[derive(Debug, Default)]
 pub struct UnavailableLocalTranscriber;
 
@@ -760,10 +761,13 @@ impl BatchDeps {
         Self { fetch, local }
     }
 
-    pub fn production() -> Self {
+    /// Production deps: reqwest upload + the caller's on-device
+    /// `LocalTranscriber` (the App-owned `LocalSttService`, STT4b —
+    /// one production call site, `App::transcribe_batch`).
+    pub fn production(local: Arc<dyn LocalTranscriber>) -> Self {
         Self {
             fetch: Arc::new(ReqwestBatchFetch::new()),
-            local: Arc::new(UnavailableLocalTranscriber),
+            local,
         }
     }
 }

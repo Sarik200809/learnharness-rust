@@ -1173,3 +1173,45 @@ async fn production_gate_summarizer_spends_summary_script_then_turn() {
         "both scripts spent: summary first, turn second"
     );
 }
+
+// parity: learnharness/src/server/compaction.ts:291 — spec 03 §2.3.
+// The compaction settle emits the distinct `RecordChanged` bus event
+// (D89) after the marker write and before `compaction-changed
+// {running:false}`; a failed compaction emits neither.
+#[tokio::test]
+async fn settle_emits_record_changed_before_running_false() {
+    let (app, _dir, data) = app_with(vec![], true).await;
+    over_threshold_seed(&data, "chat_record");
+    let summarizer = Arc::new(TestSummarizer::new());
+    let mut rx = app.subscribe();
+    app.ensure_compacted(deps_of(summarizer.clone(), 40_000), "chat_record")
+        .await;
+
+    let mut shape: Vec<String> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remain.is_zero(), "never saw compaction-changed false");
+        match tokio::time::timeout(remain, rx.recv()).await {
+            Ok(Ok(AppEvent::CompactionChanged { chat_id, running }))
+                if chat_id == "chat_record" =>
+            {
+                shape.push(if running {
+                    "true".into()
+                } else {
+                    "false".into()
+                });
+                if !running {
+                    break;
+                }
+            }
+            Ok(Ok(AppEvent::RecordChanged { chat_id })) if chat_id == "chat_record" => {
+                shape.push("record-changed".into())
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => break,
+            Err(_) => break,
+        }
+    }
+    assert_eq!(shape, ["true", "record-changed", "false"]);
+}

@@ -4,7 +4,10 @@
 //! frames, `: ping` every 25s, ui-stream headers. Mapping from
 //! `AppEvent` (H1 design): `Streaming`/`Updated` drop (no TS
 //! equivalent on this bus), `TurnSettled` drops its error,
-//! `ExtractionChanged` speaks `activity-changed {}`; a lagged or
+//! `ExtractionChanged` and `ActivityChanged` speak
+//! `activity-changed {}`, `RecordChanged` speaks
+//! `record-changed {chatId}` at its TS-parity emission sites only,
+//! `SourcesChanged` speaks `sources-changed {}`; a lagged or
 //! closed broadcast ends the stream (the client resyncs on reconnect).
 
 use axum::extract::State;
@@ -26,6 +29,9 @@ fn map_app_event(event: &AppEvent) -> Option<(&'static str, String)> {
         ),
         AppEvent::JobsChanged { chat_id } => ("jobs-changed", json!({ "chatId": chat_id })),
         AppEvent::ExtractionChanged { .. } => ("activity-changed", json!({})),
+        AppEvent::ActivityChanged => ("activity-changed", json!({})),
+        AppEvent::RecordChanged { chat_id } => ("record-changed", json!({ "chatId": chat_id })),
+        AppEvent::SourcesChanged => ("sources-changed", json!({})),
         AppEvent::SideChatsChanged { chat_id } => {
             ("side-chats-changed", json!({ "chatId": chat_id }))
         }
@@ -68,4 +74,52 @@ pub async fn get_events(State(state): State<HttpState>) -> Response {
         HeaderValue::from_static("no"),
     );
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_app_event;
+    use lh_server::AppEvent;
+
+    // parity: learnharness/src/core/events.ts:21,25,31 — bus names and
+    // payloads for the D84/D89 variants; Streaming/Updated stay dropped.
+    #[test]
+    fn new_variants_map_to_ts_bus_names() {
+        assert_eq!(
+            map_app_event(&AppEvent::RecordChanged {
+                chat_id: "chat_1".into(),
+            }),
+            Some(("record-changed", r#"{"chatId":"chat_1"}"#.to_string()))
+        );
+        assert_eq!(
+            map_app_event(&AppEvent::SourcesChanged),
+            Some(("sources-changed", "{}".to_string()))
+        );
+        assert_eq!(
+            map_app_event(&AppEvent::ActivityChanged),
+            Some(("activity-changed", "{}".to_string()))
+        );
+        // Extraction sites keep speaking activity-changed (no double-emit
+        // change); Updated/Streaming remain dropped on this bus.
+        assert_eq!(
+            map_app_event(&AppEvent::ExtractionChanged {
+                chat_id: "chat_1".into(),
+                running: true,
+            }),
+            Some(("activity-changed", "{}".to_string()))
+        );
+        assert_eq!(
+            map_app_event(&AppEvent::Updated {
+                chat_id: "chat_1".into(),
+            }),
+            None
+        );
+        assert_eq!(
+            map_app_event(&AppEvent::Streaming {
+                chat_id: "chat_1".into(),
+                text: "hi".into(),
+            }),
+            None
+        );
+    }
 }

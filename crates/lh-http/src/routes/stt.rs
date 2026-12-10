@@ -8,16 +8,21 @@
 //! `app/api/stt/transcribe/[engine]/route.ts` + `src/server/batch-stt.ts`
 //! — spec 03 Appendix A (STT rows). All service logic lives in
 //! `lh-server` (`App::mint_deepgram_token`, `App::set_custom_stt_key`,
+//! `App::parakeet_model_status` / `parakeet_model_download` /
+//! `parakeet_model_remove`,
 //! `App::transcribe_batch`); these handlers only map envelopes, headers,
 //! the bounded bodies, and the in-handler `apiRequestRefusal` law the TS
 //! credential/batch routes re-check (the router-level guard has already
 //! run in production; the token and local routes check nothing in TS).
 //!
 //! Modulation notes (deviations to record in `spec/parity-deviations.md`):
-//! - No Parakeet engine exists in Rust yet (D62, spike-gated STT4): the
-//!   local faces answer the TS absent-model status and never start a
-//!   download or a removal, so TS's 409 removal-in-progress and 500
-//!   remove-failure shapes are unreachable until an engine state exists.
+//! - The local faces delegate to the real `LocalSttService` (STT4c,
+//!   discharging D81): GET is status-only, POST starts the download
+//!   fire-and-forget (409 `{"error":"Model removal is in progress"}`
+//!   while a removal runs, `http.ts:32`), DELETE awaits removal (500
+//!   `{"error":"Could not remove the on-device speech model"}` on
+//!   filesystem failure, `http.ts:48`). Parakeet *transcription* runs
+//!   through the STT4b worker supervisor (D62 discharged).
 //! - Client-abort 499s (`Credential request cancelled.` / `Dictation
 //!   cancelled.`) are not shaped: axum/hyper expose no TS-equivalent
 //!   `request.signal` at those seams. A batch body that cannot be read
@@ -32,6 +37,7 @@ use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use lh_core::custom_provider_auth::normalize_base_url;
 use lh_core::dictation::{DictationEngine, DICTATION_MAX_PCM_BYTES};
+use lh_server::local_stt::LocalSttStatus;
 use lh_server::stt::SttError;
 use serde_json::{json, Value};
 
@@ -189,58 +195,57 @@ pub async fn delete_custom_key(State(state): State<HttpState>, req: Request<Body
 
 // ─── /api/stt/local + /api/stt/local/model ──────────────────────────────────
 
-/// TS `PARAKEET_V3.id` (`src/server/local-stt/model.ts:25`).
-const PARAKEET_MODEL_ID: &str = "parakeet-tdt-0.6b-v3-int8";
-/// TS `PARAKEET_V3.label` (`model.ts:26`).
-const PARAKEET_MODEL_LABEL: &str = "Parakeet v3";
-/// Sum of the TS spec file sizes (`model.ts:29-34`):
-/// 93_939 + 11_845_274 + 6_355_277 + 652_282_294 = 670_576_784 — the
-/// `totalBytes` `modelBytes()` reports (`model.ts:41-43,67`).
-const PARAKEET_TOTAL_BYTES: u64 = 93_939 + 11_845_274 + 6_355_277 + 652_282_294;
+/// A `200 {"model": …}` status echo at `no-store` — parity:
+/// `localSttStatusResponse` (`http.ts:25-28`). The typed serializer owns
+/// the key order (state, receivedBytes while downloading, totalBytes,
+/// error for a failed missing model, id, label — `model.ts:160-164`
+/// spread with id/label at `http.ts:26`).
+fn local_model_response(status: &LocalSttStatus) -> Response {
+    json_response(StatusCode::OK, status.to_json_value(), true)
+}
 
-/// The absent-model `LocalSttStatus` (`createLocalSttModel(...).status()`,
-/// `model.ts:160-163` with no download attempted and no `lastError`):
-/// `{model:{state:"missing",totalBytes,id,label}}` — the exact shape
-/// `localSttStatusResponse` spreads (`http.ts:25-28`).
-fn local_status_response() -> Response {
-    json_response(
-        StatusCode::OK,
-        json!({
-            "model": {
-                "state": "missing",
-                "totalBytes": PARAKEET_TOTAL_BYTES,
-                "id": PARAKEET_MODEL_ID,
-                "label": PARAKEET_MODEL_LABEL,
-            }
-        }),
-        true,
-    )
+/// The local faces' `{error}` envelope (key literally `error`, not the
+/// `{message}` envelope used elsewhere in this file) — parity:
+/// `http.ts:32` (409) and `http.ts:48` (500). The status and message
+/// come from the service's [`SttError`], which carries the TS strings.
+fn local_stt_error_response(error: &SttError) -> Response {
+    let status = StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    json_response(status, json!({ "error": error.message() }), true)
 }
 
 /// `GET /api/stt/local` — parity: `localSttStatusResponse`
-/// (`local-stt/http.ts:25-28`). No engine exists until STT4 (D62), so
-/// the absent-model status is the only reachable shape.
-pub async fn get_local(State(_state): State<HttpState>) -> Response {
-    local_status_response()
+/// (`local-stt/http.ts:25-28`): the managed-model status, `no-store`.
+/// Status only — GET never starts I/O (`http.ts:30`, "Only the explicit
+/// model-download action starts network I/O").
+pub async fn get_local(State(state): State<HttpState>) -> Response {
+    local_model_response(&state.app.parakeet_model_status())
 }
 
 /// `POST /api/stt/local/model` — parity: `localSttDownloadResponse`
-/// (`http.ts:31-36`): TS starts the download fire-and-forget (errors
-/// surface only in later status polls) and echoes the status. With no
-/// engine (D62/STT4) nothing is downloaded — the absent-model status
-/// echo is the reachable shape; TS's 409 removal-in-progress arm needs
-/// a removal state this build does not have.
-pub async fn post_local_model(State(_state): State<HttpState>) -> Response {
-    local_status_response()
+/// (`http.ts:31-36`): while a removal runs, `409
+/// {"error":"Model removal is in progress"}` (`http.ts:32`); otherwise
+/// the download starts fire-and-forget inside the service (errors and
+/// progress surface only in later status polls, `http.ts:33-34`) and
+/// the immediate status echoes at 200. Already installed is a no-op
+/// echo. `no-store` on both arms.
+pub async fn post_local_model(State(state): State<HttpState>) -> Response {
+    match state.app.parakeet_model_download() {
+        Ok(status) => local_model_response(&status),
+        Err(error) => local_stt_error_response(&error),
+    }
 }
 
 /// `DELETE /api/stt/local/model` — parity: `localSttRemoveResponse`
-/// (`http.ts:39-50`): TS stops the worker, force-removes the model
-/// directory (absent = success, `model.ts:169-177`), then echoes the
-/// status. With no engine the removal is a no-op and the echo is
-/// identical; TS's 500 remove-failure arm is unreachable here.
-pub async fn delete_local_model(State(_state): State<HttpState>) -> Response {
-    local_status_response()
+/// (`http.ts:39-50`): shared single-flight removal (absent = success,
+/// `model.ts:169-177`), then the missing-status echo at 200; a
+/// filesystem failure answers `500
+/// {"error":"Could not remove the on-device speech model"}`
+/// (`http.ts:48`). `no-store` on both arms.
+pub async fn delete_local_model(State(state): State<HttpState>) -> Response {
+    match state.app.parakeet_model_remove().await {
+        Ok(status) => local_model_response(&status),
+        Err(error) => local_stt_error_response(&error),
+    }
 }
 
 // ─── POST /api/stt/transcribe/{engine} ──────────────────────────────────────
@@ -769,45 +774,135 @@ mod tests {
         assert!(!app.custom_stt_key_present());
     }
 
-    // parity: src/server/local-stt/http.ts:25-28 + model.ts:160-163
-    // (absent model: missing + totalBytes, no error, id/label appended)
-    #[tokio::test]
-    async fn local_status_and_model_faces_echo_absent_model() {
-        let (app, _dir, _data, _auth) = make_app().await;
-        let router = test_router(&app);
-        let expected = json!({
-            "model": {
-                "state": "missing",
-                "totalBytes": 670_576_784,
-                "id": "parakeet-tdt-0.6b-v3-int8",
-                "label": "Parakeet v3",
-            }
-        });
+    /// Raw-bytes call so the exact wire key order is pinned (the parsed
+    /// `Value` comparison in `call_json` is order-insensitive).
+    async fn call_raw(router: Router, req: Request<Body>) -> (StatusCode, HeaderMap, String) {
+        let response = router.oneshot(req).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, 1 << 20).await.unwrap();
+        (
+            parts.status,
+            parts.headers,
+            String::from_utf8(bytes.to_vec()).unwrap(),
+        )
+    }
 
-        let (status, headers, value) = call_json(
+    /// The managed model dir under a data dir (TS
+    /// `DICTATION_MODELS_DIR` + spec id, `http.ts:18`).
+    fn parakeet_model_dir(data_dir: &std::path::Path) -> PathBuf {
+        data_dir
+            .join("dictation")
+            .join("models")
+            .join("parakeet-tdt-0.6b-v3-int8")
+    }
+
+    /// The `` `${dir}.partial` `` staging sibling (`model.ts:65`).
+    fn parakeet_partial_dir(data_dir: &std::path::Path) -> PathBuf {
+        let mut os = parakeet_model_dir(data_dir).into_os_string();
+        os.push(".partial");
+        PathBuf::from(os)
+    }
+
+    /// Seed sparse files at the exact TS spec sizes (`model.ts:29-34`):
+    /// size-only recognition (`model.ts:73-83`) — the TS-downloaded
+    /// case; content is never read.
+    fn seed_sparse_ready_model(data_dir: &std::path::Path) {
+        let dir = parakeet_model_dir(data_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, size) in [
+            ("tokens.txt", 93_939_u64),
+            ("decoder.int8.onnx", 11_845_274),
+            ("joiner.int8.onnx", 6_355_277),
+            ("encoder.int8.onnx", 652_282_294),
+        ] {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(dir.join(name))
+                .unwrap();
+            file.set_len(size).unwrap();
+        }
+    }
+
+    // parity: src/server/local-stt/http.ts:25-50 (GET status-only at
+    // :25-30, POST fire-and-forget echo at :31-36, DELETE echo at
+    // :39-50) + model.ts:160-177, exact key order state, receivedBytes
+    // (downloading only), totalBytes, error (failed missing only), id,
+    // label. The 409 removal-fence arm and the POST downloading flow
+    // are not reachable in this harness: no stub `ModelFetch` or
+    // service-state seam is exposed on `App`/`AppConfig`, and a POST on
+    // a missing model here would start the production download
+    // (network) — POST is therefore exercised only on the installed
+    // (no-op) fixture. Both arms are pinned at the service seam in
+    // lh-server's `local_stt` tests (`removal_fences_download_...` for
+    // the 409 status/message, the stub-fetch download tests for the
+    // downloading transitions).
+    #[tokio::test]
+    async fn local_faces_delegate_to_real_service() {
+        let (app, _dir, data_dir, _auth) = make_app().await;
+        let router = test_router(&app);
+        let missing = r#"{"model":{"state":"missing","totalBytes":670576784,"id":"parakeet-tdt-0.6b-v3-int8","label":"Parakeet v3"}}"#;
+
+        // GET on an empty data dir: missing, exact key order, and GET
+        // starts no I/O — no `.partial` staging dir appears.
+        let (status, headers, body) = call_raw(
             router.clone(),
             raw_request("GET", "/stt/local", &[], Vec::new()),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers["cache-control"], "no-store");
-        assert_eq!(value, expected);
+        assert_eq!(body, missing);
+        assert!(!parakeet_partial_dir(&data_dir).exists());
 
-        let (status, _, value) = call_json(
+        // DELETE on missing is success (absent = success,
+        // `model.ts:169-177`) and echoes missing.
+        let (status, headers, body) = call_raw(
+            router.clone(),
+            raw_request("DELETE", "/stt/local/model", &[], Vec::new()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(body, missing);
+        assert!(!parakeet_model_dir(&data_dir).exists());
+
+        // Sparse-ready fixture: GET echoes ready in exact key order.
+        seed_sparse_ready_model(&data_dir);
+        let ready = r#"{"model":{"state":"ready","totalBytes":670576784,"id":"parakeet-tdt-0.6b-v3-int8","label":"Parakeet v3"}}"#;
+        let (status, headers, body) = call_raw(
+            router.clone(),
+            raw_request("GET", "/stt/local", &[], Vec::new()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(body, ready);
+
+        // POST on installed is a no-op echo: no fetch is attempted (the
+        // service returns before spawning), so no `.partial` appears
+        // and this stays offline.
+        let (status, headers, body) = call_raw(
             router.clone(),
             raw_request("POST", "/stt/local/model", &[], Vec::new()),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(value, expected);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(body, ready);
+        assert!(!parakeet_partial_dir(&data_dir).exists());
 
-        let (status, _, value) = call_json(
+        // DELETE on the ready fixture removes the dir and echoes missing.
+        let (status, headers, body) = call_raw(
             router,
             raw_request("DELETE", "/stt/local/model", &[], Vec::new()),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(value, expected);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(body, missing);
+        assert!(!parakeet_model_dir(&data_dir).exists());
     }
 
     /// `encodeURIComponent(JSON.stringify(config))` — the client header

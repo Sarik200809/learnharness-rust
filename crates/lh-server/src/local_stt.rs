@@ -1,8 +1,8 @@
-//! Managed Parakeet local-model service (STT4a): the status / download /
-//! remove state machine for the on-device speech model. Inference itself
-//! lands in STT4b (`lh-stt-worker` + supervisor); until then the batch
-//! parakeet path stays honestly unavailable through
-//! `crate::stt::UnavailableLocalTranscriber` (byte-identical 502).
+//! Managed Parakeet local-model service (STT4a) + inference-worker
+//! supervisor (STT4b): the status / download / remove state machine for
+//! the on-device speech model, and the `lh-stt-worker` child supervisor
+//! behind the `crate::stt::LocalTranscriber` seam. Inference lives in
+//! the disposable child, never in this process (TS `runtime.ts:1`).
 //!
 //! parity: `learnharness/src/server/local-stt/model.ts` (spec, size-only
 //! recognition, download mechanics), `.../local-stt/http.ts` (409 removal
@@ -20,11 +20,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::Stream;
 use serde_json::{Map, Value};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::app::App;
-use crate::stt::SttError;
+use crate::stt::{LocalTranscriber, SttError};
 
 /// TS `DOWNLOAD_CANCELLED` (`model.ts:45`): the abort reason removal uses;
 /// a cancelled download records no `lastError` and reads back plain missing.
@@ -275,6 +276,45 @@ pub struct LocalSttService {
     stall: Duration,
     total_timeout: Duration,
     state: Arc<Mutex<SharedState>>,
+    worker: Arc<WorkerSupervisor>,
+}
+
+/// TS `REQUEST_TIMEOUT_MS` = 5 min (`runtime.ts:7,140`): the whole
+/// write+reply wait for one clip; on elapse the child is SIGKILLed
+/// (`runtime.ts:68-70,112`).
+pub const WORKER_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// TS `LOCAL_STT_IDLE_MS` = 5 min (`runtime.ts:6,146-150`): an idle
+/// child is reaped this long after its last reply.
+pub const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// TS `STOP_TIMEOUT_MS` = 10 s (`runtime.ts:8,162`): `stop()` waits
+/// this long for the killed child's close.
+pub const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Worker discovery override (spike §4.4): read at spawn time, never
+/// inherited by the child (env allowlist below).
+pub const WORKER_PATH_ENV: &str = "LH_STT_WORKER_PATH";
+
+/// Injectable supervisor knobs (TS `LocalTranscriberOptions`,
+/// `runtime.ts:28-34`): production defaults are the TS 300 s / 300 s /
+/// 10 s values; tests inject short ones plus a stub `worker_path`.
+#[derive(Debug, Clone)]
+pub struct WorkerOptions {
+    pub request_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub stop_timeout: Duration,
+    /// Explicit worker program (tests). `None` → `LH_STT_WORKER_PATH`
+    /// env → sibling of `current_exe` → `PATH` (spike §4.4).
+    pub worker_path: Option<PathBuf>,
+}
+
+impl Default for WorkerOptions {
+    fn default() -> Self {
+        Self {
+            request_timeout: WORKER_REQUEST_TIMEOUT,
+            idle_timeout: WORKER_IDLE_TIMEOUT,
+            stop_timeout: WORKER_STOP_TIMEOUT,
+            worker_path: None,
+        }
+    }
 }
 
 impl LocalSttService {
@@ -301,6 +341,26 @@ impl LocalSttService {
         stall: Duration,
         total_timeout: Duration,
     ) -> Self {
+        Self::with_spec_and_worker(
+            spec,
+            dir,
+            fetch,
+            stall,
+            total_timeout,
+            WorkerOptions::default(),
+        )
+    }
+
+    /// [`Self::with_spec`] plus supervisor knobs (tests inject a stub
+    /// worker and short timeouts — spike §6).
+    pub fn with_spec_and_worker(
+        spec: ParakeetModelSpec,
+        dir: PathBuf,
+        fetch: Arc<dyn ModelFetch>,
+        stall: Duration,
+        total_timeout: Duration,
+        worker_options: WorkerOptions,
+    ) -> Self {
         let partial = partial_dir_for(&dir);
         Self {
             spec,
@@ -314,6 +374,7 @@ impl LocalSttService {
                 last_error: None,
                 removal: None,
             })),
+            worker: Arc::new(WorkerSupervisor::new(worker_options)),
         }
     }
 
@@ -438,12 +499,11 @@ impl LocalSttService {
     }
 
     /// Remove the model (TS `http.ts:39-50` + `model.ts:169-177`):
-    /// single-flight — concurrent callers share one removal; aborts any
-    /// active download and awaits its cleanup; deletes the final dir and
-    /// the `.partial` staging dir (absent = success). The STT4b worker
-    /// stop slots in ahead of the abort (TS `transcriber.stop()`,
-    /// `http.ts:41`) — no worker exists yet. Filesystem failure maps to
-    /// the TS `500` envelope string.
+    /// single-flight — concurrent callers share one removal; stops the
+    /// inference worker first (TS `transcriber.stop()`, `http.ts:41`),
+    /// then aborts any active download and awaits its cleanup; deletes
+    /// the final dir and the `.partial` staging dir (absent = success).
+    /// Filesystem failure maps to the TS `500` envelope string.
     pub async fn remove(&self) -> Result<LocalSttStatus, SttError> {
         let shared = {
             let mut st = self.state.lock().unwrap();
@@ -460,6 +520,7 @@ impl LocalSttService {
                         dir: self.dir.clone(),
                         partial: self.partial.clone(),
                         shared: shared.clone(),
+                        worker: self.worker.clone(),
                     };
                     tokio::spawn(run_removal_job(job));
                     shared
@@ -639,6 +700,7 @@ struct RemovalJob {
     dir: PathBuf,
     partial: PathBuf,
     shared: Arc<RemovalShared>,
+    worker: Arc<WorkerSupervisor>,
 }
 
 async fn run_removal_job(job: RemovalJob) {
@@ -658,8 +720,9 @@ async fn run_removal_job(job: RemovalJob) {
 }
 
 async fn run_removal(job: &RemovalJob) -> Result<(), String> {
-    // STT4b: `transcriber.stop()` precedes this (http.ts:41) — no worker
-    // exists in STT4a.
+    // Spike §4.2 remove order: fence (set by `remove()`) → worker stop
+    // (`transcriber.stop()`, http.ts:41) → abort download → rm.
+    job.worker.stop().await;
     let active = job.state.lock().unwrap().active.take();
     if let Some(active) = active {
         active.token.cancel();
@@ -668,6 +731,464 @@ async fn run_removal(job: &RemovalJob) -> Result<(), String> {
     job.state.lock().unwrap().last_error = None;
     remove_tree_force(&job.dir)?;
     remove_tree_force(&job.partial)
+}
+
+// ─── Inference-worker supervisor (TS runtime.ts, spike §4.3) ───────────────
+
+/// Env allowlist for the child (TS `transcriberEnv`, `runtime.ts:12-18`):
+/// no provider keys, credential paths or desktop API secret ever reach
+/// the worker (`runtime.ts:11`).
+const WORKER_ENV_ALLOWLIST: &[&str] = &[
+    "ELECTRON_RUN_AS_NODE",
+    "PATH",
+    "Path",
+    "SystemRoot",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "NODE_ENV",
+];
+
+/// Worker binary file name (sibling-of-exe discovery, spike §4.4).
+fn worker_bin_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "lh-stt-worker.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "lh-stt-worker"
+    }
+}
+
+/// Poison-tolerant lock for the supervisor's short critical sections
+/// (no `unwrap()` in library code).
+fn lock_sync<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn generic_worker_failure() -> SttError {
+    SttError::http(502, crate::stt::GENERIC_TRANSCRIPTION_FAILURE)
+}
+
+/// One spawned child behind interior locks so the admitted request and
+/// `stop()` can operate concurrently: the in-flight request holds only
+/// the stdin/stdout locks, `stop()` needs only the process lock — killing
+/// the process EOFs the pending read, which is how `stop()` unblocks it.
+#[derive(Clone)]
+struct ChildHandle {
+    gen: u64,
+    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    stdout: Arc<tokio::sync::Mutex<Option<ChildStdout>>>,
+    process: Arc<tokio::sync::Mutex<Option<Child>>>,
+}
+
+struct SupervisorState {
+    child: Option<ChildHandle>,
+    busy: bool,
+    stopping: bool,
+    next_id: u64,
+    next_gen: u64,
+    /// Bumped on admission and on stop; an idle-reap task whose captured
+    /// generation no longer matches is a no-op (TS `clearIdle`,
+    /// `runtime.ts:58-61,138,148`).
+    idle_gen: u64,
+}
+
+/// Outcome of one supervisor call, before the service maps it onto
+/// `SttError` (fence/missing stay verbatim — spike §4.2 mapping).
+enum CallOutcome {
+    Text(String),
+    /// Worker error reply: payload truncated to 300 chars (TS
+    /// `runtime.ts:84`), logged, child KEPT (TS rejects the pending op
+    /// but does not terminate the worker on an error reply).
+    WorkerError(String),
+    /// Busy/crash/timeout/spawn failure — the caller maps every one to
+    /// the TS batch route's generic 502 (spike §4.2).
+    Failed,
+}
+
+/// The `lh-stt-worker` supervisor: one owner on `LocalSttService`,
+/// mirroring TS `createLocalTranscriber` (`runtime.ts:48-168`).
+/// One clip in flight, no queue (TS `runtime.ts:131-135`).
+#[derive(Clone)]
+pub struct WorkerSupervisor {
+    options: WorkerOptions,
+    state: Arc<Mutex<SupervisorState>>,
+}
+
+impl WorkerSupervisor {
+    pub fn new(options: WorkerOptions) -> Self {
+        Self {
+            options,
+            state: Arc::new(Mutex::new(SupervisorState {
+                child: None,
+                busy: false,
+                stopping: false,
+                next_id: 1,
+                next_gen: 1,
+                idle_gen: 0,
+            })),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SupervisorState> {
+        lock_sync(&self.state)
+    }
+
+    /// Admit and run one clip. Busy (or stopping) second callers are
+    /// rejected immediately with the generic failure (TS
+    /// `runtime.ts:135` → route generic 502, spike §4.3).
+    async fn transcribe(&self, dir: &Path, pcm: &[i16]) -> Result<String, SttError> {
+        let id = {
+            let mut st = self.lock_state();
+            if st.busy || st.stopping {
+                return Err(generic_worker_failure());
+            }
+            st.busy = true;
+            st.idle_gen = st.idle_gen.wrapping_add(1);
+            let id = st.next_id;
+            st.next_id = if id == u64::MAX { 1 } else { id + 1 };
+            id
+        };
+        let outcome = self.call(dir, pcm, id).await;
+        {
+            let mut st = self.lock_state();
+            st.busy = false;
+        }
+        match outcome {
+            CallOutcome::Text(text) => {
+                self.schedule_idle();
+                Ok(text)
+            }
+            CallOutcome::WorkerError(message) => {
+                tracing::warn!("on-device worker error reply: {message}");
+                self.schedule_idle();
+                Err(generic_worker_failure())
+            }
+            CallOutcome::Failed => Err(generic_worker_failure()),
+        }
+    }
+
+    async fn call(&self, dir: &Path, pcm: &[i16], id: u64) -> CallOutcome {
+        let handle = match self.ensure_child(dir).await {
+            Ok(handle) => handle,
+            Err(_) => return CallOutcome::Failed,
+        };
+        let frame = encode_worker_request(id, pcm);
+        let attempt = async {
+            {
+                let mut guard = handle.stdin.lock().await;
+                let Some(stdin) = guard.as_mut() else {
+                    return CallOutcome::Failed;
+                };
+                if stdin.write_all(&frame).await.is_err() || stdin.flush().await.is_err() {
+                    return CallOutcome::Failed;
+                }
+            }
+            let mut guard = handle.stdout.lock().await;
+            let Some(stdout) = guard.as_mut() else {
+                return CallOutcome::Failed;
+            };
+            loop {
+                let mut len_buf = [0u8; 4];
+                if stdout.read_exact(&mut len_buf).await.is_err() {
+                    return CallOutcome::Failed;
+                }
+                let len = u32::from_le_bytes(len_buf) as usize;
+                // Reply header is 9 bytes; payload is transcript text.
+                // Cap guards a corrupt stream against a huge allocation.
+                if len < 9 || len > 16 * 1024 * 1024 {
+                    return CallOutcome::Failed;
+                }
+                let mut payload = vec![0u8; len];
+                if stdout.read_exact(&mut payload).await.is_err() {
+                    return CallOutcome::Failed;
+                }
+                let reply_id = u64::from_le_bytes([
+                    payload[0], payload[1], payload[2], payload[3], payload[4], payload[5],
+                    payload[6], payload[7],
+                ]);
+                // Replies are id-matched; a mismatched frame is ignored
+                // and the wait continues (TS runtime.ts:80-82).
+                if reply_id != id {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&payload[9..]).into_owned();
+                return match payload[8] {
+                    // lh-stt-worker STATUS_OK / STATUS_ERROR (spike §4.1).
+                    0 => CallOutcome::Text(text),
+                    1 => CallOutcome::WorkerError(truncate_worker_error(&text)),
+                    _ => CallOutcome::Failed,
+                };
+            }
+        };
+        match tokio::time::timeout(self.options.request_timeout, attempt).await {
+            Err(_) => {
+                tracing::warn!("on-device worker request deadline elapsed; killing child");
+                self.terminate(&handle).await;
+                CallOutcome::Failed
+            }
+            Ok(CallOutcome::Failed) => {
+                self.terminate(&handle).await;
+                CallOutcome::Failed
+            }
+            Ok(outcome) => outcome,
+        }
+    }
+
+    /// Return the live child, respawning when the slot is empty or the
+    /// recorded child has exited (TS `worker ?? start()` after close,
+    /// `runtime.ts:107-110,95-101`).
+    async fn ensure_child(&self, dir: &Path) -> Result<ChildHandle, SttError> {
+        let existing = self.lock_state().child.clone();
+        if let Some(handle) = existing {
+            let alive = {
+                let mut guard = handle.process.lock().await;
+                match guard.as_mut() {
+                    Some(child) => matches!(child.try_wait(), Ok(None)),
+                    None => false,
+                }
+            };
+            if alive {
+                return Ok(handle);
+            }
+            let mut st = self.lock_state();
+            if st.child.as_ref().is_some_and(|h| h.gen == handle.gen) {
+                st.child = None;
+            }
+        }
+        let (program, program_dir) = self.resolve_program();
+        let mut cmd = Command::new(&program);
+        cmd.arg(dir);
+        // Spawn law (runtime.ts:12-18,74-77): sanitised env, stderr
+        // nulled (sherpa C++ diagnostics), framed pipes.
+        cmd.env_clear();
+        for name in WORKER_ENV_ALLOWLIST {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        // Linux shared-linkage RUNPATH wart (spike §3.3): the child
+        // loader must find the .so files beside the worker binary.
+        #[cfg(target_os = "linux")]
+        if let Some(worker_dir) = &program_dir {
+            let mut value = worker_dir.as_os_str().to_os_string();
+            if let Some(existing) = std::env::var_os("LD_LIBRARY_PATH") {
+                if !existing.is_empty() {
+                    value.push(":");
+                    value.push(&existing);
+                }
+            }
+            cmd.env("LD_LIBRARY_PATH", value);
+        }
+        let _ = &program_dir;
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                tracing::warn!(program = ?program, error = %e, "lh-stt-worker spawn failed");
+                return Err(generic_worker_failure());
+            }
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            tracing::warn!(program = ?program, "lh-stt-worker spawn missing stdio pipes");
+            return Err(generic_worker_failure());
+        };
+        let gen = {
+            let mut st = self.lock_state();
+            let gen = st.next_gen;
+            st.next_gen = st.next_gen.wrapping_add(1);
+            gen
+        };
+        let handle = ChildHandle {
+            gen,
+            stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
+            stdout: Arc::new(tokio::sync::Mutex::new(Some(stdout))),
+            process: Arc::new(tokio::sync::Mutex::new(Some(child))),
+        };
+        {
+            let mut st = self.lock_state();
+            st.child = Some(handle.clone());
+        }
+        Ok(handle)
+    }
+
+    /// Discovery (spike §4.4): explicit options → `LH_STT_WORKER_PATH`
+    /// env → sibling of `current_exe` → `PATH`. Returns the program
+    /// and (when known) its directory for the Linux `LD_LIBRARY_PATH`
+    /// prepend. A missing binary surfaces as a spawn failure → generic
+    /// 502 + warn; never a cloud fallback.
+    fn resolve_program(&self) -> (PathBuf, Option<PathBuf>) {
+        if let Some(path) = &self.options.worker_path {
+            return (path.clone(), path.parent().map(Path::to_path_buf));
+        }
+        if let Ok(value) = std::env::var(WORKER_PATH_ENV) {
+            if !value.is_empty() {
+                let path = PathBuf::from(value);
+                return (path.clone(), path.parent().map(Path::to_path_buf));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let sibling = dir.join(worker_bin_name());
+                if sibling.exists() {
+                    return (sibling, Some(dir.to_path_buf()));
+                }
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(worker_bin_name());
+                if candidate.exists() {
+                    return (candidate, Some(dir));
+                }
+            }
+        }
+        (PathBuf::from(worker_bin_name()), None)
+    }
+
+    /// SIGKILL the child and clear the slot (TS `terminate`,
+    /// `runtime.ts:63-71`): a synchronous native decode may not handle
+    /// SIGTERM or a pipe message promptly. The wait is detached so a
+    /// wedged exit cannot stall the caller; `kill_on_drop` covers the
+    /// rest.
+    async fn terminate(&self, handle: &ChildHandle) {
+        {
+            let mut st = self.lock_state();
+            if st.child.as_ref().is_some_and(|h| h.gen == handle.gen) {
+                st.child = None;
+            }
+        }
+        let child = {
+            let mut guard = handle.process.lock().await;
+            guard.take()
+        };
+        if let Some(mut child) = child {
+            let _ = child.start_kill();
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
+
+    /// Arm the idle reap (TS `runtime.ts:146-150`): kill the child if
+    /// it is still the same, still-idle child when the idle timeout
+    /// elapses. The next admission bumps `idle_gen`, cancelling this.
+    fn schedule_idle(&self) {
+        let (idle_gen, child_gen) = {
+            let st = self.lock_state();
+            (st.idle_gen, st.child.as_ref().map(|h| h.gen))
+        };
+        let Some(child_gen) = child_gen else { return };
+        let supervisor = self.clone();
+        let idle = self.options.idle_timeout;
+        tokio::spawn(async move {
+            tokio::time::sleep(idle).await;
+            let handle = {
+                let mut st = supervisor.lock_state();
+                if st.idle_gen != idle_gen || st.busy || st.stopping {
+                    return;
+                }
+                match st.child.as_ref() {
+                    Some(handle) if handle.gen == child_gen => st.child.take(),
+                    _ => None,
+                }
+            };
+            if let Some(handle) = handle {
+                supervisor.terminate(&handle).await;
+            }
+        });
+    }
+
+    /// Abort the pending op, SIGKILL the child, and wait for its exit
+    /// ≤ the stop timeout (TS `stop()`, `runtime.ts:153-166`). The
+    /// pending request unblocks via the killed child's EOF.
+    async fn stop(&self) {
+        let handle = {
+            let mut st = self.lock_state();
+            st.stopping = true;
+            st.idle_gen = st.idle_gen.wrapping_add(1);
+            st.child.take()
+        };
+        if let Some(handle) = handle {
+            let child = {
+                let mut guard = handle.process.lock().await;
+                guard.take()
+            };
+            if let Some(mut child) = child {
+                let _ = child.start_kill();
+                match tokio::time::timeout(self.options.stop_timeout, child.wait()).await {
+                    Ok(_) => {}
+                    Err(_) => {
+                        tokio::spawn(async move {
+                            let _ = child.wait().await;
+                        });
+                    }
+                }
+            }
+        }
+        self.lock_state().stopping = false;
+    }
+}
+
+/// TS `message.error.slice(0, 300)` (`runtime.ts:84`) — chars, as with
+/// the recorded download error (`model.ts:151`).
+fn truncate_worker_error(message: &str) -> String {
+    message.chars().take(300).collect()
+}
+
+/// Frame one transcribe request for the worker (spike §4.1):
+/// `u32le len | u64le id | u8 kind=1 | u32le pcm_len | pcm s16le`.
+fn encode_worker_request(id: u64, pcm: &[i16]) -> Vec<u8> {
+    let pcm_len = pcm.len() * 2;
+    let mut out = Vec::with_capacity(4 + 13 + pcm_len);
+    out.extend_from_slice(&((13 + pcm_len) as u32).to_le_bytes());
+    out.extend_from_slice(&id.to_le_bytes());
+    out.push(1);
+    out.extend_from_slice(&(pcm_len as u32).to_le_bytes());
+    for s in pcm {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+#[async_trait]
+impl LocalTranscriber for LocalSttService {
+    /// TS `transcribeParakeet` (`http.ts:52-58`) over the supervisor:
+    /// removal fence → missing-model → (empty → `""`, no spawn) →
+    /// supervised worker call. Fence/missing strings propagate
+    /// verbatim; busy/crash/timeout map to the generic 502
+    /// (spike §4.2 decision).
+    async fn transcribe(&self, pcm: &[i16]) -> Result<String, SttError> {
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .removal
+            .is_some()
+        {
+            return Err(SttError::http(502, "Model removal is in progress"));
+        }
+        let Some(dir) = self.directory() else {
+            return Err(SttError::http(
+                502,
+                crate::stt::PARAKEET_UNAVAILABLE_MESSAGE,
+            ));
+        };
+        if pcm.is_empty() {
+            return Ok(String::new());
+        }
+        if pcm.len() * 2 > lh_core::dictation::DICTATION_MAX_PCM_BYTES {
+            return Err(SttError::http(502, "Invalid on-device audio size"));
+        }
+        self.worker.transcribe(&dir, pcm).await
+    }
 }
 
 // ─── App surface (STT4c's lh-http maps these onto the TS envelopes) ─────────
@@ -1252,6 +1773,423 @@ mod tests {
         svc.download().unwrap();
         wait_until("ready after removal", || is_ready(&svc)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    // ─── Supervisor tests (STT4b, spike §6): stub worker speaking the
+    // §4.1 framing, injected via the worker-path seam. No model, no
+    // network. parity: local-stt-http.test.ts:29-54 fence semantics +
+    // runtime.ts supervisor laws (:131-166).
+
+    const STUB_WORKER_PY: &str = r##"#!/usr/bin/python3
+import os, struct, sys, time
+base = os.path.dirname(os.path.abspath(__file__))
+def read_mode():
+    try:
+        return open(os.path.join(base, "mode")).read().strip()
+    except OSError:
+        return "happy"
+def read_frame():
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = sys.stdin.buffer.read(4 - len(hdr))
+        if not chunk:
+            return None
+        hdr += chunk
+    ln = struct.unpack("<I", hdr)[0]
+    data = b""
+    while len(data) < ln:
+        chunk = sys.stdin.buffer.read(ln - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return data
+with open(os.path.join(base, "pid"), "w") as f:
+    f.write(str(os.getpid()))
+mode0 = read_mode()
+if mode0 == "die_once":
+    counter_path = os.path.join(base, "counter")
+    try:
+        n = int(open(counter_path).read().strip())
+    except (OSError, ValueError):
+        n = 0
+    n += 1
+    with open(counter_path, "w") as f:
+        f.write(str(n))
+    if n == 1:
+        read_frame()
+        os._exit(3)
+while True:
+    data = read_frame()
+    if data is None:
+        break
+    rid = struct.unpack("<Q", data[:8])[0]
+    with open(os.path.join(base, "received"), "a") as f:
+        f.write("x")
+    mode = read_mode()
+    if mode == "hang":
+        while True:
+            time.sleep(60)
+    elif mode == "slow":
+        time.sleep(0.8)
+        status, payload = 0, b"stub transcript"
+    elif mode == "error":
+        status, payload = 1, b"E" * 400
+    else:
+        status, payload = 0, b"stub transcript"
+    reply = struct.pack("<Q", rid) + bytes([status]) + payload
+    sys.stdout.buffer.write(struct.pack("<I", len(reply)) + reply)
+    sys.stdout.buffer.flush()
+"##;
+
+    fn write_stub_worker(dir: &Path, mode: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let script = dir.join("stub-worker");
+        fs::write(&script, STUB_WORKER_PY).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        set_stub_mode(dir, mode);
+        script
+    }
+
+    fn set_stub_mode(dir: &Path, mode: &str) {
+        fs::write(dir.join("mode"), mode).unwrap();
+    }
+
+    fn worker_options(
+        worker_path: Option<PathBuf>,
+        request: Duration,
+        idle: Duration,
+        stop: Duration,
+    ) -> WorkerOptions {
+        WorkerOptions {
+            request_timeout: request,
+            idle_timeout: idle,
+            stop_timeout: stop,
+            worker_path,
+        }
+    }
+
+    fn worker_fixture(
+        options: WorkerOptions,
+        seed_installed: bool,
+    ) -> (Arc<LocalSttService>, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let model_dir = root.path().join("model");
+        if seed_installed {
+            fs::create_dir_all(&model_dir).unwrap();
+            seed_sparse(&model_dir.join("tokens.txt"), 3);
+        }
+        let svc = Arc::new(LocalSttService::with_spec_and_worker(
+            FIXTURE_SPEC,
+            model_dir,
+            Arc::new(PendingFetch {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+            options,
+        ));
+        (svc, root)
+    }
+
+    fn stub_dir(root: &Path) -> PathBuf {
+        root.join("stub")
+    }
+
+    fn loud_pcm() -> Vec<i16> {
+        vec![1000; 1600]
+    }
+
+    fn assert_generic(err: &SttError) {
+        assert_eq!(err.status(), 502);
+        assert_eq!(err.message(), crate::stt::GENERIC_TRANSCRIPTION_FAILURE);
+    }
+
+    // parity: runtime.ts:136 (empty → "" without spawning) + happy
+    // framed reply round-trip through the real service seam.
+    #[tokio::test]
+    async fn supervisor_happy_reply_and_empty_pcm_never_spawns() {
+        let root = tempfile::tempdir().unwrap();
+        let script = write_stub_worker(&stub_dir(root.path()), "happy");
+        let (svc, _model) = worker_fixture(
+            worker_options(
+                Some(script),
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+            ),
+            true,
+        );
+        assert_eq!(svc.transcribe(&[]).await.unwrap(), "");
+        assert!(
+            !stub_dir(root.path()).join("pid").exists(),
+            "empty PCM must not spawn a worker (runtime.ts:136)"
+        );
+        assert_eq!(
+            svc.transcribe(&loud_pcm()).await.unwrap(),
+            "stub transcript"
+        );
+    }
+
+    // parity: http.ts:52-58 admission gate via the real service —
+    // missing model exact string, no spawn; production App path is
+    // pinned by stt_batch.rs `parakeet_unavailable_is_honest`.
+    #[tokio::test]
+    async fn supervisor_missing_model_exact_string_and_no_spawn() {
+        let root = tempfile::tempdir().unwrap();
+        let script = write_stub_worker(&stub_dir(root.path()), "happy");
+        let (svc, _model) = worker_fixture(
+            worker_options(
+                Some(script),
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+            ),
+            false,
+        );
+        let err = svc.transcribe(&loud_pcm()).await.unwrap_err();
+        assert_eq!(err.status(), 502);
+        assert_eq!(
+            err.message(),
+            "The on-device speech model is not downloaded"
+        );
+        assert!(!stub_dir(root.path()).join("pid").exists());
+    }
+
+    // parity: local-stt-http.test.ts:40-54 fence — transcribe during
+    // removal → "Model removal is in progress" (http.ts:54).
+    #[tokio::test]
+    async fn supervisor_transcribe_during_removal_is_fenced() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (svc, _dir) = fixture_service(
+            Arc::new(GatedFetch {
+                gate: gate.clone(),
+                calls: calls.clone(),
+            }),
+            Duration::from_secs(60),
+        );
+        svc.download().unwrap();
+        wait_until("fetch entered", || calls.load(Ordering::SeqCst) == 1).await;
+        use futures_util::Future;
+        use std::task::{Context, Poll};
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut removal = Box::pin(svc.remove());
+        assert!(matches!(removal.as_mut().poll(&mut cx), Poll::Pending));
+        let err = svc.transcribe(&loud_pcm()).await.unwrap_err();
+        assert_eq!(err.status(), 502);
+        assert_eq!(err.message(), "Model removal is in progress");
+        gate.notify_one();
+        removal.await.unwrap();
+        // After removal the fence lifts; missing-model string returns.
+        let err = svc.transcribe(&loud_pcm()).await.unwrap_err();
+        assert_eq!(
+            err.message(),
+            "The on-device speech model is not downloaded"
+        );
+    }
+
+    // parity: runtime.ts:131-135 — one clip in flight; the second
+    // caller is rejected (→ generic 502), the first still completes.
+    #[tokio::test]
+    async fn supervisor_busy_second_caller_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let script = write_stub_worker(&stub_dir(root.path()), "slow");
+        let (svc, _model) = worker_fixture(
+            worker_options(
+                Some(script),
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+            ),
+            true,
+        );
+        let received = stub_dir(root.path()).join("received");
+        let first_svc = svc.clone();
+        let first = tokio::spawn(async move { first_svc.transcribe(&loud_pcm()).await });
+        wait_until("stub received request", || received.exists()).await;
+        let started = std::time::Instant::now();
+        let err = svc.transcribe(&loud_pcm()).await.unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "busy rejection is immediate, no queue"
+        );
+        assert_generic(&err);
+        assert_eq!(first.await.unwrap().unwrap(), "stub transcript");
+    }
+
+    // parity: runtime.ts:88-101 — child dies mid-request → generic
+    // failure, slot cleared, next call respawns a fresh child.
+    #[tokio::test]
+    async fn supervisor_child_death_mid_request_then_respawn() {
+        let root = tempfile::tempdir().unwrap();
+        let script = write_stub_worker(&stub_dir(root.path()), "die_once");
+        let (svc, _model) = worker_fixture(
+            worker_options(
+                Some(script),
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+            ),
+            true,
+        );
+        let err = svc.transcribe(&loud_pcm()).await.unwrap_err();
+        assert_generic(&err);
+        assert_eq!(
+            svc.transcribe(&loud_pcm()).await.unwrap(),
+            "stub transcript",
+            "next call respawns after the crash"
+        );
+    }
+
+    // parity: runtime.ts:7,112 — request deadline kills a
+    // never-replying child; the reply wait must not hang.
+    #[tokio::test]
+    async fn supervisor_request_timeout_kills_and_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let script = write_stub_worker(&stub_dir(root.path()), "hang");
+        let (svc, _model) = worker_fixture(
+            worker_options(
+                Some(script),
+                Duration::from_millis(150),
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+            ),
+            true,
+        );
+        let started = std::time::Instant::now();
+        let err = svc.transcribe(&loud_pcm()).await.unwrap_err();
+        assert_generic(&err);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "deadline kills promptly, took {:?}",
+            started.elapsed()
+        );
+        set_stub_mode(&stub_dir(root.path()), "happy");
+        assert_eq!(
+            svc.transcribe(&loud_pcm()).await.unwrap(),
+            "stub transcript",
+            "killed child is respawned on the next call"
+        );
+    }
+
+    // parity: runtime.ts:84 — worker error reply is truncated to 300
+    // chars server-side and mapped to the generic 502 (spike §4.2);
+    // the child survives an error reply (TS rejects pending, keeps
+    // worker), proven by the follow-up happy reply on the same child.
+    #[tokio::test]
+    async fn supervisor_worker_error_reply_generic_and_child_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let script = write_stub_worker(&stub_dir(root.path()), "error");
+        let (svc, _model) = worker_fixture(
+            worker_options(
+                Some(script),
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+            ),
+            true,
+        );
+        let err = svc.transcribe(&loud_pcm()).await.unwrap_err();
+        assert_generic(&err);
+        set_stub_mode(&stub_dir(root.path()), "happy");
+        assert_eq!(
+            svc.transcribe(&loud_pcm()).await.unwrap(),
+            "stub transcript"
+        );
+    }
+
+    // parity: runtime.ts:6,146-150 — idle child reaped after the idle
+    // timeout (short injected value here).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn supervisor_idle_child_reaped() {
+        let root = tempfile::tempdir().unwrap();
+        let script = write_stub_worker(&stub_dir(root.path()), "happy");
+        let (svc, _model) = worker_fixture(
+            worker_options(
+                Some(script),
+                Duration::from_secs(5),
+                Duration::from_millis(120),
+                Duration::from_secs(2),
+            ),
+            true,
+        );
+        assert_eq!(
+            svc.transcribe(&loud_pcm()).await.unwrap(),
+            "stub transcript"
+        );
+        let pid_file = stub_dir(root.path()).join("pid");
+        wait_until("stub pid file", || pid_file.exists()).await;
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        wait_until("idle child reaped", || !proc.exists()).await;
+    }
+
+    // parity: runtime.ts:153-166 — stop() during a pending request
+    // unblocks it promptly (killed child EOFs the read).
+    #[tokio::test]
+    async fn supervisor_stop_unblocks_pending_request() {
+        let root = tempfile::tempdir().unwrap();
+        let script = write_stub_worker(&stub_dir(root.path()), "hang");
+        let (svc, _model) = worker_fixture(
+            worker_options(
+                Some(script),
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+            ),
+            true,
+        );
+        let received = stub_dir(root.path()).join("received");
+        let pending_svc = svc.clone();
+        let pending = tokio::spawn(async move { pending_svc.transcribe(&loud_pcm()).await });
+        wait_until("stub received request", || received.exists()).await;
+        let started = std::time::Instant::now();
+        svc.worker.stop().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stop waits ≤ stop timeout, took {:?}",
+            started.elapsed()
+        );
+        let err = pending.await.unwrap().unwrap_err();
+        assert_generic(&err);
+        set_stub_mode(&stub_dir(root.path()), "happy");
+        assert_eq!(
+            svc.transcribe(&loud_pcm()).await.unwrap(),
+            "stub transcript"
+        );
+    }
+
+    // Discovery seam (spike §4.4): LH_STT_WORKER_PATH env, read at
+    // spawn time when no explicit worker_path is configured. Other
+    // supervisor tests inject explicitly, so this env mutation cannot
+    // cross-talk with them.
+    #[tokio::test]
+    async fn supervisor_discovers_worker_via_env_seam() {
+        let root = tempfile::tempdir().unwrap();
+        let script = write_stub_worker(&stub_dir(root.path()), "happy");
+        let (svc, _model) = worker_fixture(
+            worker_options(
+                None,
+                Duration::from_secs(5),
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+            ),
+            true,
+        );
+        std::env::set_var(WORKER_PATH_ENV, &script);
+        let result = svc.transcribe(&loud_pcm()).await;
+        std::env::remove_var(WORKER_PATH_ENV);
+        assert_eq!(result.unwrap(), "stub transcript");
     }
 
     fn seed_sparse(dir: &Path, size: u64) {

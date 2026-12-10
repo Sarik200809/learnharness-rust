@@ -168,6 +168,29 @@ pub enum AppEvent {
     SideChatsChanged {
         chat_id: String,
     },
+    /// A chat record changed WITHOUT a turn: compaction marker,
+    /// silent/parked dismissal, parallel-question write-ahead,
+    /// side-chat settle. TS: `record-changed {chatId}`
+    /// (src/core/events.ts:31; emitted post-write at
+    /// src/server/compaction.ts:291, dismissal-park.ts:82,
+    /// app/api/chats/[id]/dismiss/route.ts:80, plugin-questions.ts:240,
+    /// side-chat.ts:228, chat-handler.ts:572). Emitted ONLY at those
+    /// parity sites — never derived from [`AppEvent::Updated`].
+    RecordChanged {
+        chat_id: String,
+    },
+    /// Source inventory, display names, or organizational folders
+    /// changed. TS: `sources-changed {}` (src/core/events.ts:25;
+    /// every organization store write, src/store/source-organization.ts:28;
+    /// import per-file finally, app/api/graph/import/route.ts:140;
+    /// DELETE-route finallys).
+    SourcesChanged,
+    /// The activity dock changed via plugin-worker rows. TS:
+    /// `activity-changed {}` (src/core/events.ts:21; worker rows at
+    /// src/server/plugin-worker-activity.ts:38,47,56). Extraction-registry
+    /// sites ride [`AppEvent::ExtractionChanged`] (already mapped to
+    /// `activity-changed`); this variant is for worker-row mutations.
+    ActivityChanged,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1245,7 +1268,7 @@ impl App {
     /// validated, then stale-checked against live settings), `pcm` the
     /// s16le mono bytes the capture buffered. Errors carry the TS status +
     /// exact message in [`crate::stt::SttError`]. Production deps: reqwest
-    /// upload; on-device Parakeet stays honestly unavailable until STT4
+    /// upload; on-device Parakeet via the App-owned `LocalSttService`
     /// (tests inject via `crate::stt::transcribe_batch` + `BatchDeps`).
     pub async fn transcribe_batch(
         &self,
@@ -1258,7 +1281,9 @@ impl App {
             engine_id,
             config_snapshot,
             pcm,
-            &crate::stt::BatchDeps::production(),
+            &crate::stt::BatchDeps::production(
+                self.inner.local_stt.clone() as Arc<dyn crate::stt::LocalTranscriber>
+            ),
         )
         .await
     }

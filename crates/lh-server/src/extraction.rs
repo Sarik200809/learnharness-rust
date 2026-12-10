@@ -2759,7 +2759,15 @@ pub async fn import_notes_text(
         app.inner
             .source_organization
             .register_imported_source(&app.inner.graph, path)
-            .map(|_| ())
+            .map(|wrote| {
+                // parity: src/store/source-organization.ts:28 — TS
+                // `registerImport` writes via the org store
+                // (server/source-organization.ts:63,67) only when the
+                // document changed, and the store emits post-write.
+                if wrote {
+                    app.emit(AppEvent::SourcesChanged);
+                }
+            })
             .map_err(|e| e.to_string())
     })
     .await
@@ -3079,6 +3087,10 @@ pub async fn import_notes_batch(
                 }
             }
         };
+        // parity: app/api/graph/import/route.ts:140 — the per-file
+        // `finally` emits `sources-changed` on every completion path
+        // (completed, refused, failed), after the file's pipeline.
+        app.emit(AppEvent::SourcesChanged);
         results.push(result);
     }
     Ok(results)

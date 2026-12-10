@@ -9,12 +9,12 @@ use std::time::Duration;
 // ─── pan/zoom stage (PZWIRE) ───
 use crate::mermaid_plugin::stage_replay_element;
 use crate::stage::{
-    new_bounds_slot, stage_element, StageBoundsSlot, StageCallbacks, StageContent, StageKind,
-    StageOpen, StageOpenCallback, StageOpenRequest,
+    bounds_snapshot, new_bounds_slot, stage_element, StageBoundsSlot, StageCallbacks,
+    StageContent, StageKind, StageOpen, StageOpenCallback, StageOpenRequest,
 };
 
 // ─── graph UI (GUI2) ───
-use crate::graph_view::{project_graph_view, GraphScene};
+use crate::graph_view::{project_graph_view, GraphCameraState, GraphScene}; // GCAM: camera state type
 use serde_json::Value;
 
 use gpui_kit::component::{
@@ -111,6 +111,15 @@ pub struct LearnHarnessApp {
     /// Measured home-area bounds slot (stage measuring-canvas idiom,
     /// `crate::stage::StageBoundsSlot`) sizing the graph box.
     pub graph_bounds: StageBoundsSlot,
+    // ─── graph camera (GCAM) ─── app-owned camera state (oracle:
+    // renderer-held transform + `hasFit`, `graph-canvas.ts:591-603`)
+    // and the graph container's own measured-bounds slot (wheel
+    // focus + resize sync, stage measuring-canvas idiom). The camera
+    // is transient per app session: the oracle persists per-device in
+    // localStorage (`graph-view.tsx:128,1334-1337`) and lh-app has no
+    // per-device KV seam yet (recorded deviation candidate).
+    pub graph_camera: GraphCameraState,
+    pub graph_canvas_bounds: StageBoundsSlot,
     pub composer_input: Entity<TextareaState>,
     /// STT3a dictation executor (RecorderMachine + capture + batch job);
     /// logic lives in `crate::dictation`, state lives here as the single
@@ -270,6 +279,9 @@ impl LearnHarnessApp {
             graph_loading: false,
             graph_click_slot: Arc::new(Mutex::new(None)),
             graph_bounds: new_bounds_slot(),
+            // ─── graph camera (GCAM) ───
+            graph_camera: GraphCameraState::new(),
+            graph_canvas_bounds: new_bounds_slot(),
             composer_input,
             dictation: DictationExecutor::new(),
             question_draft: None,
@@ -372,7 +384,7 @@ impl LearnHarnessApp {
                         }
                     }
                 }
-                AppEvent::Updated { chat_id } => {
+                AppEvent::Updated { chat_id } | AppEvent::RecordChanged { chat_id } => {
                     if self.active_chat_id() == Some(chat_id.as_str()) {
                         self.refresh_active_view(window, cx);
                     }
@@ -410,6 +422,15 @@ impl LearnHarnessApp {
                 AppEvent::SideChatsChanged { chat_id } => {
                     if self.active_chat_id() == Some(chat_id.as_str()) {
                         self.refresh_active_view(window, cx);
+                    }
+                }
+                // ─── graph UI (GUI2) ─── `sources-changed` /
+                // plugin-worker `activity-changed` (TS bus parity):
+                // the oracle refetches the source directory / dock;
+                // here the Home graph snapshot carries both. Home-only.
+                AppEvent::SourcesChanged | AppEvent::ActivityChanged => {
+                    if matches!(self.route, Route::Home) {
+                        self.request_graph_fetch(cx);
                     }
                 }
             },
@@ -1168,12 +1189,103 @@ impl LearnHarnessApp {
 // in `home.rs`) lands here through the stage-style WeakEntity seam.
 // GUI3B adds the empty-stage click (`on_stage_click`, same clear),
 // chat-only session deep-links, and the Esc close below — camera
-// move stays vacuous (no graph camera yet).
+// move dismissal landed with GCAM (see the GCAM impl block below).
 impl LearnHarnessApp {
     /// Clear the graph node selection (detail-card close), notifying
     /// only on change.
     pub fn clear_graph_selection(&mut self, cx: &mut Context<Self>) {
         if graph_clear_selection(&mut self.graph_selected) {
+            cx.notify();
+        }
+    }
+}
+
+// ─── graph camera (GCAM) ──────────────────────────────────────────────
+// Camera lifecycle + user-move dismissal for the home graph. parity:
+// the oracle renderer's `hasFit`/fit/resize law and `onCameraMove`
+// (`graph-canvas.ts:740-768,895-907`; `graph-view.tsx:1400-1404` —
+// selection dismissal; the oracle also closes its ctx-node menu here,
+// which Rust does not have yet). Every applied camera change — user
+// wheel/pan AND the resize fit/center-anchor, which the oracle
+// applies through d3-zoom — clears the selection. The camera itself
+// is transient per session (module note on the fields above).
+impl LearnHarnessApp {
+    /// Materialize the fit camera from the current scene/box when the
+    /// state is still unfit (the oracle fits on first non-empty
+    /// `setData`, `graph-canvas.ts:789`), so a user wheel/pan starts
+    /// from the painted fit transform rather than nothing.
+    fn graph_camera_ensure_fit(&mut self) {
+        let Some(bounds) = self.graph_scene.as_ref().and_then(|s| s.world_bounds()) else {
+            return;
+        };
+        let canvas_bounds = bounds_snapshot(&self.graph_canvas_bounds);
+        let (w, h) = if canvas_bounds.w >= 10.0 && canvas_bounds.h >= 10.0 {
+            (canvas_bounds.w, canvas_bounds.h)
+        } else {
+            let region = bounds_snapshot(&self.graph_bounds);
+            let (w, h) = crate::home::graph_box_size(region.w as f32, region.h as f32);
+            (f64::from(w), f64::from(h))
+        };
+        self.graph_camera.ensure_fit(bounds, w, h);
+    }
+
+    /// Resize sync from the measuring canvas (deferred notify, stage
+    /// precedent): fit once on the first real size, center-anchor
+    /// after — never refit a fitted/user camera. Applied transforms
+    /// dismiss the selection (oracle `onCameraMove` via d3-zoom,
+    /// `graph-canvas.ts:703,754-755`).
+    pub fn sync_graph_camera_size(&mut self, cx: &mut Context<Self>) {
+        let bounds = bounds_snapshot(&self.graph_canvas_bounds);
+        let world = self.graph_scene.as_ref().and_then(|s| s.world_bounds());
+        let outcome = self.graph_camera.on_resize(bounds.w, bounds.h, world);
+        if outcome.camera_move_fires() {
+            let _ = graph_clear_selection(&mut self.graph_selected);
+            cx.notify();
+        }
+    }
+
+    /// Wheel zoom-to-cursor (focus already viewport-local via the
+    /// bounds slot). parity: `graph-canvas.ts:940-951`.
+    pub fn graph_camera_wheel(
+        &mut self,
+        focus_x: f64,
+        focus_y: f64,
+        delta_y: f64,
+        line_mode: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.graph_camera_ensure_fit();
+        if self
+            .graph_camera
+            .wheel((focus_x, focus_y), delta_y, line_mode)
+        {
+            let _ = graph_clear_selection(&mut self.graph_selected);
+            cx.notify();
+        }
+    }
+
+    /// Background drag press (window point): start a pan. Node
+    /// presses never reach here (hit-div mousedown guard).
+    pub fn graph_drag_start(&mut self, x: f64, y: f64, cx: &mut Context<Self>) {
+        self.graph_camera_ensure_fit();
+        self.graph_camera.drag_start(x, y);
+        cx.notify(); // grabbing cursor
+    }
+
+    /// Background drag move: pan 1:1; any applied pan dismisses the
+    /// selection (oracle d3-zoom pan → `onCameraMove`).
+    pub fn graph_drag_move(&mut self, x: f64, y: f64, cx: &mut Context<Self>) {
+        if self.graph_camera.drag_move(x, y) {
+            let _ = graph_clear_selection(&mut self.graph_selected);
+            cx.notify();
+        }
+    }
+
+    /// Background drag release (incl. release-out): end the pan.
+    pub fn graph_drag_end(&mut self, cx: &mut Context<Self>) {
+        let was_dragging = self.graph_camera.is_dragging();
+        let _ = self.graph_camera.drag_end();
+        if was_dragging {
             cx.notify();
         }
     }

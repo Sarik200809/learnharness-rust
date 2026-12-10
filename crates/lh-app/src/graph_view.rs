@@ -29,11 +29,37 @@
 //!   "Attach your material with the paperclip or drag and drop.".
 //!
 //! Deliberate phase-1 limits (recorded, not silent — phase 2 candidates):
-//! - No camera: the scene is fit into a bounded box (default
-//!   [`DEFAULT_GRAPH_WIDTH`] × [`DEFAULT_GRAPH_HEIGHT`]) by a pure
-//!   fit transform. Pan/zoom reuse of `crate::stage` is the next wave;
-//!   the seam is that `render_graph_scene_sized` accepts any box and the
-//!   fit transform is a pure function of (`world_bounds`, width, height).
+//! - Camera (phase 2, GCAM): [`GraphCameraState`] owns `{k, x, y}`
+//!   (`screen = world·k + (x, y)`) beside the app's graph state. At rest
+//!   (untouched) it equals [`fit_graph`] exactly — the fit transform is
+//!   the at-rest camera and the fallback before the first real size.
+//!   Oracle law (`graph-canvas.ts`): `scaleExtent [0.02, 40]` (`:698`);
+//!   wheel zoom-to-cursor with d3-zoom's own sensitivity
+//!   `delta = -deltaY * (deltaMode === 1 ? 0.05 : deltaMode ? 1 : 0.002)`,
+//!   target `k` clamped to the extent (`:942-946`), glide-anchored at
+//!   the cursor (`:1210-1212`); dblclick zoom DISABLED (`:708`);
+//!   `hasFit` — fit once on first real size / first non-empty data,
+//!   never refit over a user/restored camera (`:789,750,895-907`);
+//!   resize with a fitted camera CENTER-ANCHORS (same world point under
+//!   the new center, same `k`) instead of refitting (`:747-761`).
+//!   Interactions land on the graph container (wheel + background drag
+//!   pan; node hit divs stop mousedown propagation so a node press
+//!   never starts a pan — the Rust graph has no node-drag physics, so
+//!   the oracle's node-drag branch `graph-canvas.ts:990-1012` has no
+//!   Rust counterpart and node clicks stay plain clicks). Any applied
+//!   camera change dismisses the detail card like the oracle's
+//!   `onCameraMove` (`graph-view.tsx:1400-1404`): user wheel/pan AND
+//!   the resize center-anchor / first fit, which the oracle also
+//!   applies through d3-zoom so the zoom event (and dismissal) fires
+//!   "exactly as with any other camera change" (`graph-canvas.ts:754-755`,
+//!   `:1214-1215`). Persistence: the oracle stores the camera per-device
+//!   in `localStorage["lh.graph.camera.v1"]`
+//!   (`graph-view.tsx:128,1334-1368`), deliberately NOT the settings
+//!   ledger; no per-device KV seam exists in lh-app yet, so the Rust
+//!   camera is transient per app session (recorded deviation
+//!   candidate; [`GraphCamera::validated`] keeps the oracle restore
+//!   validation ready for a future seam). Remaining gaps: label
+//!   wrapping / the labelZoom ladder panel, and camera persistence.
 //! - Node labels are single-line and ellipsized at
 //!   [`LABEL_MAX_CHARS`]; the oracle never truncates — it word-wraps at
 //!   170 world units (`graph-canvas.ts:297,1312-1322`). Wrapping needs the
@@ -57,9 +83,10 @@
 //!   below the clicked node via the pure [`detail_card_position`] law
 //!   (gap 12, margin 8, flip above near the bottom, horizontal clamp —
 //!   `observeNodeCardPosition`, `graph-view.tsx:941-964`), computed
-//!   from the current fit transform (there is no camera yet, so the
-//!   oracle's camera-move dismissal, `:1400-1404`, is vacuously
-//!   satisfied until a pan/zoom wave). Card height comes from the
+//!   from the current effective camera transform (fit at rest; the
+//!   oracle's camera-move dismissal, `:1400-1404`, is wired in GCAM —
+//!   wheel/pan/resize-anchor camera moves clear the selection via the
+//!   camera callbacks in `app_view.rs`). Card height comes from the
 //!   pure [`detail_card_size_estimate`] (the oracle measures the real
 //!   card with a `ResizeObserver`, `:960-962`; the estimate can err
 //!   near the flip threshold — a recorded deviation candidate).
@@ -80,9 +107,11 @@
 //! brief allows — each proposition node gets an invisible absolutely
 //! positioned `div` over the canvas, sized disc + the oracle's
 //! `PICKING_PAD = 10` (`graph-canvas.ts:317`). Because the component is a
-//! fixed bounded box, the fit transform (and therefore every hit div) is
-//! computable at construction time. Phase 2 (stage wiring) should replace
-//! this with bounds measured in prepaint.
+//! fixed bounded box, the effective camera transform (and therefore
+//! every hit div) is computable at construction time from the
+//! app-owned [`GraphCameraState`]; a measuring canvas inside the
+//! container (stage idiom) feeds real bounds back for wheel-focus
+//! conversion and the resize lifecycle.
 
 #![allow(dead_code)]
 
@@ -91,6 +120,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{h_flex, v_flex, Icon};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
 
@@ -98,6 +128,7 @@ use lh_core::graph::{GraphEdge as CoreGraphEdge, Position as CorePosition};
 use lh_core::graph_initial_layout::seed_missing_node_positions;
 use lh_core::layout::incremental_layout;
 
+use crate::stage::{bounds_snapshot, scroll_delta_y_line, viewport_focus, StageBoundsSlot};
 use crate::theme::LhTheme;
 
 /// Default bounded box for [`render_graph_scene`] (px). Phase 1 is a
@@ -916,6 +947,459 @@ pub fn truncate_label(label: &str, max_chars: usize) -> String {
     }
 }
 
+// ─── Graph camera (GCAM, pure) ──────────────────────────────────────────────
+// parity: `GraphCanvasRenderer` camera law in
+// `learnharness/components/graph-canvas.ts` (d3-zoom behavior `:697-711`,
+// custom wheel `:940-951`, glide anchor `:1199-1221`, `fit()` `:895-907`,
+// ResizeObserver `:740-768`, `hasFit` `:592-593`) and the persistence /
+// restore validation in `components/graph-view.tsx:128,1338-1352`. The
+// GPUI element has no rAF loop, so wheel zoom applies the glide's
+// endpoint instantly (same cursor-anchored final transform); pan is
+// 1:1 from drag deltas exactly as d3-zoom's drag translates.
+
+/// d3-zoom `scaleExtent` lower bound. parity:
+/// `graph-canvas.ts:698` (also the wheel clamp `:946`).
+pub const CAMERA_MIN_K: f64 = 0.02;
+/// d3-zoom `scaleExtent` upper bound. parity:
+/// `graph-canvas.ts:698` (also the wheel clamp `:946`).
+pub const CAMERA_MAX_K: f64 = 40.0;
+/// Pointer travel (px) past which a press becomes a drag/pan rather
+/// than a click. parity: `CLICK_SLOP` (`graph-canvas.ts:320`), applied
+/// at `:960` (node drag) and `:1050` (background click-vs-pan).
+pub const CLICK_SLOP_PX: f64 = 4.0;
+/// Minimum viewport side (px) for a fit — the oracle refuses to fit
+/// into an unlaid-out canvas. parity: `fit()` guard
+/// (`graph-canvas.ts:899`) and `refreshFitZoom` (`:916`).
+pub const CAMERA_FIT_MIN_PX: f64 = 10.0;
+
+/// Wheel sensitivity by DOM `deltaMode`: line mode (`1`) scales by
+/// 0.05, any other nonzero mode (page) by 1, pixel mode (`0`) by
+/// 0.002. parity: `graph-canvas.ts:942`.
+pub fn graph_wheel_rate(delta_mode: u32) -> f64 {
+    if delta_mode == 1 {
+        0.05
+    } else if delta_mode != 0 {
+        1.0
+    } else {
+        0.002
+    }
+}
+
+/// Wheel zoom factor for one wheel event: `exp(-deltaY * rate)`.
+/// parity: d3-zoom's own sensitivity as pinned at
+/// `graph-canvas.ts:939-946` (`delta = -e.deltaY * rate`, then
+/// `k * exp(delta)`); the oracle's `node_modules/d3-zoom` is not
+/// vendored in this repo, so the renderer's own formula is the pin.
+/// GPUI `ScrollDelta` has no page mode: `Lines` maps to mode 1 and
+/// `Pixels` to mode 0 (see [`graph_wheel_factor`]).
+pub fn graph_wheel_factor_mode(delta_y: f64, delta_mode: u32) -> f64 {
+    (-delta_y * graph_wheel_rate(delta_mode)).exp()
+}
+
+/// GPUI-facing wheel factor: line-mode deltas use the `deltaMode === 1`
+/// rate, pixel deltas the pixel rate. parity: `graph-canvas.ts:942`
+/// (see [`graph_wheel_factor_mode`]).
+pub fn graph_wheel_factor(delta_y: f64, line_mode: bool) -> f64 {
+    graph_wheel_factor_mode(delta_y, if line_mode { 1 } else { 0 })
+}
+
+/// One camera transform `{k, x, y}`: `screen = world·k + (x, y)`,
+/// element-relative px. parity: d3-zoom's `ZoomTransform`
+/// (`graph-canvas.ts:591,736,759,905,1218`) and the persisted shape
+/// (`graph-view.tsx:128`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GraphCamera {
+    pub k: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+impl GraphCamera {
+    /// Restore validation: `k` finite and `> 0`, `x`/`y` finite —
+    /// anything else is rejected so the caller falls back to fit.
+    /// parity: constructor `initialCamera` check
+    /// (`graph-canvas.ts:728-731`) and the localStorage parse check
+    /// (`graph-view.tsx:1343-1348`). Note the extent clamp is NOT
+    /// applied here (the oracle validates `k > 0` only).
+    pub fn validated(k: f64, x: f64, y: f64) -> Option<Self> {
+        if k.is_finite() && k > 0.0 && x.is_finite() && y.is_finite() {
+            Some(Self { k, x, y })
+        } else {
+            None
+        }
+    }
+
+    /// Camera from a fit transform (the at-rest camera).
+    pub fn from_fit(fit: GraphFit) -> Self {
+        Self {
+            k: fit.scale,
+            x: fit.offset_x,
+            y: fit.offset_y,
+        }
+    }
+
+    /// This camera as the screen-mapping [`GraphFit`] the paint path
+    /// consumes (`scale = k`, offsets = `x`/`y`).
+    pub fn to_fit(self) -> GraphFit {
+        GraphFit {
+            scale: self.k,
+            offset_x: self.x,
+            offset_y: self.y,
+        }
+    }
+
+    /// Map a world point to element-relative screen px.
+    pub fn map(&self, point: (f64, f64)) -> (f32, f32) {
+        self.to_fit().map(point)
+    }
+
+    /// Inverse map: the world point under a screen point. A degenerate
+    /// `k` (zero-fit box) has no inverse; `(0, 0)` is returned rather
+    /// than NaN geometry downstream.
+    pub fn world_at(&self, screen: (f64, f64)) -> (f64, f64) {
+        if self.k.is_finite() && self.k > 0.0 {
+            ((screen.0 - self.x) / self.k, (screen.1 - self.y) / self.k)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Translate the camera by a screen-space drag delta (1:1 — d3-zoom
+    /// pan). Returns true when the camera actually moved. Non-finite
+    /// deltas never move.
+    pub fn pan_by(&mut self, dx: f64, dy: f64) -> bool {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return false;
+        }
+        let (next_x, next_y) = (self.x + dx, self.y + dy);
+        if next_x.is_finite() && next_y.is_finite() {
+            self.x = next_x;
+            self.y = next_y;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Wheel zoom anchored at the cursor (`focus`, element-relative
+    /// px): the world point under the cursor stays under it. The new
+    /// `k` is clamped to [`CAMERA_MIN_K`, `CAMERA_MAX_K`]. parity:
+    /// wheel target (`graph-canvas.ts:944-947`) applied through the
+    /// glide anchor `x = tx - (tx - x)·(k'/k)` (`:1210-1212`) — this
+    /// applies that endpoint in one step (no rAF glide in GPUI).
+    /// Returns true when the camera actually changed.
+    pub fn zoom_to_cursor(&mut self, focus: (f64, f64), delta_y: f64, line_mode: bool) -> bool {
+        if !focus.0.is_finite()
+            || !focus.1.is_finite()
+            || !delta_y.is_finite()
+            || !(self.k.is_finite() && self.k > 0.0)
+        {
+            return false;
+        }
+        let factor = graph_wheel_factor(delta_y, line_mode);
+        let new_k = (self.k * factor).clamp(CAMERA_MIN_K, CAMERA_MAX_K);
+        if !new_k.is_finite() || new_k == self.k {
+            return false;
+        }
+        let scale = new_k / self.k;
+        let new_x = focus.0 - (focus.0 - self.x) * scale;
+        let new_y = focus.1 - (focus.1 - self.y) * scale;
+        if new_x.is_finite() && new_y.is_finite() {
+            self.k = new_k;
+            self.x = new_x;
+            self.y = new_y;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// What a resize sync did to the camera, so the caller can fire the
+/// oracle's camera-move side effects (detail-card dismissal) exactly
+/// when a transform was applied through the zoom behavior. parity:
+/// every `zoomBehavior.transform` application dispatches the zoom
+/// event → `onCameraMove` (`graph-canvas.ts:699-703`), including the
+/// first `fit()` (`:903-906`) and the resize center-anchor (`:757-760`,
+/// "d3 state, persistence, card-dismiss all agree", `:754-755`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphCameraResizeOutcome {
+    /// No camera yet and the new size fit the graph (`hasFit` set).
+    Fitted,
+    /// A fitted camera was center-anchored to the new size (same `k`,
+    /// world point under the center preserved) — never a refit.
+    CenterAnchored,
+    /// Nothing applied (same size, too-small size, or no data yet).
+    Unchanged,
+}
+
+impl GraphCameraResizeOutcome {
+    /// True when a camera transform was applied — the oracle fires
+    /// `onCameraMove` (dismissal + persistence) for both applied
+    /// outcomes. parity: `graph-canvas.ts:703,754-755,1214-1215`.
+    pub fn camera_move_fires(self) -> bool {
+        !matches!(self, GraphCameraResizeOutcome::Unchanged)
+    }
+}
+
+/// In-flight background drag (window coords; only deltas are used).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GraphDragState {
+    /// Press point (window px).
+    down: (f64, f64),
+    /// Last move point (window px).
+    last: (f64, f64),
+}
+
+/// App-owned graph camera state: the fitted/restored/user camera plus
+/// the lifecycle flags the oracle keeps on the renderer (`hasFit`,
+/// last-synced viewport size) and the transient drag. Constructed
+/// unfit: the effective transform falls back to [`fit_graph`] until
+/// the first real size fits it — at rest the paint is therefore
+/// byte-identical to the pre-camera fit-only renderer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphCameraState {
+    camera: Option<GraphCamera>,
+    has_fit: bool,
+    user_adjusted: bool,
+    viewport_w: f64,
+    viewport_h: f64,
+    drag: Option<GraphDragState>,
+}
+
+impl Default for GraphCameraState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GraphCameraState {
+    /// Unfit state: no camera, no fit yet, zero viewport (the oracle
+    /// renderer's constructor state before the first ResizeObserver
+    /// callback, `graph-canvas.ts:591-598`).
+    pub fn new() -> Self {
+        Self {
+            camera: None,
+            has_fit: false,
+            user_adjusted: false,
+            viewport_w: 0.0,
+            viewport_h: 0.0,
+            drag: None,
+        }
+    }
+
+    /// Restored-camera state (oracle `initialCamera`: `hasFit` set so
+    /// neither resize nor new data re-fits over it,
+    /// `graph-canvas.ts:727-738`). The viewport stays zero until the
+    /// first size sync, which then keeps the camera verbatim (the
+    /// oracle's `prevW > 0` guard, `:756`).
+    pub fn restored(camera: GraphCamera) -> Self {
+        Self {
+            camera: Some(camera),
+            has_fit: true,
+            user_adjusted: true,
+            viewport_w: 0.0,
+            viewport_h: 0.0,
+            drag: None,
+        }
+    }
+
+    /// Restored state from raw parts via [`GraphCamera::validated`]:
+    /// invalid input yields the unfit state (fit fallback). parity:
+    /// `graph-view.tsx:1343-1352` (corrupt entry → renderer fits).
+    pub fn restored_validated(k: f64, x: f64, y: f64) -> Self {
+        match GraphCamera::validated(k, x, y) {
+            Some(camera) => Self::restored(camera),
+            None => Self::new(),
+        }
+    }
+
+    /// The live camera, if fitted/restored/user-applied.
+    pub fn camera(&self) -> Option<GraphCamera> {
+        self.camera
+    }
+
+    /// True once a fit (or restore) has happened — the oracle's
+    /// `hasFit` (`graph-canvas.ts:593`).
+    pub fn has_fit(&self) -> bool {
+        self.has_fit
+    }
+
+    /// True when the user (or a restore) moved the camera — a resize
+    /// then center-anchors instead of refitting.
+    pub fn user_adjusted(&self) -> bool {
+        self.user_adjusted
+    }
+
+    /// True while a background drag is in flight (cursor affordance).
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// The transform to paint/hit-test with: the live camera when
+    /// present, else the fit of `bounds` into `width × height` — the
+    /// pre-GCAM fit-only mapping, so an untouched camera paints
+    /// exactly as before.
+    pub fn effective_fit(&self, bounds: (f64, f64, f64, f64), width: f32, height: f32) -> GraphFit {
+        match self.camera {
+            Some(camera) => camera.to_fit(),
+            None => fit_graph(bounds, width, height),
+        }
+    }
+
+    /// Fit once, when neither a restored/user camera nor a prior fit
+    /// exists and the box is real (`>= 10px` a side). parity: `fit()`
+    /// (`graph-canvas.ts:895-907`) as called from `setData` (`:789`)
+    /// and the ResizeObserver (`:750`). Returns true when fitted.
+    /// The fitting box is the component box, and the fit itself is
+    /// [`fit_graph`] (the Rust at-rest camera — see module docs).
+    pub fn ensure_fit(&mut self, bounds: (f64, f64, f64, f64), width: f64, height: f64) -> bool {
+        if self.has_fit || self.camera.is_some() {
+            return false;
+        }
+        if !(width >= CAMERA_FIT_MIN_PX && height >= CAMERA_FIT_MIN_PX) {
+            return false;
+        }
+        self.camera = Some(GraphCamera::from_fit(fit_graph(
+            bounds,
+            width as f32,
+            height as f32,
+        )));
+        self.has_fit = true;
+        true
+    }
+
+    /// Resize lifecycle for a newly measured viewport size. parity:
+    /// the ResizeObserver callback (`graph-canvas.ts:740-768`):
+    /// capture the world point under the PRE-resize center, sync the
+    /// size, then fit when `!hasFit`, else center-anchor the same
+    /// world point under the new center at the same `k`. A user camera
+    /// is therefore never refit, only re-anchored. `bounds` is the
+    /// current world bbox (only needed for the first fit).
+    pub fn on_resize(
+        &mut self,
+        new_w: f64,
+        new_h: f64,
+        bounds: Option<(f64, f64, f64, f64)>,
+    ) -> GraphCameraResizeOutcome {
+        if !(new_w.is_finite() && new_h.is_finite() && new_w > 0.0 && new_h > 0.0) {
+            return GraphCameraResizeOutcome::Unchanged;
+        }
+        let (prev_w, prev_h) = (self.viewport_w, self.viewport_h);
+        let outcome = if !self.has_fit {
+            match bounds {
+                Some(bounds) if self.ensure_fit(bounds, new_w, new_h) => {
+                    GraphCameraResizeOutcome::Fitted
+                }
+                _ => GraphCameraResizeOutcome::Unchanged,
+            }
+        } else if prev_w > 0.0 && prev_h > 0.0 && (new_w != prev_w || new_h != prev_h) {
+            match self.camera {
+                Some(mut camera) => {
+                    // World point under the pre-resize center
+                    // (`(prevW/2 - tx)/k`, `:747-748`), re-anchored
+                    // under the new center (`:759`).
+                    let world = camera.world_at((prev_w / 2.0, prev_h / 2.0));
+                    camera.x = new_w / 2.0 - world.0 * camera.k;
+                    camera.y = new_h / 2.0 - world.1 * camera.k;
+                    if camera.x.is_finite() && camera.y.is_finite() {
+                        self.camera = Some(camera);
+                        GraphCameraResizeOutcome::CenterAnchored
+                    } else {
+                        GraphCameraResizeOutcome::Unchanged
+                    }
+                }
+                None => GraphCameraResizeOutcome::Unchanged,
+            }
+        } else {
+            GraphCameraResizeOutcome::Unchanged
+        };
+        self.viewport_w = new_w;
+        self.viewport_h = new_h;
+        outcome
+    }
+
+    /// Begin a background drag at a window point. parity: empty-stage
+    /// `pointerdown` (`graph-canvas.ts:1013-1014`) — node presses never
+    /// reach here (node hit divs stop mousedown propagation, the
+    /// `preventDefault` equivalent of `:990-996` for the pan path).
+    /// A drag also cancels any pending wheel glide in the oracle;
+    /// the instant GPUI wheel has no glide to cancel.
+    pub fn drag_start(&mut self, x: f64, y: f64) {
+        if x.is_finite() && y.is_finite() {
+            self.drag = Some(GraphDragState {
+                down: (x, y),
+                last: (x, y),
+            });
+        }
+    }
+
+    /// Continue a background drag: pan by the 1:1 delta since the last
+    /// move point (d3-zoom drag translate). Returns true when the
+    /// camera moved (the caller fires the camera-move dismissal).
+    /// parity: d3-zoom pan via the zoom event (`graph-canvas.ts:699-703`).
+    pub fn drag_move(&mut self, x: f64, y: f64) -> bool {
+        let Some(drag) = self.drag.as_mut() else {
+            return false;
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        let (dx, dy) = (x - drag.last.0, y - drag.last.1);
+        drag.last = (x, y);
+        self.pan_by(dx, dy)
+    }
+
+    /// End a background drag. Returns true when a drag was active and
+    /// travelled past [`CLICK_SLOP_PX`] — the oracle's click-vs-pan
+    /// suppression test (`graph-canvas.ts:1048-1050`). (In GPUI the
+    /// trailing background click still fires, but any pan past slop
+    /// already dismissed the selection via the camera-move path, so
+    /// its stage-click clear is a no-op — observable equivalence.)
+    pub fn drag_end(&mut self) -> bool {
+        match self.drag.take() {
+            Some(drag) => {
+                let travelled = ((drag.last.0 - drag.down.0).powi(2)
+                    + (drag.last.1 - drag.down.1).powi(2))
+                .sqrt();
+                travelled > CLICK_SLOP_PX
+            }
+            None => false,
+        }
+    }
+
+    /// Pan the camera by a screen delta (user move). Returns true
+    /// when the camera moved; a move marks the camera user-adjusted
+    /// (and fitted, since a move can only start from the fit/restore
+    /// camera the caller materialized via [`Self::ensure_fit`]).
+    pub fn pan_by(&mut self, dx: f64, dy: f64) -> bool {
+        let moved = match self.camera.as_mut() {
+            Some(camera) => camera.pan_by(dx, dy),
+            None => false,
+        };
+        if moved {
+            self.has_fit = true;
+            self.user_adjusted = true;
+        }
+        moved
+    }
+
+    /// Wheel zoom-to-cursor (user move). `focus` is element-relative
+    /// px. Returns true when the camera changed (extent-clamped
+    /// no-ops at the bounds return false).
+    pub fn wheel(&mut self, focus: (f64, f64), delta_y: f64, line_mode: bool) -> bool {
+        let moved = match self.camera.as_mut() {
+            Some(camera) => camera.zoom_to_cursor(focus, delta_y, line_mode),
+            None => false,
+        };
+        if moved {
+            self.has_fit = true;
+            self.user_adjusted = true;
+        }
+        moved
+    }
+}
+
 // ─── Detail-card placement (pure, phase 3b) ─────────────────────────────────
 
 /// Greedy word-wrap line count for `text` at `chars_per_line` chars
@@ -1159,6 +1643,35 @@ pub struct GraphCallbacks {
     /// (phase 3b): dismiss the detail card. parity:
     /// `onStageClick: () => setSelected(null)` (`graph-view.tsx:1382`).
     pub on_stage_click: Arc<dyn Fn(&mut App) + Send + Sync>,
+    // ─── graph camera (GCAM) ─── wheel/pan/size callbacks, mirroring
+    // the stage seams (`stage.rs` `StageCallbacks`): positions are
+    // window coords for drags (deltas only), viewport-local for the
+    // wheel focus (converted through `measure_bounds`, the oracle's
+    // `clientX - rect.left`, `graph-canvas.ts:1073-1076`). The app
+    // backs these with WeakEntity updates mutating its
+    // `GraphCameraState` and clearing the selection on any applied
+    // camera move — the oracle's `onCameraMove`
+    // (`graph-view.tsx:1400-1404`; no ctx-node menu exists in Rust).
+    /// Wheel over the graph: `(focus_x, focus_y, delta_y, line_mode)`.
+    /// parity: custom wheel (`graph-canvas.ts:940-951`); dblclick zoom
+    /// stays disabled (no handler is wired, `:708`).
+    pub on_wheel: Arc<dyn Fn(f64, f64, f64, bool, &mut App) + Send + Sync>,
+    /// Background drag press (window point) — starts a pan.
+    pub on_drag_start: Arc<dyn Fn(f64, f64, &mut App) + Send + Sync>,
+    /// Background drag move (window point) — pans 1:1.
+    pub on_drag_move: Arc<dyn Fn(f64, f64, &mut App) + Send + Sync>,
+    /// Background drag release (also on release-out, stage precedent).
+    pub on_drag_end: Arc<dyn Fn(&mut App) + Send + Sync>,
+    /// Measuring-canvas bounds slot (stage idiom): the container's
+    /// window bounds for wheel-focus conversion and resize sync.
+    /// `None` disables size feedback (focus falls back to window
+    /// coords, resize never syncs — preview/tests).
+    pub measure_bounds: Option<StageBoundsSlot>,
+    /// Fired (window, app) when the measuring canvas records changed
+    /// bounds — the app syncs the camera resize lifecycle from the
+    /// slot snapshot (stage `on_measure_changed` precedent). The
+    /// measuring canvas fires it only on change (repaint-loop guard).
+    pub on_measure_changed: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>,
 }
 
 impl GraphCallbacks {
@@ -1169,6 +1682,12 @@ impl GraphCallbacks {
             on_detail_close: Arc::new(|_| {}),
             on_session_open: Arc::new(|_, _, _| {}),
             on_stage_click: Arc::new(|_| {}),
+            on_wheel: Arc::new(|_, _, _, _, _| {}),
+            on_drag_start: Arc::new(|_, _, _| {}),
+            on_drag_move: Arc::new(|_, _, _| {}),
+            on_drag_end: Arc::new(|_| {}),
+            measure_bounds: None,
+            on_measure_changed: Arc::new(|_, _| {}),
         }
     }
 }
@@ -1446,9 +1965,9 @@ fn render_empty_graph(theme: &LhTheme, width: f32, height: f32) -> AnyElement {
 /// proposition nodes invoke `callbacks.on_node_click` with the node id
 /// (hit divs, module docs); implication nodes are never clickable.
 ///
-/// Future seam (next wave): pass the stage viewport's box instead of
-/// the default and let the stage own pan/zoom around this canvas; the
-/// fit transform here is the at-rest (fit) camera.
+/// The fit transform is the at-rest (fit) camera; pan/zoom state
+/// lives in the app-owned [`GraphCameraState`] (see
+/// [`render_graph_scene_camera`]).
 pub fn render_graph_scene(
     scene: &GraphScene,
     theme: &LhTheme,
@@ -1467,7 +1986,9 @@ pub fn render_graph_scene(
 
 /// [`render_graph_scene`] in an explicit bounded box (px, clamped to a
 /// sane minimum so a degenerate caller box cannot produce negative
-/// geometry).
+/// geometry), painting with the fit camera (no live camera state).
+/// Kept for previews/tests; the app renders through
+/// [`render_graph_scene_camera`] so wheel/pan mutate shared state.
 pub fn render_graph_scene_sized(
     scene: &GraphScene,
     theme: &LhTheme,
@@ -1475,6 +1996,34 @@ pub fn render_graph_scene_sized(
     callbacks: &GraphCallbacks,
     width: f32,
     height: f32,
+) -> AnyElement {
+    render_graph_scene_camera(
+        scene,
+        theme,
+        selected_id,
+        callbacks,
+        width,
+        height,
+        &GraphCameraState::new(),
+    )
+}
+
+/// [`render_graph_scene_sized`] with the app-owned camera state
+/// (GCAM): the paint/hit transform is `camera.effective_fit(...)`
+/// (live camera when fitted/restored/user-moved, else the fit — the
+/// untouched mapping is identical), node disc radius follows the
+/// camera `k` ([`node_radius_px`]), and the container carries the
+/// wheel/drag listeners plus the measuring canvas. parity:
+/// `graph-canvas.ts:697-711` (zoom behavior; dblclick disabled),
+/// `:940-951` (wheel), `:982-1054` (pointer down/up, click slop).
+pub fn render_graph_scene_camera(
+    scene: &GraphScene,
+    theme: &LhTheme,
+    selected_id: Option<&str>,
+    callbacks: &GraphCallbacks,
+    width: f32,
+    height: f32,
+    camera: &GraphCameraState,
 ) -> AnyElement {
     let width = if width.is_finite() && width > 0.0 {
         width.max(240.0)
@@ -1492,7 +2041,9 @@ pub fn render_graph_scene_sized(
     }
 
     let bounds = scene.world_bounds().unwrap_or((0.0, 0.0, 0.0, 0.0));
-    let fit = fit_graph(bounds, width, height);
+    // GCAM: live camera when present, else the fit (identical mapping
+    // at rest — `GraphCameraState::effective_fit`).
+    let fit = camera.effective_fit(bounds, width, height);
     let radius_px = node_radius_px(fit.scale);
     let hit_radius = radius_px + PICKING_PAD_PX;
     let accent = theme.lh_accent;
@@ -1529,6 +2080,21 @@ pub fn render_graph_scene_sized(
     .w_full()
     .h_full();
 
+    // ─── graph camera (GCAM) ─── container listeners. Wheel/drag
+    // bubble here from every child (canvas, background, hit divs);
+    // a press starting on a node never arrives because the hit divs
+    // stop mousedown propagation (below) — the oracle's node-press
+    // `preventDefault` pan guard (`graph-canvas.ts:990-996`) applied
+    // to the pan path (Rust has no node-drag physics). dblclick zoom
+    // is deliberately NOT wired (oracle disables it, `:708`). Drag
+    // positions are window coords (stage precedent — deltas only);
+    // the wheel focus is viewport-local via the measuring slot.
+    let on_wheel = callbacks.on_wheel.clone();
+    let wheel_slot = callbacks.measure_bounds.clone();
+    let on_drag_start = callbacks.on_drag_start.clone();
+    let on_drag_move = callbacks.on_drag_move.clone();
+    let on_drag_end = callbacks.on_drag_end.clone();
+    let on_drag_end_out = callbacks.on_drag_end.clone();
     let mut container = div()
         .relative()
         .w(px(width))
@@ -1538,7 +2104,78 @@ pub fn render_graph_scene_sized(
         .border_1()
         .border_color(theme.border)
         .bg(theme.background)
+        .when(camera.is_dragging(), |el| el.cursor_grabbing())
+        .when(!camera.is_dragging(), |el| el.cursor_grab())
+        .on_scroll(move |event, _, cx| {
+            let (dy, line_mode) = scroll_delta_y_line(&event.delta);
+            let bounds = wheel_slot
+                .as_ref()
+                .map(|slot| bounds_snapshot(slot))
+                .unwrap_or_default();
+            let (fx, fy) = viewport_focus(
+                &bounds,
+                f32::from(event.position.x) as f64,
+                f32::from(event.position.y) as f64,
+            );
+            on_wheel(fx, fy, dy, line_mode, cx);
+        })
+        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+            on_drag_start(
+                f32::from(event.position.x) as f64,
+                f32::from(event.position.y) as f64,
+                cx,
+            );
+        })
+        .on_mouse_move(move |event, _, cx| {
+            on_drag_move(
+                f32::from(event.position.x) as f64,
+                f32::from(event.position.y) as f64,
+                cx,
+            );
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| on_drag_end(cx))
+        .on_mouse_up_out(MouseButton::Left, move |_, _, cx| on_drag_end_out(cx))
         .child(canvas_el);
+
+    // ─── graph camera (GCAM) ─── measuring canvas (stage idiom,
+    // `stage.rs` `stage_element`): absolute inset-0, paints nothing,
+    // records container bounds into the app's slot and fires
+    // `on_measure_changed` only on change — the app syncs the resize
+    // lifecycle (fit-once / center-anchor) from the slot snapshot.
+    // Change-only firing is the repaint-loop guard (`StageBounds::record`).
+    if let Some(slot) = callbacks.measure_bounds.clone() {
+        let on_changed = callbacks.on_measure_changed.clone();
+        container = container.child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .child(
+                    canvas(
+                        move |bounds, window, cx| {
+                            let changed = {
+                                let mut guard =
+                                    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.record(
+                                    f32::from(bounds.origin.x) as f64,
+                                    f32::from(bounds.origin.y) as f64,
+                                    f32::from(bounds.size.width) as f64,
+                                    f32::from(bounds.size.height) as f64,
+                                )
+                            };
+                            if changed {
+                                on_changed(window, cx);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .w_full()
+                    .h_full(),
+                ),
+        );
+    }
 
     // Empty-stage click layer (phase 3b): an absolute div BELOW the
     // node hit divs but above the canvas. GPUI hit-testing picks the
@@ -1565,8 +2202,12 @@ pub fn render_graph_scene_sized(
     );
 
     // Invisible hit divs over proposition nodes (implication nodes are
-    // never picked). Element-relative coords come from the same fit
-    // transform the canvas paints with.
+    // never picked). Element-relative coords come from the same
+    // effective camera transform the canvas paints with. GCAM: the
+    // mousedown stop-propagation keeps a node press from bubbling to
+    // the container's pan start (oracle node-press guard,
+    // `graph-canvas.ts:990-996`); it does NOT stop the click, so the
+    // Home drain above still sees node clicks.
     for (idx, node) in scene.nodes.iter().enumerate() {
         if node.is_implication {
             continue;
@@ -1585,6 +2226,7 @@ pub fn render_graph_scene_sized(
                 .bg(gpui_kit::transparent_black())
                 .cursor_pointer()
                 .hover(move |s| s.bg(accent.opacity(0.25)))
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, _| on_click(node_id.clone())),
         );
     }
@@ -1622,7 +2264,7 @@ pub fn render_graph_scene_sized(
 /// `callbacks.on_detail_close` (kept from phase 3a; the oracle card
 /// has no close button and dismisses via empty-stage click / camera
 /// move, `:1382,1400-1404` — empty-stage click is wired in 3b, camera
-/// move is vacuous until a camera exists). Clicks inside the card
+/// move in GCAM). Clicks inside the card
 /// stop propagating so they never re-drain a node click.
 pub fn render_node_detail(
     scene: &GraphScene,
@@ -1784,8 +2426,10 @@ mod tests {
     use super::{
         arrow_geometry, detail_card_height_estimate, detail_card_position,
         detail_card_size_estimate, fit_graph, node_radius_px, project_graph_view,
-        render_node_detail, truncate_label, wrapped_line_count, GraphCallbacks, GraphEdgeKind,
-        GraphNodeDetail, GraphSourceKind, GraphSourceView, ARROWHEAD_LENGTH_PX,
+        graph_wheel_factor, graph_wheel_factor_mode, render_node_detail, truncate_label,
+        wrapped_line_count, GraphCamera, GraphCameraResizeOutcome, GraphCameraState,
+        GraphCallbacks, GraphEdgeKind, GraphNodeDetail, GraphSourceKind, GraphSourceView,
+        ARROWHEAD_LENGTH_PX, CAMERA_MAX_K, CAMERA_MIN_K,
         ARROWHEAD_WIDTH_PX, DETAIL_CARD_WIDTH_PX, DETAIL_NAME_LINE_HEIGHT_PX,
         DETAIL_NO_SESSIONS, DETAIL_SESSIONS_HEADING, NODE_RADIUS_MAX_PX, NODE_RADIUS_MIN_PX,
         NODE_RADIUS_WORLD,
@@ -2604,5 +3248,266 @@ mod tests {
         assert!(detail_card_height_estimate(&rich) > h);
         let one_source = bare_detail("Solo", "", 1);
         assert!(detail_card_height_estimate(&one_source) > h);
+    }
+
+    // ─── graph camera (GCAM) ────────────────────────────────────────
+
+    const CAM_TEST_BOUNDS: (f64, f64, f64, f64) = (-400.0, -200.0, 600.0, 300.0);
+
+    /// A fitted state at 800×600 over [`CAM_TEST_BOUNDS`].
+    fn fitted_camera_state() -> GraphCameraState {
+        let mut state = GraphCameraState::new();
+        assert!(state.ensure_fit(CAM_TEST_BOUNDS, 800.0, 600.0));
+        state
+    }
+
+    #[test]
+    fn camera_rest_state_equals_fit_transform() {
+        // parity: untouched camera == fit (graph-canvas.ts:895-907 fit;
+        // Rust at-rest camera is `fit_graph`). Several boxes incl.
+        // single-point and degenerate ones: the unfit state's
+        // effective transform IS the fit, and after `ensure_fit` the
+        // stored camera maps identically.
+        for &(bounds, w, h) in &[
+            (CAM_TEST_BOUNDS, 800.0f32, 600.0f32),
+            ((10.0, 20.0, 10.0, 20.0), 800.0, 600.0), // single point
+            ((-1000.0, -100.0, 1000.0, 100.0), 960.0, 600.0),
+            ((0.0, 0.0, 5.0, 5.0), 240.0, 160.0),
+            ((3.0, -7.0, 3.0, 500.0), 640.0, 480.0), // zero-extent axis
+        ] {
+            let fit = fit_graph(bounds, w, h);
+            let state = GraphCameraState::new();
+            assert_eq!(state.effective_fit(bounds, w, h), fit);
+            let mut fitted = GraphCameraState::new();
+            assert!(fitted.ensure_fit(bounds, f64::from(w), f64::from(h)));
+            assert_eq!(fitted.effective_fit(bounds, w, h), fit);
+            for point in [(bounds.0, bounds.1), (bounds.2, bounds.3), (0.0, 0.0)] {
+                assert_eq!(fitted.camera().unwrap().map(point), fit.map(point));
+            }
+        }
+        // Degenerate box: fit scale 0; effective mapping stays finite.
+        let fit = fit_graph(CAM_TEST_BOUNDS, 0.0, 0.0);
+        assert_eq!(GraphCameraState::new().effective_fit(CAM_TEST_BOUNDS, 0.0, 0.0), fit);
+        assert_eq!(fit.scale, 0.0);
+    }
+
+    #[test]
+    fn camera_wheel_factor_pins_oracle_sensitivity() {
+        // parity: graph-canvas.ts:942 — delta = -deltaY * rate,
+        // k' = k * exp(delta); rate 0.05 line / 1 page / 0.002 pixel.
+        assert_eq!(graph_wheel_factor_mode(100.0, 0), (-100.0 * 0.002f64).exp());
+        assert_eq!(graph_wheel_factor_mode(3.0, 1), (-3.0 * 0.05f64).exp());
+        assert_eq!(graph_wheel_factor_mode(1.5, 2), (-1.5f64).exp());
+        assert_eq!(graph_wheel_factor(-120.0, false), (120.0 * 0.002f64).exp());
+        assert_eq!(graph_wheel_factor(-2.0, true), (2.0 * 0.05f64).exp());
+        // Direction: scroll down (deltaY > 0) zooms out, up zooms in.
+        assert!(graph_wheel_factor(120.0, false) < 1.0);
+        assert!(graph_wheel_factor(-120.0, false) > 1.0);
+    }
+
+    #[test]
+    fn camera_wheel_zooms_to_cursor_and_clamps_extent() {
+        // parity: cursor anchor (graph-canvas.ts:1210-1212 glide
+        // endpoint) + scaleExtent [0.02, 40] (:698, :946).
+        let mut state = fitted_camera_state();
+        let cam0 = state.camera().unwrap();
+        let focus = (250.0, 170.0);
+        let world_before = cam0.world_at(focus);
+        assert!(state.wheel(focus, -240.0, false));
+        let cam1 = state.camera().unwrap();
+        let expected_k = (cam0.k * (240.0 * 0.002f64).exp()).clamp(CAMERA_MIN_K, CAMERA_MAX_K);
+        assert!((cam1.k - expected_k).abs() < 1e-12, "k {} vs {expected_k}", cam1.k);
+        // World point under the cursor is invariant (fp tolerance
+        // 1e-9 world units at this scale).
+        let world_after = cam1.world_at(focus);
+        assert!((world_after.0 - world_before.0).abs() < 1e-9);
+        assert!((world_after.1 - world_before.1).abs() < 1e-9);
+        assert!(state.user_adjusted() && state.has_fit());
+
+        // Zooming in past the extent stops at exactly 40 …
+        assert!(state.wheel(focus, -1.0e6, false));
+        assert_eq!(state.camera().unwrap().k, CAMERA_MAX_K);
+        // … and at the bound a further zoom-in is a no-op (no move).
+        assert!(!state.wheel(focus, -100.0, false));
+        assert_eq!(state.camera().unwrap().k, CAMERA_MAX_K);
+        // Zooming out past the lower extent stops at exactly 0.02.
+        assert!(state.wheel(focus, 1.0e6, false));
+        assert_eq!(state.camera().unwrap().k, CAMERA_MIN_K);
+        assert!(!state.wheel(focus, 100.0, false));
+        // Zero delta never moves (no spurious camera-move dismissal).
+        assert!(!state.wheel(focus, 0.0, false));
+        // Disc radius follows the camera k (clamped px law).
+        assert_eq!(node_radius_px(state.camera().unwrap().k), NODE_RADIUS_MIN_PX);
+        assert_eq!(node_radius_px(CAMERA_MAX_K), NODE_RADIUS_MAX_PX);
+    }
+
+    #[test]
+    fn camera_drag_pan_translates_one_to_one() {
+        // parity: d3-zoom drag pan (graph-canvas.ts:697-703 zoom event
+        // on drag); click-vs-pan slop CLICK_SLOP=4 (:1050).
+        let mut state = fitted_camera_state();
+        let cam0 = state.camera().unwrap();
+        state.drag_start(100.0, 100.0);
+        assert!(state.is_dragging());
+        assert!(state.drag_move(130.0, 60.0)); // +30, -40
+        let cam1 = state.camera().unwrap();
+        assert_eq!(cam1.x - cam0.x, 30.0);
+        assert_eq!(cam1.y - cam0.y, -40.0);
+        assert_eq!(cam1.k, cam0.k);
+        // Second move is incremental from the last point, not the press.
+        assert!(state.drag_move(125.0, 75.0)); // -5, +15
+        let cam2 = state.camera().unwrap();
+        assert_eq!(cam2.x - cam1.x, -5.0);
+        assert_eq!(cam2.y - cam1.y, 15.0);
+        // Travelled past slop ⇒ the release reads as a pan, not a click.
+        assert!(state.drag_end());
+        assert!(!state.is_dragging());
+        // A sub-slop press/release is a click (no pan, end = false).
+        state.drag_start(50.0, 50.0);
+        assert!(state.drag_move(51.0, 51.0)); // d3 pans immediately, even sub-slop
+        assert!(!state.drag_end());
+        // Moves with no active drag are inert.
+        assert!(!state.drag_move(999.0, 999.0));
+        assert!(!state.drag_end());
+        // Zero pan never reports a move.
+        assert!(!state.pan_by(0.0, 0.0));
+        assert!(!state.pan_by(f64::NAN, 1.0));
+    }
+
+    #[test]
+    fn camera_restored_validation_accepts_only_finite_positive_k() {
+        // parity: graph-canvas.ts:728-731 + graph-view.tsx:1343-1348.
+        assert!(GraphCamera::validated(1.5, 10.0, -20.0).is_some());
+        assert!(GraphCamera::validated(0.0, 0.0, 0.0).is_none());
+        assert!(GraphCamera::validated(-1.0, 0.0, 0.0).is_none());
+        assert!(GraphCamera::validated(f64::NAN, 0.0, 0.0).is_none());
+        assert!(GraphCamera::validated(f64::INFINITY, 0.0, 0.0).is_none());
+        assert!(GraphCamera::validated(1.0, f64::NAN, 0.0).is_none());
+        assert!(GraphCamera::validated(1.0, 0.0, f64::INFINITY).is_none());
+        // Valid restore: has_fit (resize/data never refit over it).
+        let restored = GraphCameraState::restored_validated(2.0, 30.0, -40.0);
+        assert_eq!(
+            restored.camera(),
+            Some(GraphCamera {
+                k: 2.0,
+                x: 30.0,
+                y: -40.0
+            })
+        );
+        assert!(restored.has_fit() && restored.user_adjusted());
+        // Invalid restore → unfit state → fit fallback.
+        for (k, x, y) in [(0.0, 0.0, 0.0), (f64::NAN, 1.0, 2.0), (1.0, f64::INFINITY, 0.0)] {
+            let state = GraphCameraState::restored_validated(k, x, y);
+            assert_eq!(state.camera(), None);
+            assert!(!state.has_fit());
+            assert_eq!(
+                state.effective_fit(CAM_TEST_BOUNDS, 800.0, 600.0),
+                fit_graph(CAM_TEST_BOUNDS, 800.0, 600.0)
+            );
+        }
+    }
+
+    #[test]
+    fn camera_resize_fits_once_then_center_anchors() {
+        // parity: ResizeObserver (graph-canvas.ts:740-768) — !hasFit
+        // fits; fitted cameras center-anchor (same world point under
+        // the center, same k), never refit. fit() refuses <10px
+        // viewports (:899).
+        let mut state = GraphCameraState::new();
+        // Too-small first size: no fit yet.
+        assert_eq!(
+            state.on_resize(5.0, 5.0, Some(CAM_TEST_BOUNDS)),
+            GraphCameraResizeOutcome::Unchanged
+        );
+        assert_eq!(state.camera(), None);
+        // First real size fits exactly like `fit_graph`.
+        assert_eq!(
+            state.on_resize(800.0, 600.0, Some(CAM_TEST_BOUNDS)),
+            GraphCameraResizeOutcome::Fitted
+        );
+        let fitted = state.camera().unwrap();
+        assert_eq!(fitted, GraphCamera::from_fit(fit_graph(CAM_TEST_BOUNDS, 800.0, 600.0)));
+        assert!(state.has_fit() && !state.user_adjusted());
+        // Same size again: nothing applied.
+        assert_eq!(
+            state.on_resize(800.0, 600.0, Some(CAM_TEST_BOUNDS)),
+            GraphCameraResizeOutcome::Unchanged
+        );
+        // User zooms in; a resize must NOT refit — it center-anchors:
+        // k preserved, world point under the center preserved.
+        assert!(state.wheel((400.0, 300.0), -300.0, false));
+        let user_cam = state.camera().unwrap();
+        let center_world_before = user_cam.world_at((400.0, 300.0));
+        assert_eq!(
+            state.on_resize(1000.0, 700.0, Some(CAM_TEST_BOUNDS)),
+            GraphCameraResizeOutcome::CenterAnchored
+        );
+        let resized = state.camera().unwrap();
+        assert_eq!(resized.k, user_cam.k);
+        let center_world_after = resized.world_at((500.0, 350.0));
+        assert!((center_world_after.0 - center_world_before.0).abs() < 1e-9);
+        assert!((center_world_after.1 - center_world_before.1).abs() < 1e-9);
+        // Restored camera + first size sync: kept verbatim (prev
+        // viewport 0 — the oracle's `prevW > 0` guard, :756).
+        let mut restored = GraphCameraState::restored_validated(3.0, 11.0, 22.0);
+        assert_eq!(
+            restored.on_resize(800.0, 600.0, Some(CAM_TEST_BOUNDS)),
+            GraphCameraResizeOutcome::Unchanged
+        );
+        assert_eq!(
+            restored.camera(),
+            Some(GraphCamera {
+                k: 3.0,
+                x: 11.0,
+                y: 22.0
+            })
+        );
+        // … and thereafter resizes center-anchor it like any fitted camera.
+        assert_eq!(
+            restored.on_resize(900.0, 600.0, Some(CAM_TEST_BOUNDS)),
+            GraphCameraResizeOutcome::CenterAnchored
+        );
+        assert_eq!(restored.camera().unwrap().k, 3.0);
+        // No data yet (empty graph): no fit, no anchor change.
+        let mut empty = GraphCameraState::new();
+        assert_eq!(
+            empty.on_resize(800.0, 600.0, None),
+            GraphCameraResizeOutcome::Unchanged
+        );
+        assert_eq!(empty.camera(), None);
+    }
+
+    #[test]
+    fn camera_move_outcomes_match_oracle_dismissal_law() {
+        // parity: onCameraMove fires for every transform applied
+        // through d3-zoom (graph-canvas.ts:699-703) — user wheel/pan
+        // AND the resize fit/center-anchor (:754-755,900-906) — and
+        // graph-view dismisses selection + ctx menu there
+        // (graph-view.tsx:1400-1404). User ops report `moved`; resize
+        // reports via `camera_move_fires`.
+        let mut state = fitted_camera_state();
+        assert!(state.wheel((400.0, 300.0), -120.0, false)); // user wheel fires
+        assert!(state.pan_by(5.0, 0.0)); // user pan fires
+        assert!(!state.wheel((400.0, 300.0), 0.0, false)); // no-op: silent
+        assert!(GraphCameraResizeOutcome::Fitted.camera_move_fires());
+        assert!(GraphCameraResizeOutcome::CenterAnchored.camera_move_fires());
+        assert!(!GraphCameraResizeOutcome::Unchanged.camera_move_fires());
+        // fit-once via resize reports Fitted (fires); a repeat size
+        // reports Unchanged (silent).
+        let mut fresh = GraphCameraState::new();
+        assert_eq!(
+            fresh.on_resize(800.0, 600.0, Some(CAM_TEST_BOUNDS)),
+            GraphCameraResizeOutcome::Fitted
+        );
+        assert_eq!(
+            fresh.on_resize(800.0, 600.0, Some(CAM_TEST_BOUNDS)),
+            GraphCameraResizeOutcome::Unchanged
+        );
+        // Unfit state: wheel/pan before materializing a camera are
+        // inert (the app ensures the fit first from current bounds).
+        let mut unfit = GraphCameraState::new();
+        assert!(!unfit.wheel((10.0, 10.0), -100.0, false));
+        assert!(!unfit.pan_by(10.0, 0.0));
+        assert_eq!(unfit.camera(), None);
     }
 }

@@ -1373,6 +1373,12 @@ async fn settle_side_run(
     app.emit(AppEvent::Updated {
         chat_id: chat_id.clone(),
     });
+    // parity: side-chat.ts:228 — the settle finally emits
+    // `record-changed` after the side-chats announce, before the
+    // terminal `done` broadcast. Fires on every settle path.
+    app.emit(AppEvent::RecordChanged {
+        chat_id: chat_id.clone(),
+    });
     if save_failed {
         run.broadcast(SideStreamEvent::Error {
             error: "The side answer could not be saved.".to_string(),

@@ -1627,6 +1627,18 @@ impl WorkerRegistry {
         app_from_weak(&self.app_inner).ok_or_else(|| "app is gone".to_string())
     }
 
+    /// Announce a worker-row projection change on the app event bus.
+    /// parity: `activity-changed` emissions of the TS activity
+    /// registration (src/server/plugin-worker-activity.ts:38,47,56 —
+    /// row set / row delete / activation clear). The Rust projection
+    /// is derived from live task records (`worker_activity`), so the
+    /// emit rides the commits that change it; a gone app drops it.
+    fn emit_activity_changed(&self) {
+        if let Some(app) = app_from_weak(&self.app_inner) {
+            app.emit(AppEvent::ActivityChanged);
+        }
+    }
+
     fn open_check(&self) -> Result<(), String> {
         if let Some(error) = self.acceptance_error.lock().unwrap().clone() {
             return Err(error);
@@ -1678,6 +1690,10 @@ impl WorkerRegistry {
             for (_, listener) in task.listeners.lock().unwrap().iter() {
                 listener(snapshot.clone());
             }
+            // parity: agent/plugin-workers.ts:208 flushes through
+            // `notify`, whose metadata callback re-sets the activity
+            // row and emits (plugin-worker-activity.ts:56).
+            self.emit_activity_changed();
             return;
         }
         if !task.partial_flush_pending.swap(true, Ordering::SeqCst) {
@@ -1709,6 +1725,10 @@ impl WorkerRegistry {
         if self.disposed.load(Ordering::SeqCst) || task.closed.load(Ordering::SeqCst) {
             return Err("Task writer is closed".to_string());
         }
+        // Whether this task currently projects an activity row; the
+        // terminal transition below deletes it (TS rows.delete,
+        // plugin-worker-activity.ts:47 — emit only when a row went).
+        let prev_live = matches!(task.status().as_str(), "queued" | "running");
         if let Some(poison) = task.poisoned.lock().unwrap().clone() {
             return Err(poison);
         }
@@ -1743,6 +1763,9 @@ impl WorkerRegistry {
                     }
                 }
                 self.notify(task);
+                if prev_live {
+                    self.emit_activity_changed();
+                }
                 return Err(poison);
             }
         }
@@ -1755,6 +1778,12 @@ impl WorkerRegistry {
             task.finished.store(true, Ordering::SeqCst);
         }
         self.notify(task);
+        // parity: plugin-worker-activity.ts:56 (queued/running row
+        // set emits on every metadata notification) and :47
+        // (terminal delete emits only when a row was present).
+        if !terminal || prev_live {
+            self.emit_activity_changed();
+        }
         if terminal {
             task.done.notify_waiters();
         }
@@ -1990,6 +2019,9 @@ impl WorkerRegistry {
             });
         }
         self.notify(&task);
+        // parity: plugin-worker-activity.ts:56 — acceptance notifies
+        // with `queued` metadata, which sets the row and emits.
+        self.emit_activity_changed();
         let registry = self.clone();
         let execute_task = task.clone();
         tokio::spawn(async move {

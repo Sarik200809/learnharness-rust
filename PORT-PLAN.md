@@ -554,6 +554,52 @@ before any resume build. Installed app (`~/.local/share/lh-rust`, from
 Resume: invoke `autopilot-loop` / say restart the loop; next session
 audits partials first (this staged wave-6 diff is the resume point).
 
+**Resumed (10 Dec 2026, wave 7):** audit found the tree clean — wave 6
+was committed as `e7dd199` + README/session-end docs `a6d6b87`, pushed to
+fork `loop`/`main` (the stop note above predates that commit; superseded).
+Disk critical again (3.5G free): pruned regenerable `target/debug/incremental`
+(→6.7G free); agents run `CARGO_BUILD_JOBS=2`, `CARGO_INCREMENTAL=0`, no new
+worktrees/target dirs, no installed-app rebuild. Queue (3 agents, disjoint):
+STT4b worker+supervisor (`lh-stt-worker` crate + `local_stt.rs` supervisor +
+BatchDeps wiring), graph camera (oracle `graph-canvas.ts` d3-zoom law in
+`graph_view.rs` + additive app_view/home state), STT4c HTTP faces (lh-http
+`routes/stt.rs` delegations + App wrappers in a new lh-server module).
+Delegated defaults: sherpa-onnx `=2.0.3`; Linux/Windows shared, macOS static
+(spike §3.3); framed-pipe protocol + argv model dir + supervisor
+`LD_LIBRARY_PATH` prepend on Linux (spike §4.1/§4.3, internal-only, no
+deviation); xtask staging only if trivially additive, else reported deferred.
+Graph camera persistence: oracle is browser-`localStorage`-only per-device
+state (`lh.graph.camera.v1`, deliberately NOT the settings ledger) — no
+persistence format is invented; transient camera + deviation suggestion if
+no existing per-device KV seam is found. Graph camera law is the oracle's
+free `{k,x,y}` d3-zoom transform (scaleExtent [0.02, 40]), NOT the
+session-overlay floored-fit machine; stage measuring-canvas idiom may be
+reused for size feedback only. STT4c: GPUI settings row + pre-mic gate stay
+deferred to the dictation-settings batch (spike §4.5 follow-up), keeping
+app_view single-owned this wave.
+
+Status (10 Dec 2026, wave 7 landed): STT4b done — `lh-stt-worker` crate
+(sherpa-onnx `=2.0.3` verified shared feature, macOS static / Linux+Windows
+shared target-cfg) + `LocalSttService` supervisor (busy/timeout 300s/idle
+300s/stop-in-remove, env allowlist, LD_LIBRARY_PATH prepend, discovery
+env→sibling→PATH) + production BatchDeps wiring; D62 discharged; xtask
+staging deferred (no `xtask/` exists — `scripts/package` follow-up pulled
+beside the binary). STT4c done — local faces delegate to the service
+(D81 discharged); integration dedupe kept the STT4a `parakeet_model_*`
+wrappers and dropped STT4c's duplicate module. GCAM done — oracle
+graph-camera law in `graph_view.rs` (extent [0.02,40], wheel
+`exp(-ΔY·0.002)` pixel pin from `graph-canvas.ts:939-946`, dblclick
+disabled, fit-once + center-anchor resize; fit/resize DO dismiss via
+`zoomBehavior.transform` per oracle — brief assumption corrected by
+agent, TS wins); transient persistence D127, instant glide D128. EVENTS
+done — `RecordChanged`/`SourcesChanged`/`ActivityChanged` variants +
+SSE mapping + parity-site emissions (D84 discharged; D89 narrowed —
+`reconcilePluginQuestionCompatibility` has no Rust function yet).
+STT4d done — GPUI pre-mic gate status-aware (D98 discharged; settings
+row still deferred). Next queue: S2 subscription cycle (OD-1 delegated
+DD-1 sidecar-resident per design), dictation-settings row batch,
+plugin-question reconcile port, VIS re-capture of graph camera.
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,

@@ -59,6 +59,11 @@ ratex-render = { version = "=0.1.16", features = ["embed-fonts"] }
 # (C4 spike gate). Subcrates resolve per lockfile (0.12.2 graph, tests green).
 merman = { version = "=0.12.0", default-features = false, features = ["all-diagrams", "svg", "layout-dagre", "layout-cytoscape", "math", "outlined-svg", "draw-list", "native-fonts", "bundled-fonts"] }
 cpal = "0.18.2"
+# On-device Parakeet inference (STT4b, spec/spikes/parakeet.md §3.1):
+# exact pin, default-features off — lh-stt-worker selects static on
+# macOS / shared elsewhere per §3.3. Not a default member (lh-app
+# precedent): day-to-day builds must not pay the sherpa download+link.
+sherpa-onnx = { version = "=2.0.3", default-features = false }
 resvg = "=0.49.0"
 usvg = "=0.49.0"
 tower = { version = "0.5", features = ["util"] }

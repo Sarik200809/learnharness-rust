@@ -15,7 +15,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use crate::app_view::LearnHarnessApp;
 use crate::composer::render_dock_shell_and_stats;
 use crate::graph_view::{
-    detail_card_position, detail_card_size_estimate, fit_graph, render_graph_scene_sized,
+    detail_card_position, detail_card_size_estimate, render_graph_scene_camera,
     render_node_detail, GraphCallbacks, DEFAULT_GRAPH_HEIGHT, DEFAULT_GRAPH_WIDTH,
 };
 use crate::sidebar::render_sidebar_reopen_button;
@@ -91,7 +91,38 @@ pub fn render_home_screen(
     // from the weak entity's window lookup, not the event's).
     let stage_weak = cx.entity().downgrade();
     let session_weak = cx.entity().downgrade();
+    // ─── graph camera (GCAM) ─── WeakEntity camera seams (stage
+    // precedent): wheel/drag mutate the app-owned `graph_camera` and
+    // dismiss the selection on applied moves (`onCameraMove`,
+    // `graph-view.tsx:1400-1404`); the measuring-canvas change defers
+    // one notify that syncs the resize lifecycle in app_view.
+    let wheel_weak = cx.entity().downgrade();
+    let drag_start_weak = cx.entity().downgrade();
+    let drag_move_weak = cx.entity().downgrade();
+    let drag_end_weak = cx.entity().downgrade();
+    let cam_measure_weak = cx.entity().downgrade();
     let graph_callbacks = GraphCallbacks {
+        on_wheel: Arc::new(move |fx, fy, dy, line_mode, app| {
+            let _ = wheel_weak.update(app, |this, cx| {
+                this.graph_camera_wheel(fx, fy, dy, line_mode, cx);
+            });
+        }),
+        on_drag_start: Arc::new(move |x, y, app| {
+            let _ = drag_start_weak.update(app, |this, cx| this.graph_drag_start(x, y, cx));
+        }),
+        on_drag_move: Arc::new(move |x, y, app| {
+            let _ = drag_move_weak.update(app, |this, cx| this.graph_drag_move(x, y, cx));
+        }),
+        on_drag_end: Arc::new(move |app| {
+            let _ = drag_end_weak.update(app, |this, cx| this.graph_drag_end(cx));
+        }),
+        measure_bounds: Some(app.graph_canvas_bounds.clone()),
+        on_measure_changed: Arc::new(move |window, _app| {
+            let weak = cam_measure_weak.clone();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| this.sync_graph_camera_size(cx));
+            });
+        }),
         on_node_click: Arc::new(move |id: String| {
             let mut guard = click_slot.lock().unwrap_or_else(|p| p.into_inner());
             *guard = Some(id);
@@ -110,7 +141,7 @@ pub fn render_home_screen(
     };
     // ─── graph detail (GUI3B) ─── anchored placement: the selected
     // node's screen position from the SAME fit transform the canvas
-    // paints with (`fit_graph` over the scene bounds in the measured
+    // paints with (effective camera over the scene bounds in the measured
     // graph box), the estimated card size, and the graph box as the
     // container — all pure inputs already here. parity:
     // `observeNodeCardPosition` (`graph-view.tsx:941-964`); the oracle
@@ -122,7 +153,8 @@ pub fn render_home_screen(
             let detail = scene.node_detail(id)?;
             let node = scene.node(id)?;
             let bounds = scene.world_bounds()?;
-            let fit = fit_graph(bounds, graph_w, graph_h);
+            // GCAM: anchor from the effective camera (fit at rest).
+            let fit = app.graph_camera.effective_fit(bounds, graph_w, graph_h);
             let node_pos = fit.map(node.position);
             let card_size = detail_card_size_estimate(&detail);
             let pos = detail_card_position(node_pos, card_size, (graph_w, graph_h));
@@ -131,14 +163,16 @@ pub fn render_home_screen(
         });
     let graph_el: AnyElement = match &app.graph_scene {
         // An empty scene renders the component's oracle empty state
-        // (`graph-view.tsx:1516-1527`) inside `render_graph_scene_sized`.
-        Some(scene) => render_graph_scene_sized(
+        // (`graph-view.tsx:1516-1527`) inside `render_graph_scene_camera`.
+        // GCAM: camera-aware render (app-owned `graph_camera`).
+        Some(scene) => render_graph_scene_camera(
             scene,
             &lh,
             app.graph_selected.as_deref(),
             &graph_callbacks,
             graph_w,
             graph_h,
+            &app.graph_camera,
         ),
         // Nothing fetched yet (loading): same chrome as the component
         // container, empty — never the oracle empty-state copy, which

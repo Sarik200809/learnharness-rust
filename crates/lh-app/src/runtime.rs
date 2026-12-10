@@ -18,7 +18,8 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::dictation::{
-    run_deepgram_forwarder, DictationSettleFailure, RecordingSnapshot, StreamCmd,
+    parakeet_model_ready, run_deepgram_forwarder, DictationSettleFailure, RecordingSnapshot,
+    StreamCmd,
 };
 
 /// Events delivered from the Tokio backend into GPUI.
@@ -208,7 +209,9 @@ impl BackendBridge {
     /// `App::dictation_settings()` getter (read-only backend for STT3a),
     /// so the fields are derived from the sanitized record via
     /// `Settings::dictation()` — a first-boot absent record reads as the
-    /// factory defaults. `None` while the backend is still starting.
+    /// factory defaults. Parakeet readiness derives from
+    /// `App::parakeet_model_status()` (STT4d gate). `None` while the
+    /// backend is still starting.
     pub fn dictation_snapshot(&self) -> Option<RecordingSnapshot> {
         let app = self.current_app()?;
         let engine = app.dictation_engine();
@@ -225,6 +228,8 @@ impl BackendBridge {
             custom_model: dictation.custom_model,
             groq_model: dictation.groq_model,
             deepgram_key_present,
+            // ─── STT4d gate ───
+            parakeet_model_ready: parakeet_model_ready(&app.parakeet_model_status()),
             keys_present: summary.keys_present,
         })
     }

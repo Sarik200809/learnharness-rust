@@ -77,9 +77,11 @@ impl App {
     /// 4. Re-read and return, with `createdFolderId` for a create.
     ///
     /// TS's store write emits `sources-changed`
-    /// (`store/source-organization.ts:28`); the Rust `AppEvent` enum
-    /// has no `SourcesChanged` variant yet, so organization writes
-    /// emit nothing here (see the route-level note in lh-http).
+    /// (`store/source-organization.ts:28`) after every organization
+    /// write; the apply path below emits [`AppEvent::SourcesChanged`]
+    /// at the same moment. The chat `rename-source` branch writes no
+    /// organization (TS `renameChat` only), so it emits nothing here
+    /// beyond `rename_chat`'s own `chats-changed`.
     pub async fn source_directory_change(
         &self,
         raw: &Value,
@@ -110,6 +112,9 @@ impl App {
             .source_organization
             .apply_action(raw, &source_ids)
             .map_err(map_store)?;
+        // parity: store/source-organization.ts:28 — the write above is
+        // TS's `sourceOrganizationStore.write`, which emits post-write.
+        self.emit(AppEvent::SourcesChanged);
         let fresh = self.source_directory().map_err(SourceChangeError::Other)?;
         Ok(SourceChangeOutcome {
             directory: fresh,
@@ -117,14 +122,14 @@ impl App {
         })
     }
 
-    /// The chats/activity half of the TS DELETE routes' `finally`
-    /// emits (`sources-changed` + `chats-changed` +
-    /// `activity-changed`, `app/api/graph/sources/route.ts:18`,
-    /// `.../folders/[id]/route.ts:22`). Only `chats-changed` has an
-    /// `AppEvent` variant today; `sources-changed`/`activity-changed`
-    /// need new variants in `app.rs` (plus their `events.rs`
-    /// mappings) before they can ride this channel.
+    /// The TS DELETE routes' `finally` emits, in TS order:
+    /// `sources-changed` + `chats-changed` + `activity-changed`
+    /// (`app/api/graph/sources/route.ts:18`,
+    /// `.../folders/[id]/route.ts:22`). Runs on every path through
+    /// the lh-http DELETE handlers, success or failure.
     pub fn emit_deletion_finally_events(&self) {
+        self.emit(AppEvent::SourcesChanged);
         self.emit(AppEvent::ChatsChanged);
+        self.emit(AppEvent::ActivityChanged);
     }
 }

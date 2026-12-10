@@ -279,6 +279,12 @@ pub(crate) async fn answer_question_with_images(
                 .is_some_and(lh_agent::is_question_tool)
         });
     if still_open {
+        // parity: chat-handler.ts:572 — the parallel-question gate
+        // emits `record-changed` post-save when a sibling question
+        // defers the wake (the last answer spawns the turn instead).
+        app.emit(AppEvent::RecordChanged {
+            chat_id: chat_id.to_string(),
+        });
         return Ok(());
     }
     claim(app, chat_id)?;
@@ -592,6 +598,11 @@ pub(crate) async fn answer_plugin_question(
     // Parallel-question gate (chat-handler.ts:565-574): siblings
     // defer the wake.
     if crate::side_chat::has_unresolved_question(record.messages()) {
+        // parity: chat-handler.ts:572 — `record-changed` post-save
+        // on the deferred-wake path.
+        app.emit(AppEvent::RecordChanged {
+            chat_id: chat_id.to_string(),
+        });
         return Ok(());
     }
     claim(app, chat_id)?;
@@ -666,6 +677,12 @@ pub(crate) async fn dismiss_plugin_question(
         chat_id: chat_id.to_string(),
     });
     if crate::side_chat::has_unresolved_question(record.messages()) {
+        // parity: chat-handler.ts:565-574 parallel-question gate —
+        // `record-changed` post-save when a sibling defers the wake
+        // (direct-API dismissal door; the route door is app_h5c).
+        app.emit(AppEvent::RecordChanged {
+            chat_id: chat_id.to_string(),
+        });
         return Ok(());
     }
     claim(app, chat_id)?;

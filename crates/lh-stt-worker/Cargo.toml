@@ -1,0 +1,21 @@
+[package]
+name = "lh-stt-worker"
+description = "LearnHarness on-device Parakeet inference worker (sherpa-onnx child process, framed stdio). Not a default workspace member."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lh-stt-worker"
+path = "src/main.rs"
+
+[dependencies]
+lh-core.workspace = true
+# sherpa-onnx linkage per spec/spikes/parakeet.md §3.3: static on macOS
+# (one codesignable Mach-O), shared on Linux/Windows (old-glibc floor +
+# Windows exe-dir DLL search). Feature names verified against the
+# sherpa-onnx 2.0.3 crate manifest ([features] static/shared).
+[target.'cfg(target_os = "macos")'.dependencies]
+sherpa-onnx = { workspace = true, features = ["static"] }
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+sherpa-onnx = { workspace = true, default-features = false, features = ["shared"] }

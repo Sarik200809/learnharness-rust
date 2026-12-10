@@ -959,6 +959,10 @@ pub async fn delete_sources(
             .source_organization
             .write(&state)
             .map_err(store_source_err)?;
+        // parity: src/store/source-organization.ts:28 — TS
+        // `deleteSources` writes via the org store (source-deletion.ts:67),
+        // which emits post-write.
+        app.emit(crate::app::AppEvent::SourcesChanged);
     }
     let fresh = read_directory(app)?;
     Ok(SourceDirectoryPlusRevision {
@@ -1324,6 +1328,10 @@ pub async fn delete_folder_with_sessions(
         .source_organization
         .write(&state)
         .map_err(store_source_err)?;
+    // parity: src/store/source-organization.ts:28 — TS
+    // `deleteFolderWithSessions` writes via the org store
+    // (source-deletion.ts:155), which emits post-write.
+    app.emit(crate::app::AppEvent::SourcesChanged);
     let fresh = read_directory(app)?;
     Ok(FolderDeleteResult {
         directory: fresh,
