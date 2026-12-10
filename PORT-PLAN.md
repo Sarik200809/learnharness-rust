@@ -409,6 +409,18 @@ toggle/cancel lifecycle by generation. Deepgram refused pre-mic honestly
 stale spec 06 spots corrected in-change. 33 lh-app tests pass (orchestrator
 re-verifying); no real device opened in tests.
 
+**C4-step2 replay spike done (10 Dec 2026):** `spec/spikes/mermaid-gpui.md`.
+DrawList JSON is directly replayable (8 item kinds, path ops map 1:1 onto
+gpui `PathBuilder`, explicit RGBA; TeX arrives as quadTo glyph paths).
+Compile probe passes (57.6s check jobs=2, runtime construction 0 errors).
+Dark/light geometry proven identical (closes C4 caveat). **Route A chosen:**
+DrawList-direct canvas replay (~550 LOC) + route C outlined→resvg fallback
+for mindmap/block/sankey (~150–250 LOC); route B dominated, don't build.
+Wrapper fixes queued with implementation: typed `DrawList` alongside Value
+(facade re-exports it), `with_expand_markers(true)` one-liner (bakes markers,
+deletes replay placer). Deviations D100–D103. Pan/zoom overlay feasible with
+existing primitives (deferred UI shell).
+
 Demo/visual design (09 Dec 2026): V1 lh-media svg+annotation (resvg, headless) →
 V2 lh-browser thin CDP client (system Chrome only per spec 07 Option A; new
 unavailable wording + deviation since no Electron helper exists in Rust;
