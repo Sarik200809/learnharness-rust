@@ -15,7 +15,8 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use crate::app_view::LearnHarnessApp;
 use crate::composer::render_dock_shell_and_stats;
 use crate::graph_view::{
-    render_graph_scene_sized, GraphCallbacks, DEFAULT_GRAPH_HEIGHT, DEFAULT_GRAPH_WIDTH,
+    render_graph_scene_sized, render_node_detail, GraphCallbacks, DEFAULT_GRAPH_HEIGHT,
+    DEFAULT_GRAPH_WIDTH,
 };
 use crate::sidebar::render_sidebar_reopen_button;
 use crate::stage::bounds_snapshot;
@@ -71,12 +72,29 @@ pub fn render_home_screen(
     // the graph region below drains it into the selection. Poison in
     // the slot falls back to the inner value (stage precedent).
     let click_slot = app.graph_click_slot.clone();
+    // ─── graph detail (GUI3) ─── close callback: plain `Fn(&mut App)`
+    // (stage-callback seam, `graph_view::GraphCallbacks`), backed by a
+    // WeakEntity update clearing the selection (oracle card dismiss:
+    // `graph-view.tsx:1382,1400-1404` — the oracle has no X button;
+    // the corner-mounted 3a card's close is its only dismiss).
+    let close_weak = cx.entity().downgrade();
     let graph_callbacks = GraphCallbacks {
         on_node_click: Arc::new(move |id: String| {
             let mut guard = click_slot.lock().unwrap_or_else(|p| p.into_inner());
             *guard = Some(id);
         }),
+        on_detail_close: Arc::new(move |app| {
+            let _ = close_weak.update(app, |this, cx| this.clear_graph_selection(cx));
+        }),
     };
+    // ─── graph detail (GUI3) ─── the card element for the current
+    // selection (None for a stale/implication id — selection is
+    // revalidated on drain/fetch, so this is belt-and-braces).
+    let detail_el: Option<AnyElement> = app.graph_scene.as_ref().and_then(|scene| {
+        app.graph_selected
+            .as_deref()
+            .and_then(|id| render_node_detail(scene, id, &lh, &graph_callbacks))
+    });
     let graph_el: AnyElement = match &app.graph_scene {
         // An empty scene renders the component's oracle empty state
         // (`graph-view.tsx:1516-1527`) inside `render_graph_scene_sized`.
@@ -268,7 +286,17 @@ pub fn render_home_screen(
                             )
                         })
                         .child(graph_el),
-                ),
+                )
+                // ─── graph detail (GUI3) ─── card overlaid at the
+                // graph area's top-left corner (below the reopen
+                // button's band), an absolute sibling inside the
+                // measured relative region — the stage overlay idiom
+                // (`app_view.rs` session-area overlay) shrunk to the
+                // card. Anchored-below-node placement is phase 3b
+                // (oracle `observeNodeCardPosition`, :941-964).
+                .when_some(detail_el, |el, card| {
+                    el.child(div().absolute().left_3().top_12().child(card))
+                }),
         )
         // Bottom floating dock (max-w 46rem, pb-5, leading TEACH|PRACTICE switch)
         .child(div().w_full().pb_5().child(render_dock_shell_and_stats(

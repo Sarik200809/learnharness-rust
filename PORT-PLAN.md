@@ -498,6 +498,25 @@ incremental_layout bootstrap; no residue). lh-app 100 tests green.
 Next queue: D123 question thinking/answer dictation destinations, graph
 detail card (phase 3), STT4 Parakeet spike (read-only).
 
+**Wave 5 (10 Dec 2026):** D123 (owns dictation.rs + question_card.rs +
+additive app_view), graph detail card (owns graph_view.rs + app_view.rs
+additive + home.rs mount), STT4 spike (read-only, owns
+`spec/spikes/parakeet.md` only). app_view additive-region discipline as
+prior waves. Agents: DICTDOCK `ses_da0816fdaffe5BazXepTIXtiAE`, G-UI3
+`ses_da0816fceffeuYfyssqTJNnZlw`, STT4 `ses_da0816fc8ffeh0jeWN6w4AvgWu`.
+Status (10 Dec 2026): all landed. DICTDOCK (mode-decided dock destinations;
+D123 discharged; executor now has Composer/Reading/Thinking/Answer).
+G-UI3 (detail popover w/ oracle copy + nodeSessions law; anchored
+placement/deep-links = 3b). STT4 spike ADOPT (`spec/spikes/parakeet.md`):
+worker-process design, `sherpa-onnx =2.0.3` pinned (static needs
+glibc≥2.43 → shared on Linux), model pinned rev `ed5d7456…` 670MB
+CC-BY-4.0 download-at-runtime, RTF 0.07 probed; STT4a model service →
+STT4b worker+supervisor → STT4c faces (discharges D62/D81). Integration
+note: G-UI3's crate-wide `cargo fmt` churn on 5 unowned lh-app files was
+reverted at staging (fmt-only, tests identical). Next queue: STT4a,
+graph 3b (anchored card placement + dismissals + deep-links), D112
+measured invitation preview.
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,

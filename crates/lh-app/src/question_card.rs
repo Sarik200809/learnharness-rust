@@ -40,6 +40,15 @@ pub struct QuestionDraft {
     pub other_input: Entity<InputState>,
     pub thinking_input: Entity<TextareaState>,
     pub free_text_input: Entity<TextareaState>,
+    /// ─── DICTDOCK ─── the oracle dock's dictation target mode
+    /// (`qd.mode`, question-dock.tsx:420-429): `"text"` questions
+    /// (explain/recall, and ask with no options) dictate into the
+    /// ANSWER field; select modes (quiz/probe, ask with options)
+    /// dictate into THINKING — never focus, never the Other row
+    /// (question-dock.tsx:487-513). Captured at draft birth from the
+    /// view (`dictation_text_mode_for`); the destination is then
+    /// fixed at dictation start (dictation.tsx:249-250).
+    pub text_mode: bool,
     /// ─── C5 reveal (C5R) ─── teach-phase check law
     /// (`questionNeedsReveal`, `src/core/question-core.ts:233-236`):
     /// while true the dock starts collapsed behind the reveal invitation
@@ -180,6 +189,7 @@ impl QuestionDraft {
             other_input,
             thinking_input,
             free_text_input,
+            text_mode: dictation_text_mode_for(question),
             requires_reveal,
             revealed,
             reading_input,
@@ -319,6 +329,22 @@ pub fn requires_reveal_for(q: &QuestionView, phase: &str) -> bool {
 /// — spec 06 §2.10.
 pub fn initial_revealed(requires_reveal: bool, was_question: bool) -> bool {
     !requires_reveal || reveal_arrival(was_question).revealed
+}
+
+/// ─── DICTDOCK ─── whether the oracle dock is in `"text"` mode for
+/// this question (`question-dock.tsx:420-429`): quiz (probe folded
+/// onto it, `pending.ts:64-66`) is always select; explain (recall
+/// folded, same) is always text; ask is select WITH options and
+/// text without (`askInputSchema` options optional,
+/// question-core.ts:366-383). The dictation append target follows
+/// the mode, not focus: text → the answer field, select → the
+/// thinking field (question-dock.tsx:498-506) — the Other row never
+/// receives dictation. Over Rust view fields: `free_text` is true
+/// exactly for explain/recall (lh-server project.rs:748), and ask
+/// is the ungraded tool (`graded == false`).
+/// parity: learnharness/components/question-dock.tsx:420-429 — spec 06 §2.10
+pub fn dictation_text_mode_for(q: &QuestionView) -> bool {
+    q.free_text || (!q.graded && q.options.is_empty())
 }
 
 /// ─── C5R ─── the pure reading-thinking gate: the value rides ONLY
@@ -1540,9 +1566,12 @@ pub fn render_active_question_dock(
 
 #[cfg(test)]
 mod tests {
-    use super::{initial_revealed, non_empty_trimmed, reading_thinking_for, requires_reveal_for};
+    use super::{
+        dictation_text_mode_for, initial_revealed, non_empty_trimmed, reading_thinking_for,
+        requires_reveal_for,
+    };
     use lh_core::dock_state::reveal_pending;
-    use lh_server::QuestionView;
+    use lh_server::{OptionView, QuestionView};
 
     fn q(tool: &str, question_type: Option<&str>) -> QuestionView {
         QuestionView {
@@ -1563,6 +1592,45 @@ mod tests {
     fn non_empty_trimmed_strips_whitespace() {
         assert_eq!(non_empty_trimmed("   \n\t "), None);
         assert_eq!(non_empty_trimmed("  hello  "), Some("hello".to_string()));
+    }
+
+    // parity: learnharness/components/question-dock.tsx:420-429 — spec 06 §2.10
+    // (mode law; the dictation target follows it at :498-506).
+    #[test]
+    fn dictation_text_mode_matrix_over_view_fields() {
+        fn qv(tool: &str, free_text: bool, graded: bool, n_options: usize) -> QuestionView {
+            let mut v = q(tool, None);
+            v.free_text = free_text;
+            v.graded = graded;
+            v.options = (1..=n_options)
+                .map(|index| OptionView {
+                    index,
+                    label: format!("opt{index}"),
+                    description: None,
+                })
+                .collect();
+            v
+        }
+        // Quiz/probe fold onto quiz: always select → thinking field.
+        assert!(!dictation_text_mode_for(&qv("quiz", false, true, 2)));
+        assert!(!dictation_text_mode_for(&qv("probe", false, true, 2)));
+        // Explain/recall fold onto explain: always text → answer field.
+        assert!(dictation_text_mode_for(&qv("explain", true, true, 0)));
+        assert!(dictation_text_mode_for(&qv("recall", true, true, 0)));
+        // Ask: select WITH options, text without (options optional,
+        // question-core.ts:366-383).
+        assert!(!dictation_text_mode_for(&qv(
+            "ask_user_question",
+            false,
+            false,
+            2
+        )));
+        assert!(dictation_text_mode_for(&qv(
+            "ask_user_question",
+            false,
+            false,
+            0
+        )));
     }
 
     // parity: learnharness/components/chat.tsx:650 — spec 06 §2.10

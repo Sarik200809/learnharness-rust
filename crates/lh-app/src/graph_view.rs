@@ -52,9 +52,14 @@
 //!   ([`GraphClusterView`]) but not painted yet; `graph_view` ships only
 //!   member lists (hull geometry is a renderer concern,
 //!   `graph_read.rs:12-15`).
-//! - Selection is shown as an accent ring; the oracle's selection affordance
-//!   is the node detail card (camera-move-dismissed, spec 06 §2.5), which
-//!   is phase 2. The ring stands in until then.
+//! - Selection is shown as an accent ring on the canvas plus the node
+//!   detail card ([`render_node_detail`], phase 3a). The oracle anchors
+//!   its card below the clicked node and dismisses it on any camera
+//!   move / empty-stage click (`graph-view.tsx:46-50,1382,1400-1404`);
+//!   with no camera in phase 3a the card mounts at the home graph
+//!   area's corner and closes via its X button (a Rust-only affordance
+//!   — the oracle card has none). Anchored placement, session
+//!   deep-links and Markdown rendering of name/statement are phase 3b.
 //! - Error states are the caller's: `graph_view()` returning `Err` never
 //!   reaches this module.
 //!
@@ -73,7 +78,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::{Icon, v_flex};
+use gpui_kit::component::{h_flex, v_flex, Icon};
 use gpui_kit::*;
 use serde_json::Value;
 
@@ -122,8 +127,39 @@ pub const EMPTY_GRAPH_TITLE: &str = "Knowledge graph";
 pub const EMPTY_GRAPH_BODY: &str = "Start a session to begin learning.";
 /// See [`EMPTY_GRAPH_TITLE`].
 pub const EMPTY_GRAPH_HINT: &str = "Attach your material with the paperclip or drag and drop.";
+/// Detail-card width (px). parity: `w-80` (`graph-view.tsx:1674`).
+pub const DETAIL_CARD_WIDTH_PX: f32 = 320.0;
+/// Detail-card sources heading. parity: `graph-view.tsx:1679`.
+pub const DETAIL_SESSIONS_HEADING: &str = "Sessions";
+/// Detail-card empty-sources line. parity: `graph-view.tsx:1708`.
+pub const DETAIL_NO_SESSIONS: &str = "No sessions recorded.";
 
 // ─── Projection ─────────────────────────────────────────────────────────────
+
+/// Whether a detail-card source is a real session or an imported file.
+/// parity: the two render branches at `graph-view.tsx:1683-1704`
+/// (file = static path entry, session = deep-linkable provenance).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphSourceKind {
+    /// A chat id resolved through the payload `sessions` map (label =
+    /// chat title, falling back to the id — `graph-view.tsx:1701`).
+    Session,
+    /// A notes-source id resolved through `fileSources` (label = the
+    /// file path — `graph-view.tsx:1688`).
+    File,
+}
+
+/// One resolved provenance source for the detail card: its raw id, the
+/// display label (session title or file path, id when unresolved), and
+/// its kind. parity: `snapshot.nodeSessions[node.id]` joined with the
+/// `sessions`/`fileSources` maps (`graph-view.tsx:1378,1680-1704`;
+/// `graphSnapshot` `nodeSessions` law, `core/graph.ts:553-557`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphSourceView {
+    pub id: String,
+    pub label: String,
+    pub kind: GraphSourceKind,
+}
 
 /// One canvas node. `label` is the node's `name`, falling back to the id
 /// when the name is missing/blank/non-string (a tolerant-projection rule
@@ -133,9 +169,18 @@ pub struct GraphNodeView {
     pub id: String,
     pub label: String,
     pub statement: String,
-    /// Provenance source ids (`chatId`s), first-seen order, deduped —
-    /// the detail card's "Sessions" list input (phase 2).
+    /// Extractor aliases as shipped (string entries verbatim, payload
+    /// order). Projected for the detail model; the oracle card does NOT
+    /// render aliases (`graph-view.tsx:1676` shows name/statement only),
+    /// so this is a phase-3b seam, not card copy.
+    pub aliases: Vec<String>,
+    /// Provenance source ids (`chatId`s), first-seen order, deduped.
+    /// The unfiltered provenance list; the card's "Sessions" entries are
+    /// [`GraphNodeView::sources`] (resolved + known-filtered when the
+    /// payload carries the maps, oracle `nodeSessions` law).
     pub session_ids: Vec<String>,
+    /// Resolved detail-card sources (see [`GraphSourceView`]).
+    pub sources: Vec<GraphSourceView>,
     /// World position: the stored ledger point when present and finite;
     /// else the oracle seed/bootstrap position for the ledger shape
     /// (module docs).
@@ -247,6 +292,133 @@ impl GraphScene {
         }
         Some((min_x, min_y, max_x, max_y))
     }
+
+    /// Distinct proposition neighbours of `id`, first-seen order along
+    /// the scene's edge list. Two propositions are neighbours when a
+    /// direct edge joins them or they share an implication junction
+    /// (premise/conclusion co-members of one `arg_` node — the canvas
+    /// fan-out of one logical chain, `derive_view`). Self-loops never
+    /// list the node itself. For an implication id, returns the
+    /// propositions touching it; unknown ids return empty. The oracle
+    /// card shows no neighbours (`graph-view.tsx:1676-1709`); this is
+    /// the pure seam phase 3b builds on.
+    pub fn neighbor_ids(&self, id: &str) -> Vec<String> {
+        fn link(map: &mut HashMap<String, Vec<String>>, a: &str, b: &str) {
+            if a == b {
+                return;
+            }
+            for (from, to) in [(a, b), (b, a)] {
+                let entry = map.entry(from.to_string()).or_default();
+                if !entry.iter().any(|n| n == to) {
+                    entry.push(to.to_string());
+                }
+            }
+        }
+        let by_id: HashMap<&str, &GraphNodeView> =
+            self.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+        let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
+        // Propositions touching each implication node, encounter order.
+        let mut imp_order: Vec<String> = Vec::new();
+        let mut imp_props: HashMap<String, Vec<String>> = HashMap::new();
+        for edge in &self.edges {
+            let prop = |node_id: &str| {
+                by_id
+                    .get(node_id)
+                    .map(|n| !n.is_implication)
+                    .unwrap_or(false)
+            };
+            match edge.kind {
+                GraphEdgeKind::Direct => {
+                    if prop(&edge.from) && prop(&edge.to) {
+                        link(&mut adjacency, &edge.from, &edge.to);
+                    }
+                }
+                GraphEdgeKind::IntoImplication => {
+                    let entry = imp_props.entry(edge.to.clone()).or_default();
+                    if imp_order.iter().all(|i| i != &edge.to) {
+                        imp_order.push(edge.to.clone());
+                    }
+                    if prop(&edge.from) && !entry.iter().any(|n| n == &edge.from) {
+                        entry.push(edge.from.clone());
+                    }
+                }
+                GraphEdgeKind::FromImplication => {
+                    let entry = imp_props.entry(edge.from.clone()).or_default();
+                    if imp_order.iter().all(|i| i != &edge.from) {
+                        imp_order.push(edge.from.clone());
+                    }
+                    if prop(&edge.to) && !entry.iter().any(|n| n == &edge.to) {
+                        entry.push(edge.to.clone());
+                    }
+                }
+            }
+        }
+        if let Some(props) = imp_props.get(id) {
+            return props.clone();
+        }
+        for imp_id in &imp_order {
+            let props = &imp_props[imp_id];
+            for (i, a) in props.iter().enumerate() {
+                for b in &props[i + 1..] {
+                    link(&mut adjacency, a, b);
+                }
+            }
+        }
+        adjacency.get(id).cloned().unwrap_or_default()
+    }
+
+    /// The detail-card model for `id`: `None` when the id is unknown or
+    /// names an implication node (implication nodes are pure geometry,
+    /// never picked — `graph-canvas.ts:1091`). Pure projection of the
+    /// node plus its resolved sources and proposition neighbours.
+    /// parity: the `Selection` the oracle builds on click
+    /// (`graph-view.tsx:245-253,1372-1380`) — node + `nodeSessions`
+    /// source ids; the anchor is a placement concern (phase 3b).
+    pub fn node_detail(&self, id: &str) -> Option<GraphNodeDetail> {
+        let node = self.node(id)?;
+        if node.is_implication {
+            return None;
+        }
+        let neighbor_ids = self.neighbor_ids(id);
+        let neighbor_labels = neighbor_ids
+            .iter()
+            .filter_map(|nid| self.node(nid))
+            .map(|n| n.label.clone())
+            .collect();
+        Some(GraphNodeDetail {
+            id: node.id.clone(),
+            name: node.label.clone(),
+            statement: node.statement.clone(),
+            aliases: node.aliases.clone(),
+            sources: node.sources.clone(),
+            neighbor_ids,
+            neighbor_labels,
+        })
+    }
+}
+
+/// The pure detail-card model (see [`GraphScene::node_detail`]). The
+/// oracle card renders `name`, `statement` and `sources` only
+/// (`graph-view.tsx:1676-1709`); `aliases` and the neighbour lists are
+/// projected seams with no card copy yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraphNodeDetail {
+    pub id: String,
+    /// Node display name (the node's `name`, id fallback applied at
+    /// projection). parity: `selected.node.name` (`graph-view.tsx:1676`).
+    pub name: String,
+    /// Full statement text, unwrapped on the card.
+    /// parity: `selected.node.statement` (`graph-view.tsx:1676`).
+    pub statement: String,
+    /// Extractor aliases (projected; not rendered — see struct docs).
+    pub aliases: Vec<String>,
+    /// Resolved provenance sources, card order (`nodeSessions` order).
+    pub sources: Vec<GraphSourceView>,
+    /// Distinct neighbouring proposition ids (see
+    /// [`GraphScene::neighbor_ids`]; not rendered yet).
+    pub neighbor_ids: Vec<String>,
+    /// Neighbour display labels, parallel to `neighbor_ids`.
+    pub neighbor_labels: Vec<String>,
 }
 
 /// Project an `App::graph_view()` payload into a [`GraphScene`].
@@ -271,7 +443,10 @@ impl GraphScene {
 /// laws (module docs): invalid position entries (non-object,
 /// non-numeric or non-finite `x`/`y`) count as missing, and ledger
 /// entries naming no projected node are filtered out before either law
-/// runs. Extra payload keys are ignored.
+/// runs. Extra payload keys are ignored. Detail sources (phase 3a)
+/// resolve through `sessions`/`fileSources`/`nodeSessions` when
+/// present (see the map parsing in the body); non-object maps and
+/// non-string entries degrade to empty/id labels, never a failure.
 pub fn project_graph_view(payload: &Value) -> GraphScene {
     let Some(root) = payload.as_object() else {
         return GraphScene::default();
@@ -291,6 +466,57 @@ pub fn project_graph_view(payload: &Value) -> GraphScene {
                 .collect()
         })
         .unwrap_or_default();
+
+    // Detail-card source maps (phase 3a): `sessions` (chat id → title)
+    // and `fileSources` (notes id → file path) resolve labels;
+    // `nodeSessions` (node id → known source ids) is the oracle card's
+    // source list verbatim (`graph-view.tsx:1378`;
+    // `core/graph.ts:538-557`). Non-object/non-string entries are
+    // dropped (tolerant projection; the server always ships strings).
+    let string_map = |key: &str| -> HashMap<String, String> {
+        root.get(key)
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(id, v)| v.as_str().map(|s| (id.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let session_titles = string_map("sessions");
+    let file_sources = string_map("fileSources");
+    let node_sessions_present = root
+        .get("nodeSessions")
+        .and_then(Value::as_object)
+        .is_some();
+    let node_sessions: HashMap<String, Vec<String>> = root
+        .get("nodeSessions")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .map(|(node_id, v)| {
+                    let ids = v
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (node_id.clone(), ids)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Fallback filtering (only when `nodeSessions` is absent entirely):
+    // provenance ids resolve to known sources when either label map is
+    // present, mirroring the server's known-only filter
+    // (`core/graph.ts:555`); with no maps at all nothing can be
+    // filtered, so provenance ids stand with id labels.
+    let any_source_map = root.get("sessions").and_then(Value::as_object).is_some()
+        || root.get("fileSources").and_then(Value::as_object).is_some();
 
     // Node source array: `nodes` (view nodes incl. implication nodes),
     // falling back to `propositions` only when `nodes` is absent or not
@@ -344,12 +570,63 @@ pub fn project_graph_view(payload: &Value) -> GraphScene {
                 }
             }
         }
+        // Aliases: string entries verbatim (phase-3a detail seam; the
+        // server's merged `getGraph` aliases ride the payload as-is).
+        let aliases: Vec<String> = node
+            .get("aliases")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Resolved card sources: `nodeSessions` when the payload
+        // carries the map (oracle law — a node absent from it has no
+        // sources, `graph-view.tsx:1378` `?? []`), else the provenance
+        // fallback above. Ids dedupe first-seen; file wins the kind
+        // when an id somehow sits in both maps (the oracle render
+        // checks `fileSources` first, `graph-view.tsx:1683`).
+        let source_ids: Vec<String> = if node_sessions_present {
+            node_sessions.get(id).cloned().unwrap_or_default()
+        } else {
+            session_ids
+                .iter()
+                .filter(|sid| {
+                    !any_source_map
+                        || session_titles.contains_key(sid.as_str())
+                        || file_sources.contains_key(sid.as_str())
+                })
+                .cloned()
+                .collect()
+        };
+        let mut sources: Vec<GraphSourceView> = Vec::new();
+        for sid in source_ids {
+            if sources.iter().any(|s| s.id == sid) {
+                continue;
+            }
+            let (label, kind) = if let Some(path) = file_sources.get(&sid) {
+                (path.clone(), GraphSourceKind::File)
+            } else if let Some(title) = session_titles.get(&sid) {
+                (title.clone(), GraphSourceKind::Session)
+            } else {
+                (sid.clone(), GraphSourceKind::Session)
+            };
+            sources.push(GraphSourceView {
+                id: sid,
+                label,
+                kind,
+            });
+        }
         let is_implication = id.starts_with("arg_") || name == "⟹";
         nodes.push(GraphNodeView {
             id: id.to_string(),
             label,
             statement,
+            aliases,
             session_ids,
+            sources,
             position: (0.0, 0.0),
             has_stored_position: false,
             is_implication,
@@ -468,8 +745,7 @@ pub fn project_graph_view(payload: &Value) -> GraphScene {
                     to: e.to.clone(),
                 })
                 .collect();
-            if let Ok(settled) =
-                incremental_layout(&node_ids, &layout_edges, &HashMap::new(), &[])
+            if let Ok(settled) = incremental_layout(&node_ids, &layout_edges, &HashMap::new(), &[])
             {
                 let settled: HashMap<String, CorePosition> = settled.into_iter().collect();
                 for node in &mut nodes {
@@ -677,6 +953,15 @@ pub struct GraphCallbacks {
     /// A proposition node was clicked (hit div). Implication nodes are
     /// never picked (oracle, `graph-canvas.ts:1091`).
     pub on_node_click: Arc<dyn Fn(String) + Send + Sync>,
+    /// The detail card's close button was clicked (phase 3a; the
+    /// oracle card has no close button — it dismisses on empty-stage
+    /// click / camera move, `graph-view.tsx:1382,1400-1404` — so this
+    /// is the corner-mounted card's only dismiss affordance). The
+    /// `&mut App` parameter mirrors `StageCallbacks::on_close`
+    /// (`stage.rs`): the `div` handler already receives one, so the
+    /// home wiring backs this with a `WeakEntity` update clearing the
+    /// selection without a view `Context` at the click site.
+    pub on_detail_close: Arc<dyn Fn(&mut App) + Send + Sync>,
 }
 
 impl GraphCallbacks {
@@ -684,6 +969,7 @@ impl GraphCallbacks {
     pub fn noop() -> Self {
         Self {
             on_node_click: Arc::new(|_| {}),
+            on_detail_close: Arc::new(|_| {}),
         }
     }
 }
@@ -1083,6 +1369,166 @@ pub fn render_graph_scene_sized(
     container.into_any_element()
 }
 
+// ─── Node detail card (phase 3a, GUI3) ──────────────────────────────────────
+
+/// Render the node detail card for `node_id`, or `None` when the id is
+/// unknown or names an implication node ([`GraphScene::node_detail`]).
+///
+/// Layout/copy mirror the oracle card (`graph-view.tsx:1665-1711`):
+/// `w-80` (320px) rounded-xl bordered card on the card surface with
+/// shadow, `p-4`. Name first (`text-sm` medium, leading 1.375 —
+/// `NodeCardText`, `:920-937`), then the statement (`mt-1`, `text-xs`
+/// muted, leading 1.625) when non-empty — plain wrapped text in phase
+/// 3a (the oracle renders both through Markdown `ToolContentResponse`;
+/// that renderer reuse is phase 3b). Sources follow (`mt-3`):
+/// [`DETAIL_SESSIONS_HEADING`] over one row per resolved source —
+/// file sources static with a `FileText` icon (`size-3.5`, muted),
+/// session sources foreground rows (the oracle's deep-link `Link`,
+/// `graph-view.tsx:1696-1702`; navigation is phase 3b, rows are inert
+/// here) — or [`DETAIL_NO_SESSIONS`] when none resolve. Aliases and
+/// neighbours are projected on the model but, as in the oracle, not
+/// rendered.
+///
+/// Placement is the caller's: the oracle anchors below the clicked
+/// node (flipping above near the bottom, `observeNodeCardPosition`
+/// `:941-964`); phase 3a has no camera/anchor, so Home mounts this
+/// absolute at the graph area's corner. The X close button (top-right
+/// of the name row) is a Rust-only affordance invoking
+/// `callbacks.on_detail_close`; the oracle dismisses via empty-stage
+/// click / camera move instead (`:1382,1400-1404`). Clicks inside the
+/// card stop propagating so they never re-drain a node click.
+pub fn render_node_detail(
+    scene: &GraphScene,
+    node_id: &str,
+    theme: &LhTheme,
+    callbacks: &GraphCallbacks,
+) -> Option<AnyElement> {
+    let detail = scene.node_detail(node_id)?;
+    let muted = theme.text_muted;
+    let fg = theme.text;
+    let hover_bg = theme.hover_surface;
+    let on_close = callbacks.on_detail_close.clone();
+
+    // Name row: name wraps in the flex-1 slot; the close button keeps
+    // its shrink-0 corner without overlapping wrapped lines.
+    let mut card = v_flex()
+        .w(px(DETAIL_CARD_WIDTH_PX))
+        .p(px(16.0)) // p-4
+        .rounded(px(12.0)) // rounded-xl
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.surface)
+        .shadow(vec![BoxShadow {
+            // shadow-lg stand-in (oracle `shadow-lg`, :1674).
+            color: rgba(0x0000_002e).into(),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(12.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+        .font_family(theme.prose_font.clone())
+        // Card clicks never reach the graph region behind (settings
+        // modal precedent, `settings.rs` frame): `v_flex` has no
+        // `on_click`, and mousedown-stop is what its frame uses.
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .items_start()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(14.0)) // text-sm
+                        .line_height(px(19.25)) // leading 1.375
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(detail.name.clone()),
+                )
+                .child(
+                    div()
+                        .id("graph-detail-close")
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .text_color(muted)
+                        .hover(move |s| s.text_color(fg))
+                        .on_click(move |_, _, cx| on_close(cx))
+                        .child(Icon::new(LucideIcon::X).size(px(14.0))),
+                ),
+        );
+
+    if !detail.statement.is_empty() {
+        card = card.child(
+            div()
+                .mt_1()
+                .text_size(px(12.0)) // text-xs
+                .line_height(px(19.5)) // leading 1.625
+                .text_color(muted)
+                .child(detail.statement.clone()),
+        );
+    }
+
+    if detail.sources.is_empty() {
+        card = card.child(
+            div()
+                .mt(px(12.0)) // mt-3
+                .text_size(px(12.0))
+                .text_color(muted)
+                .child(DETAIL_NO_SESSIONS),
+        );
+    } else {
+        let mut list = v_flex()
+            .mt(px(12.0))
+            .gap(px(4.0)) // gap-1
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(muted)
+                    .child(DETAIL_SESSIONS_HEADING),
+            );
+        for source in &detail.sources {
+            let row = match source.kind {
+                GraphSourceKind::File => h_flex()
+                    .items_center()
+                    .gap(px(6.0)) // gap-1.5
+                    .child(
+                        Icon::new(LucideIcon::FileText)
+                            .size(px(14.0)) // size-3.5
+                            .text_color(muted),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .px(px(8.0)) // px-2
+                            .py(px(6.0)) // py-1.5
+                            .text_size(px(14.0))
+                            .text_color(muted)
+                            .child(source.label.clone()),
+                    ),
+                GraphSourceKind::Session => h_flex().items_center().gap(px(6.0)).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .rounded(px(6.0)) // rounded-md
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .text_size(px(14.0))
+                        .text_color(fg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .child(source.label.clone()),
+                ),
+            };
+            list = list.child(row);
+        }
+        card = card.child(list);
+    }
+
+    Some(card.into_any_element())
+}
+
 #[cfg(test)]
 mod tests {
     // Explicit imports only: `use super::*` would also pull the parent's
@@ -1091,9 +1537,10 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        ARROWHEAD_LENGTH_PX, ARROWHEAD_WIDTH_PX, GraphEdgeKind, NODE_RADIUS_MAX_PX,
-        NODE_RADIUS_MIN_PX, NODE_RADIUS_WORLD, arrow_geometry, fit_graph, node_radius_px,
-        project_graph_view, truncate_label,
+        arrow_geometry, fit_graph, node_radius_px, project_graph_view, render_node_detail,
+        truncate_label, GraphCallbacks, GraphEdgeKind, GraphSourceKind, ARROWHEAD_LENGTH_PX,
+        ARROWHEAD_WIDTH_PX, DETAIL_NO_SESSIONS, DETAIL_SESSIONS_HEADING, NODE_RADIUS_MAX_PX,
+        NODE_RADIUS_MIN_PX, NODE_RADIUS_WORLD,
     };
 
     /// Parse a JSON literal fixture (text, not `json!`, to stay under
@@ -1205,12 +1652,10 @@ mod tests {
         // logicalEdges are layout input, not canvas edges: the direct
         // n_bbb→n_aaa edge above is from `edges`, and no edge here was
         // synthesized from logicalEdges/impLinks.
-        assert!(
-            scene
-                .edges
-                .iter()
-                .all(|e| e.from != "n_aaa" || e.to != "n_bbb")
-        );
+        assert!(scene
+            .edges
+            .iter()
+            .all(|e| e.from != "n_aaa" || e.to != "n_bbb"));
     }
 
     #[test]
@@ -1437,7 +1882,11 @@ mod tests {
         };
         let new = scene.node("n_new").unwrap();
         assert!(!new.has_stored_position);
-        close(new.position, (88.99875726933732, 152.96323252882195), "n_new");
+        close(
+            new.position,
+            (88.99875726933732, 152.96323252882195),
+            "n_new",
+        );
         let newer = scene.node("n_newer").unwrap();
         assert!(!newer.has_stored_position);
         close(
@@ -1616,28 +2065,24 @@ mod tests {
         assert!(GraphEdgeKind::FromImplication.has_arrowhead());
 
         // Degenerate: coincident points and fully-inset shafts skip.
-        assert!(
-            arrow_geometry(
-                (5.0, 5.0),
-                (5.0, 5.0),
-                GraphEdgeKind::Direct,
-                10.0,
-                ARROWHEAD_LENGTH_PX,
-                ARROWHEAD_WIDTH_PX,
-            )
-            .is_none()
-        );
-        assert!(
-            arrow_geometry(
-                (0.0, 0.0),
-                (15.0, 0.0),
-                GraphEdgeKind::Direct,
-                10.0,
-                ARROWHEAD_LENGTH_PX,
-                ARROWHEAD_WIDTH_PX,
-            )
-            .is_none()
-        );
+        assert!(arrow_geometry(
+            (5.0, 5.0),
+            (5.0, 5.0),
+            GraphEdgeKind::Direct,
+            10.0,
+            ARROWHEAD_LENGTH_PX,
+            ARROWHEAD_WIDTH_PX,
+        )
+        .is_none());
+        assert!(arrow_geometry(
+            (0.0, 0.0),
+            (15.0, 0.0),
+            GraphEdgeKind::Direct,
+            10.0,
+            ARROWHEAD_LENGTH_PX,
+            ARROWHEAD_WIDTH_PX,
+        )
+        .is_none());
     }
 
     #[test]
@@ -1647,5 +2092,151 @@ mod tests {
         assert!(min_x <= -100.0 && max_x >= 200.0);
         assert!(min_y <= -60.0 && max_y >= 50.0);
         assert!(scene.node("n_nope").is_none());
+    }
+
+    // ─── node detail (GUI3) ─────────────────────────────────────────
+
+    #[test]
+    fn detail_extracts_aliases_sources_and_neighbors() {
+        // parity: oracle card sources = `nodeSessions[node.id] ?? []`
+        // resolved via `sessions`/`fileSources`
+        // (graph-view.tsx:1378,1680-1704; core/graph.ts:553-557).
+        let scene = project_graph_view(&sample_payload());
+
+        let b = scene.node("n_bbb").expect("n_bbb");
+        assert_eq!(b.aliases, vec!["References are values".to_string()]);
+        let a = scene.node("n_aaa").expect("n_aaa");
+        assert!(a.aliases.is_empty());
+        assert_eq!(a.sources.len(), 2);
+        assert_eq!(a.sources[0].id, "chat_1");
+        assert_eq!(a.sources[0].label, "Databases");
+        assert_eq!(a.sources[0].kind, GraphSourceKind::Session);
+        assert_eq!(a.sources[1].id, "src_notes");
+        assert_eq!(a.sources[1].label, "notes/db.md");
+        assert_eq!(a.sources[1].kind, GraphSourceKind::File);
+        // `nodeSessions` is the law when present: n_bbb is absent from
+        // it, so its card sources are empty even though provenance
+        // names chat_1.
+        assert!(b.sources.is_empty());
+        assert_eq!(b.session_ids, vec!["chat_1".to_string()]);
+
+        let detail = scene.node_detail("n_aaa").expect("detail");
+        assert_eq!(detail.name, "Primary key");
+        assert_eq!(detail.statement, "A row is picked out by its values.");
+        assert_eq!(detail.sources.len(), 2);
+        // Neighbours through the implication junction AND the direct
+        // edge collapse to the one other proposition, either direction.
+        assert_eq!(detail.neighbor_ids, vec!["n_bbb".to_string()]);
+        assert_eq!(detail.neighbor_labels, vec!["Foreign key".to_string()]);
+        let detail_b = scene.node_detail("n_bbb").expect("detail b");
+        assert_eq!(detail_b.neighbor_ids, vec!["n_aaa".to_string()]);
+        assert_eq!(detail_b.aliases, vec!["References are values".to_string()]);
+    }
+
+    #[test]
+    fn detail_sources_fallback_filters_to_known_when_maps_present() {
+        // No `nodeSessions`: provenance ids resolve through the label
+        // maps, known-only (`core/graph.ts:555`); the deleted chat
+        // drops out.
+        let payload = j(r#"{
+            "nodes": [
+                {"id": "n_a", "name": "A", "provenance": [
+                    {"chatId": "chat_1", "messageId": "m1"},
+                    {"chatId": "src_x", "messageId": ""},
+                    {"chatId": "chat_gone", "messageId": "m9"}
+                ]}
+            ],
+            "sessions": {"chat_1": "Databases"},
+            "fileSources": {"src_x": "notes/db.md"}
+        }"#);
+        let scene = project_graph_view(&payload);
+        let sources = &scene.node("n_a").unwrap().sources;
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].label, "Databases");
+        assert_eq!(sources[0].kind, GraphSourceKind::Session);
+        assert_eq!(sources[1].label, "notes/db.md");
+        assert_eq!(sources[1].kind, GraphSourceKind::File);
+
+        // No maps at all: nothing can be filtered or titled, so the
+        // provenance ids stand with id labels (tolerant fallback).
+        let bare = j(r#"{
+            "nodes": [
+                {"id": "n_a", "name": "A", "provenance": [
+                    {"chatId": "chat_1", "messageId": "m1"}
+                ]}
+            ]
+        }"#);
+        let scene = project_graph_view(&bare);
+        let sources = &scene.node("n_a").unwrap().sources;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].label, "chat_1");
+        assert_eq!(sources[0].kind, GraphSourceKind::Session);
+    }
+
+    #[test]
+    fn detail_sparse_node_model_has_name_only() {
+        // Card-model law for a sparse node: name always present
+        // (statement/sources/aliases/neighbours empty), so the card
+        // renders the name plus "No sessions recorded."
+        // (graph-view.tsx:1708).
+        let payload = j(r#"{"nodes": [{"id": "n_solo", "name": "Solo"}]}"#);
+        let scene = project_graph_view(&payload);
+        let detail = scene.node_detail("n_solo").expect("sparse detail");
+        assert_eq!(detail.name, "Solo");
+        assert_eq!(detail.statement, "");
+        assert!(detail.aliases.is_empty());
+        assert!(detail.sources.is_empty());
+        assert!(detail.neighbor_ids.is_empty());
+        assert!(detail.neighbor_labels.is_empty());
+        assert_eq!(DETAIL_SESSIONS_HEADING, "Sessions");
+        assert_eq!(DETAIL_NO_SESSIONS, "No sessions recorded.");
+    }
+
+    #[test]
+    fn detail_none_for_unknown_and_implication_ids() {
+        // parity: implication nodes are never picked
+        // (graph-canvas.ts:1091); unknown ids resolve to nothing.
+        let scene = project_graph_view(&sample_payload());
+        assert!(scene.node_detail("n_ghost").is_none());
+        assert!(scene.node_detail("arg_ccc").is_none());
+        assert!(scene.neighbor_ids("n_ghost").is_empty());
+
+        // The element seam agrees: no card for either.
+        use gpui_kit::{FontWeight, Hsla, SharedString};
+
+        use crate::theme::LhTheme;
+        let ink = Hsla::default();
+        let theme = LhTheme {
+            mode: lh_core::themes::ThemeMode::Dark,
+            background: ink,
+            surface: ink,
+            hover_surface: ink,
+            border: ink,
+            text: ink,
+            text_muted: ink,
+            lh_accent: ink,
+            lh_line_strong: ink,
+            lh_ink_strong: ink,
+            lh_ink_italic: ink,
+            lh_ink_code: ink,
+            lh_error: ink,
+            lh_success: ink,
+            lh_warning: ink,
+            code_bg: ink,
+            prose_font: SharedString::from("sans"),
+            mono_font: SharedString::from("mono"),
+            title_font: SharedString::from("serif"),
+            prose_size: 14.0,
+            heading_weight: FontWeight::NORMAL,
+            session_name_serif: false,
+            compact_session_list: false,
+            transcript_max_rem: None,
+            expand_agent_thinking: false,
+            expand_user_thinking: false,
+        };
+        let callbacks = GraphCallbacks::noop();
+        assert!(render_node_detail(&scene, "n_ghost", &theme, &callbacks).is_none());
+        assert!(render_node_detail(&scene, "arg_ccc", &theme, &callbacks).is_none());
+        assert!(render_node_detail(&scene, "n_aaa", &theme, &callbacks).is_some());
     }
 }

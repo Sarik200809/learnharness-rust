@@ -871,6 +871,30 @@ impl LearnHarnessApp {
         if !draft.can_submit(&q, cx) {
             return;
         }
+        // ─── DICTDOCK ─── finish-before-submit for the dock
+        // destination (question-dock.tsx:547-559): a dictation run
+        // targeting this draft's thinking/answer field finishes
+        // first — the settle appends, then re-enters here and the
+        // answer is built from the flushed field. Wrong-destination
+        // runs (composer/reading) proceed at once, untouched
+        // (`finishFor` law, dictation.tsx:315).
+        let dock_destination = crate::dictation::destination_for_question_state(
+            draft.reveal_pending(),
+            draft.text_mode,
+        );
+        match self
+            .dictation
+            .begin_finish_for_question_submit(dock_destination)
+        {
+            crate::dictation::SubmitGate::Proceed => {}
+            crate::dictation::SubmitGate::Wait(job) => {
+                if let Some(job) = job {
+                    self.dispatch_batch_job(job);
+                }
+                cx.notify();
+                return;
+            }
+        }
         let answer = draft.build_answer(&q, cx);
         draft.submitting = true;
         self.action_error = None;
@@ -1137,6 +1161,27 @@ impl LearnHarnessApp {
     }
 }
 
+// ─── graph detail (GUI3) ──────────────────────────────────────────────
+// Detail-card close wiring. The oracle card dismisses on empty-stage
+// click / camera move (`graph-view.tsx:1382,1400-1404`); the phase-3a
+// corner-mounted card closes via its X button, whose callback (built
+// in `home.rs`) lands here through the stage-style WeakEntity seam.
+impl LearnHarnessApp {
+    /// Clear the graph node selection (detail-card close), notifying
+    /// only on change.
+    pub fn clear_graph_selection(&mut self, cx: &mut Context<Self>) {
+        if graph_clear_selection(&mut self.graph_selected) {
+            cx.notify();
+        }
+    }
+}
+
+/// Pure selection-clear transition: drops the selection, returning
+/// true when one was present (the notify signal).
+fn graph_clear_selection(selected: &mut Option<String>) -> bool {
+    selected.take().is_some()
+}
+
 /// Pure `GraphLoaded` transition over the GUI2 fields: Ok projects the
 /// payload (clearing any error) and drops a selection the new scene no
 /// longer contains; Err records the error and clears the scene (Home
@@ -1350,7 +1395,7 @@ impl Render for LearnHarnessApp {
 // crate — precedent: `graph_view.rs` projection/fit unit tests).
 #[cfg(test)]
 mod graph_ui_tests {
-    use super::{graph_apply_loaded, graph_take_click, GraphScene};
+    use super::{graph_apply_loaded, graph_clear_selection, graph_take_click, GraphScene};
     use crate::graph_view::project_graph_view;
     use serde_json::Value;
     use std::sync::{Arc, Mutex};
@@ -1461,5 +1506,15 @@ mod graph_ui_tests {
         *slot.lock().unwrap() = Some("n_a".to_string());
         assert!(!graph_take_click(&slot, &None, &mut selected));
         assert_eq!(selected.as_deref(), Some("n_b"));
+    }
+
+    // ─── graph detail (GUI3) ───
+    #[test]
+    fn graph_clear_selection_drops_and_reports_change() {
+        let mut selected = Some("n_b".to_string());
+        assert!(graph_clear_selection(&mut selected));
+        assert_eq!(selected, None);
+        // Already clear: no change signal (no spurious repaint).
+        assert!(!graph_clear_selection(&mut selected));
     }
 }

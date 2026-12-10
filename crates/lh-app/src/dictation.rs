@@ -812,9 +812,14 @@ pub struct BatchJob {
 /// Where a settled transcript lands, captured at dictation start (oracle:
 /// the destination captured at start receives the append, never a later
 /// claim — `components/dictation.tsx:249-250`). DICTREAD adds the
-/// reading-thinking destination; the composer's machine id stays `"main"`
-/// so the existing composer law (including `finishFor("main")` tests) is
-/// untouched.
+/// reading-thinking destination; DICTDOCK adds the post-reveal dock
+/// destinations the oracle registers through the same single
+/// `questionTarget` slot (`dictation.tsx:72,101-107`): while the dock
+/// claims (`dictationClaim={!revealPending}`, chat.tsx:3004) dictated
+/// finals land in the dock's answer field in text mode or its thinking
+/// field in select modes (question-dock.tsx:487-513). The composer's
+/// machine id stays `"main"` so the existing composer law (including
+/// `finishFor("main")` tests) is untouched.
 /// parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DictationDestination {
@@ -822,6 +827,12 @@ pub enum DictationDestination {
     Composer,
     /// The reading-thinking field of a reveal-pending teach check.
     QuestionReading,
+    /// DICTDOCK: the dock's "Your thinking" field (select modes:
+    /// quiz/probe, ask with options — question-dock.tsx:502-506).
+    QuestionThinking,
+    /// DICTDOCK: the dock's "Your answer" field (text mode:
+    /// explain/recall, ask without options — question-dock.tsx:498-501).
+    QuestionAnswer,
 }
 
 impl DictationDestination {
@@ -830,6 +841,8 @@ impl DictationDestination {
         match self {
             DictationDestination::Composer => "main",
             DictationDestination::QuestionReading => "question-reading",
+            DictationDestination::QuestionThinking => "question-thinking",
+            DictationDestination::QuestionAnswer => "question-answer",
         }
     }
 
@@ -839,6 +852,8 @@ impl DictationDestination {
     fn from_machine_id(id: Option<&str>) -> Self {
         match id {
             Some("question-reading") => DictationDestination::QuestionReading,
+            Some("question-thinking") => DictationDestination::QuestionThinking,
+            Some("question-answer") => DictationDestination::QuestionAnswer,
             _ => DictationDestination::Composer,
         }
     }
@@ -846,10 +861,9 @@ impl DictationDestination {
 
 /// Destination selection at toggle time (DICTREAD): while a teach check
 /// waits unrevealed, the reading-thinking field owns dictated speech
-/// (`claim={revealPending}`, chat.tsx:2967); once revealed the dock
-/// reclaims in the oracle (`dictationClaim={!revealPending}`, :3004) —
-/// in Rust the dock's own dictation claim is a separate owed wave, so
-/// the post-reveal fallback here is today's composer destination.
+/// (`claim={revealPending}`, chat.tsx:2967). Kept as the two-way
+/// reveal half of the law; the toggle site resolves the full matrix
+/// through [`destination_for_question_state`] (DICTDOCK).
 /// parity: learnharness/components/chat.tsx:2951-2972 — spec 06 §2.10
 pub fn destination_for_reveal_pending(reveal_pending: bool) -> DictationDestination {
     if reveal_pending {
@@ -859,11 +873,36 @@ pub fn destination_for_reveal_pending(reveal_pending: bool) -> DictationDestinat
     }
 }
 
+/// Destination selection for a live question draft at toggle time
+/// (DICTDOCK): the oracle's two claims over the one `questionTarget`
+/// slot resolve in claim order — the reading field claims while
+/// reveal-pending (`claim={revealPending}`, chat.tsx:2967); once
+/// revealed (or for a never-reveal question: probe/prediction, the
+/// `dictationClaim` default true, question-dock.tsx:209-213) the dock
+/// reclaims (`dictationClaim={!revealPending}`, chat.tsx:3004) and
+/// its append is mode-keyed, never focus-keyed: text mode → the
+/// answer field, select modes → the thinking field
+/// (question-dock.tsx:487-513, mode at :420-429). No draft → the
+/// composer (the toggle site's `None` arm).
+/// parity: learnharness/components/question-dock.tsx:487-513 — spec 06 §2.10
+pub fn destination_for_question_state(
+    reveal_pending: bool,
+    text_mode: bool,
+) -> DictationDestination {
+    if reveal_pending {
+        DictationDestination::QuestionReading
+    } else if text_mode {
+        DictationDestination::QuestionAnswer
+    } else {
+        DictationDestination::QuestionThinking
+    }
+}
+
 /// Executor for [`RecorderMachine`] effects over the batch (non-Deepgram)
 /// and streaming (Deepgram, STT3b) paths. The destination is captured at
-/// start (composer, machine id `"main"`, or the reading-thinking field,
-/// DICTREAD); question thinking/answer destinations arrive with their
-/// features. The machine owns transition law; this struct owns the
+/// start (composer, machine id `"main"`; the reading-thinking field,
+/// DICTREAD; the post-reveal dock thinking/answer fields, DICTDOCK).
+/// The machine owns transition law; this struct owns the
 /// capture, the active sink (batch PCM or streaming channel), and the
 /// recording-time snapshot.
 pub struct DictationExecutor {
@@ -882,6 +921,12 @@ pub struct DictationExecutor {
     /// settle fails (draft retained, explicit resend — continuations
     /// law), and on cancel/navigation.
     pending_submit_gen: Option<u64>,
+    /// DICTDOCK: the gated submit is the QUESTION submit (dock
+    /// destination) rather than the composer submit — set and cleared
+    /// in lockstep with `pending_submit_gen`, read by the settle
+    /// handler before [`Self::take_pending_submit`] consumes the gate
+    /// so it re-enters the right submit.
+    pending_submit_is_question: bool,
     /// A reveal (reading-field Enter / collapsed-bar open, DICTREAD) is
     /// waiting for this run — which targets the reading field — to
     /// settle, so the spoken flush lands in the field before the check
@@ -966,6 +1011,7 @@ impl DictationExecutor {
             setup_error: false,
             in_flight: false,
             pending_submit_gen: None,
+            pending_submit_is_question: false,
             pending_reveal: false,
             meter: MeterRing::new(),
             meter_task: None,
@@ -1287,6 +1333,7 @@ impl DictationExecutor {
         self.in_flight = false;
         self.setup_error = false;
         self.pending_submit_gen = None;
+        self.pending_submit_is_question = false;
         self.pending_reveal = false;
     }
 
@@ -1305,32 +1352,69 @@ impl DictationExecutor {
     /// `Proceed` immediately.
     /// parity: learnharness/tests/dictation-continuations.test.tsx:98-119 — spec 06 §2.10
     pub fn begin_finish_for_submit(&mut self) -> SubmitGate {
-        if self.machine.phase != RecorderPhase::Idle
-            && self.destination() != DictationDestination::Composer
-        {
+        self.begin_finish_for_submit_inner(DictationDestination::Composer, false)
+    }
+
+    /// DICTDOCK — finish-before-submit for the QUESTION submit (oracle
+    /// dock `submit()`, question-dock.tsx:547-559: finish dictation
+    /// first, let the finals land in the dock field, then build the
+    /// answer from the flushed values). Destination-keyed exactly as
+    /// the composer gate: only a run targeting `destination` (the
+    /// draft's dock thinking/answer destination) waits; a
+    /// composer/reading run is a wrong-destination finish and the
+    /// submit proceeds at once without stopping it (`finishFor`,
+    /// dictation.tsx:315). Symmetrically the composer gate proceeds
+    /// at once on a dock run. The settle handler re-enters the
+    /// question submit via [`Self::pending_submit_is_question`].
+    /// parity: learnharness/components/question-dock.tsx:547-559 — spec 06 §2.10
+    pub fn begin_finish_for_question_submit(
+        &mut self,
+        destination: DictationDestination,
+    ) -> SubmitGate {
+        self.begin_finish_for_submit_inner(destination, true)
+    }
+
+    fn begin_finish_for_submit_inner(
+        &mut self,
+        destination: DictationDestination,
+        is_question: bool,
+    ) -> SubmitGate {
+        if self.machine.phase != RecorderPhase::Idle && self.destination() != destination {
             self.pending_submit_gen = None;
+            self.pending_submit_is_question = false;
             return SubmitGate::Proceed;
         }
         match self.machine.phase {
             RecorderPhase::Idle => {
                 self.pending_submit_gen = None;
+                self.pending_submit_is_question = false;
                 SubmitGate::Proceed
             }
             RecorderPhase::Stopping => {
                 self.pending_submit_gen = Some(self.machine.generation);
+                self.pending_submit_is_question = is_question;
                 SubmitGate::Wait(None)
             }
             RecorderPhase::Connecting | RecorderPhase::Recording => {
                 self.pending_submit_gen = Some(self.machine.generation);
+                self.pending_submit_is_question = is_question;
                 let job = self.stop();
                 if self.machine.phase == RecorderPhase::Idle {
                     self.pending_submit_gen = None;
+                    self.pending_submit_is_question = false;
                     SubmitGate::Proceed
                 } else {
                     SubmitGate::Wait(job)
                 }
             }
         }
+    }
+
+    /// Whether the currently gated submit is the question submit
+    /// (DICTDOCK). Read BEFORE [`Self::take_pending_submit`] consumes
+    /// the gate; false when nothing is gated.
+    pub fn pending_submit_is_question(&self) -> bool {
+        self.pending_submit_gen.is_some() && self.pending_submit_is_question
     }
 
     /// After a settle has been folded in (and any transcript appended):
@@ -1342,7 +1426,11 @@ impl DictationExecutor {
         if self.machine.phase != RecorderPhase::Idle || self.machine.error.is_some() {
             return false;
         }
-        self.pending_submit_gen.take().is_some()
+        let taken = self.pending_submit_gen.take().is_some();
+        if taken {
+            self.pending_submit_is_question = false;
+        }
+        taken
     }
 
     /// Finish-before-reveal gate (DICTREAD; oracle reading-field `onOpen`,
@@ -1433,6 +1521,7 @@ impl DictationExecutor {
                     // retained for an explicit resend.
                     if self.pending_submit_gen == Some(gen) {
                         self.pending_submit_gen = None;
+                        self.pending_submit_is_question = false;
                     }
                     // Likewise a gated reveal (DICTREAD): the oracle's
                     // finish reject arm does not reveal (chat.tsx:2961).
@@ -1580,8 +1669,7 @@ pub fn dictation_key_action(
     if (control || platform) && key.eq_ignore_ascii_case("d") {
         return DictationKeyAction::Toggle;
     }
-    if dictation_active && (key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc"))
-    {
+    if dictation_active && (key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc")) {
         return DictationKeyAction::Cancel;
     }
     DictationKeyAction::None
@@ -1672,15 +1760,18 @@ impl LearnHarnessApp {
                     cx.notify();
                     return;
                 };
-                // DICTREAD: capture the destination at start — while a
-                // teach check waits unrevealed the reading-thinking
-                // field owns dictated speech (chat.tsx:2967 claim).
-                let destination = destination_for_reveal_pending(
-                    self.question_draft
-                        .as_ref()
-                        .map(|d| d.reveal_pending())
-                        .unwrap_or(false),
-                );
+                // DICTREAD+DICTDOCK: capture the destination at start —
+                // while a teach check waits unrevealed the
+                // reading-thinking field owns dictated speech
+                // (chat.tsx:2967 claim); once revealed (or a
+                // never-reveal question) the dock reclaims per its
+                // mode: answer field in text mode, thinking field in
+                // select modes (chat.tsx:3004, question-dock.tsx:487-513);
+                // no draft → the composer.
+                let destination = match self.question_draft.as_ref() {
+                    Some(d) => destination_for_question_state(d.reveal_pending(), d.text_mode),
+                    None => DictationDestination::Composer,
+                };
                 let started = if snapshot.engine == Some(DictationEngine::Deepgram) {
                     let mut opener = BridgeStreamingOpener::new(self.bridge.clone());
                     self.dictation.start_streaming_with_destination(
@@ -1760,12 +1851,14 @@ impl LearnHarnessApp {
     /// Settle (batch or streaming) → machine effects → end-append insert
     /// into the destination captured at start (`join_dictation` +
     /// `set_value`; read-modify-write at settle time, never a stale
-    /// mirror) — the composer, or DICTREAD the reading-thinking field
-    /// while a teach check waits unrevealed — warm the next Deepgram
+    /// mirror) — the composer, DICTREAD the reading-thinking field
+    /// while a teach check waits unrevealed, or DICTDOCK the dock's
+    /// thinking/answer field post-reveal — warm the next Deepgram
     /// token, and finally release a gated reveal (reading field first)
-    /// or composer submit — the transcript is in its field before the
-    /// gated action reads it (finish-before-submit, oracle `finish`
-    /// waiter law `dictation.tsx:307-316`).
+    /// or gated submit (composer or question, destination-keyed) —
+    /// the transcript is in its field before the gated action reads
+    /// it (finish-before-submit, oracle `finish` waiter law
+    /// `dictation.tsx:307-316`).
     /// parity: learnharness/components/chat.tsx:972 — spec 06 §2.10
     pub(crate) fn handle_dictation_settled(
         &mut self,
@@ -1778,26 +1871,8 @@ impl LearnHarnessApp {
         for effect in effects {
             match effect {
                 RecorderEffect::AppendText { dest, text } => {
-                    match DictationDestination::from_machine_id(Some(&dest)) {
-                        // DICTREAD: the reading-thinking field owns the
-                        // flush while the check waits unrevealed
-                        // (chat.tsx:2967 claim; oracle append joins into
-                        // the field, reading-thinking.tsx:59-62). No
-                        // focus steal — the composer branch's focus law
-                        // is composer-only.
-                        DictationDestination::QuestionReading => {
-                            let reading_input = self
-                                .question_draft
-                                .as_ref()
-                                .map(|d| d.reading_input.clone());
-                            if let Some(reading_input) = reading_input {
-                                let current = reading_input.read(cx).value().to_string();
-                                let joined = join_dictation(&current, &text);
-                                reading_input.update(cx, |input, cx| {
-                                    input.set_value(joined, window, cx);
-                                });
-                            }
-                        }
+                    let destination = DictationDestination::from_machine_id(Some(&dest));
+                    match destination {
                         DictationDestination::Composer => {
                             let current = self.composer_input.read(cx).value().to_string();
                             let joined = join_dictation(&current, &text);
@@ -1805,6 +1880,42 @@ impl LearnHarnessApp {
                                 input.set_value(joined, window, cx);
                             });
                             self.composer_input.focus_handle(cx).focus(window, cx);
+                        }
+                        // DICTREAD: the reading-thinking field owns the
+                        // flush while the check waits unrevealed
+                        // (chat.tsx:2967 claim; oracle append joins into
+                        // the field, reading-thinking.tsx:59-62).
+                        // DICTDOCK: post-reveal the dock reclaims —
+                        // thinking field in select modes, answer field
+                        // in text mode (question-dock.tsx:498-506).
+                        // Same join read-modify-write at settle time;
+                        // no focus steal — the composer branch's focus
+                        // law is composer-only. A draft replaced/gone
+                        // at settle drops the append (the oracle's
+                        // captured append targets its unmounted form).
+                        _ => {
+                            let input = match destination {
+                                DictationDestination::QuestionReading => self
+                                    .question_draft
+                                    .as_ref()
+                                    .map(|d| d.reading_input.clone()),
+                                DictationDestination::QuestionThinking => self
+                                    .question_draft
+                                    .as_ref()
+                                    .map(|d| d.thinking_input.clone()),
+                                DictationDestination::QuestionAnswer => self
+                                    .question_draft
+                                    .as_ref()
+                                    .map(|d| d.free_text_input.clone()),
+                                DictationDestination::Composer => None,
+                            };
+                            if let Some(input) = input {
+                                let current = input.read(cx).value().to_string();
+                                let joined = join_dictation(&current, &text);
+                                input.update(cx, |input, cx| {
+                                    input.set_value(joined, window, cx);
+                                });
+                            }
                         }
                     }
                 }
@@ -1827,11 +1938,21 @@ impl LearnHarnessApp {
             cx.notify();
             return;
         }
+        // DICTDOCK: peek the gated submit's flavour before taking it —
+        // a question submit re-enters `submit_active_question` (reads
+        // the dock field with the transcript appended), a composer
+        // submit re-enters `submit_composer`. Destination-keyed gates
+        // keep them mutually exclusive with the reveal gate above.
+        let question_submit = self.dictation.pending_submit_is_question();
         if self.dictation.take_pending_submit() {
-            // The gated submit now reads the field with the transcript
-            // appended; submit_composer rechecks its guards and finds
-            // the dictation idle (→ Proceed).
-            self.submit_composer(window, cx);
+            if question_submit {
+                self.submit_active_question(window, cx);
+            } else {
+                // The gated submit now reads the field with the transcript
+                // appended; submit_composer rechecks its guards and finds
+                // the dictation idle (→ Proceed).
+                self.submit_composer(window, cx);
+            }
             return;
         }
         cx.notify();
@@ -1843,12 +1964,12 @@ mod tests {
     // Targeted imports only: `use super::*` would re-export gpui-kit's
     // `test` proc-macro over the builtin #[test] (recursion-limit error).
     use super::{
-        destination_for_reveal_pending, dictation_key_action, downmix_mono, meter_cell_height_px,
-        pre_mic_refusal, run_deepgram_forwarder, AudioCapture, BatchSink, CaptureError,
-        CapturePipeline, DictationDestination, DictationExecutor, DictationKeyAction, FrameSink,
-        LinearResampler, MeterRing, RecordingSnapshot, RevealGate, StreamCmd, StreamingOpener,
-        StreamingSink, SubmitGate, ERR_CUSTOM_UNCONFIGURED, ERR_DEEPGRAM_NOT_YET,
-        ERR_KEYLESS_DEEPGRAM, ERR_MIC_DENIED, ERR_NO_ENGINE, METER_CELLS,
+        destination_for_question_state, destination_for_reveal_pending, dictation_key_action,
+        downmix_mono, meter_cell_height_px, pre_mic_refusal, run_deepgram_forwarder, AudioCapture,
+        BatchSink, CaptureError, CapturePipeline, DictationDestination, DictationExecutor,
+        DictationKeyAction, FrameSink, LinearResampler, MeterRing, RecordingSnapshot, RevealGate,
+        StreamCmd, StreamingOpener, StreamingSink, SubmitGate, ERR_CUSTOM_UNCONFIGURED,
+        ERR_DEEPGRAM_NOT_YET, ERR_KEYLESS_DEEPGRAM, ERR_MIC_DENIED, ERR_NO_ENGINE, METER_CELLS,
     };
     use lh_core::dictation::{
         join_dictation, DictationEngine, DictationTransportError, RecorderEffect, RecorderPhase,
@@ -2980,9 +3101,7 @@ mod tests {
         ring.tick(0.1); // −20 dB → (40/40)… rms_to_meter(0.1) = 0.75
         assert_eq!(ring.levels().len(), METER_CELLS);
         assert!((ring.levels()[METER_CELLS - 1] - 0.75).abs() < 1e-6);
-        assert!(ring.levels()[..METER_CELLS - 1]
-            .iter()
-            .all(|v| *v == 0.0));
+        assert!(ring.levels()[..METER_CELLS - 1].iter().all(|v| *v == 0.0));
     }
 
     // parity: learnharness/components/dictation.tsx:343 — spec 06 §2.10
@@ -2993,7 +3112,10 @@ mod tests {
         for _ in 0..METER_CELLS {
             ring.tick(0.0);
         }
-        assert!(ring.levels().iter().all(|v| *v == 0.0), "oldest shifted out");
+        assert!(
+            ring.levels().iter().all(|v| *v == 0.0),
+            "oldest shifted out"
+        );
         ring.tick(1.0);
         assert_eq!(ring.levels()[METER_CELLS - 1], 1.0);
         ring.reset();
@@ -3024,7 +3146,10 @@ mod tests {
         .expect("start");
         exec.meter_tick();
         let last = exec.meter_levels()[METER_CELLS - 1];
-        assert!(last > 0.9 && last <= 1.0, "0.25 RMS ≈ −12 dB → level {last}");
+        assert!(
+            last > 0.9 && last <= 1.0,
+            "0.25 RMS ≈ −12 dB → level {last}"
+        );
 
         // A fresh activation resets the ring (oracle: setLevels on active).
         exec.cancel();
@@ -3062,10 +3187,22 @@ mod tests {
     // parity: learnharness/components/keyboard-shortcuts.tsx:120 — spec 06 §2.10
     #[test]
     fn dictation_key_action_plain_keys_are_not_ours() {
-        assert_eq!(dictation_key_action("d", false, false, false), DictationKeyAction::None);
-        assert_eq!(dictation_key_action("d", false, false, true), DictationKeyAction::None);
-        assert_eq!(dictation_key_action("x", true, false, true), DictationKeyAction::None);
-        assert_eq!(dictation_key_action("enter", false, false, true), DictationKeyAction::None);
+        assert_eq!(
+            dictation_key_action("d", false, false, false),
+            DictationKeyAction::None
+        );
+        assert_eq!(
+            dictation_key_action("d", false, false, true),
+            DictationKeyAction::None
+        );
+        assert_eq!(
+            dictation_key_action("x", true, false, true),
+            DictationKeyAction::None
+        );
+        assert_eq!(
+            dictation_key_action("enter", false, false, true),
+            DictationKeyAction::None
+        );
     }
 
     // parity: learnharness/components/keyboard-shortcuts.tsx:105 — spec 06 §2.10
@@ -3279,5 +3416,289 @@ mod tests {
         assert_eq!(exec.begin_finish_for_submit(), SubmitGate::Proceed);
         assert_eq!(exec.phase(), RecorderPhase::Recording);
         assert!(!exec.take_pending_submit());
+    }
+
+    // ─── DICTDOCK: post-reveal dock destinations ─────────────────────────
+
+    // parity: learnharness/components/question-dock.tsx:487-513 — spec 06 §2.10
+    #[test]
+    fn dictdock_destination_selection_matrix() {
+        // Reveal-pending: the reading field owns speech in BOTH modes
+        // (claim={revealPending}, chat.tsx:2967 beats the dock claim,
+        // chat.tsx:3004).
+        assert_eq!(
+            destination_for_question_state(true, false),
+            DictationDestination::QuestionReading
+        );
+        assert_eq!(
+            destination_for_question_state(true, true),
+            DictationDestination::QuestionReading
+        );
+        // Revealed / never-reveal draft: the dock reclaims, mode-keyed
+        // (question-dock.tsx:498-506): text → answer, select → thinking.
+        assert_eq!(
+            destination_for_question_state(false, true),
+            DictationDestination::QuestionAnswer
+        );
+        assert_eq!(
+            destination_for_question_state(false, false),
+            DictationDestination::QuestionThinking
+        );
+        // Machine ids round-trip (RecorderMachine string-id contract);
+        // the no-draft composer arm lives at the toggle site.
+        assert_eq!(
+            DictationDestination::QuestionThinking.id(),
+            "question-thinking"
+        );
+        assert_eq!(DictationDestination::QuestionAnswer.id(), "question-answer");
+        assert_eq!(
+            DictationDestination::from_machine_id(Some("question-thinking")),
+            DictationDestination::QuestionThinking
+        );
+        assert_eq!(
+            DictationDestination::from_machine_id(Some("question-answer")),
+            DictationDestination::QuestionAnswer
+        );
+    }
+
+    // parity: learnharness/components/question-dock.tsx:487-513 — spec 06 §2.10
+    #[test]
+    fn dictdock_thinking_destination_settle_appends_to_thinking_id() {
+        // Batch: the settle appends to the destination captured at start.
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start_with_destination(
+                groq_snapshot(),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                DictationDestination::QuestionThinking,
+            )
+            .expect("start");
+        assert_eq!(exec.destination(), DictationDestination::QuestionThinking);
+        let job = exec.stop().expect("job");
+        assert_eq!(job.generation, gen);
+        let effects = exec.on_batch_settled(gen, Ok("dictated reasoning".into()));
+        assert_eq!(
+            effects,
+            vec![RecorderEffect::AppendText {
+                dest: "question-thinking".into(),
+                text: "dictated reasoning".into(),
+            }]
+        );
+        assert_eq!(
+            join_dictation("typed reasoning", "dictated reasoning"),
+            "typed reasoning dictated reasoning"
+        );
+
+        // Streaming: the dock id survives the stream settle too.
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming_with_destination(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 2048]])),
+                &mut opener,
+                DictationDestination::QuestionThinking,
+            )
+            .expect("streaming start");
+        assert_eq!(exec.destination(), DictationDestination::QuestionThinking);
+        assert!(exec.stop().is_none());
+        let effects = exec.on_stream_settled(gen, Ok("streamed reasoning".into()));
+        assert_eq!(
+            effects[0],
+            RecorderEffect::AppendText {
+                dest: "question-thinking".into(),
+                text: "streamed reasoning".into(),
+            }
+        );
+    }
+
+    // parity: learnharness/components/question-dock.tsx:487-513 — spec 06 §2.10
+    #[test]
+    fn dictdock_answer_destination_settle_appends_to_answer_id() {
+        // Batch.
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start_with_destination(
+                groq_snapshot(),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                DictationDestination::QuestionAnswer,
+            )
+            .expect("start");
+        assert_eq!(exec.destination(), DictationDestination::QuestionAnswer);
+        let job = exec.stop().expect("job");
+        assert_eq!(job.generation, gen);
+        let effects = exec.on_batch_settled(gen, Ok("dictated answer".into()));
+        assert_eq!(
+            effects,
+            vec![RecorderEffect::AppendText {
+                dest: "question-answer".into(),
+                text: "dictated answer".into(),
+            }]
+        );
+
+        // Streaming.
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming_with_destination(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 2048]])),
+                &mut opener,
+                DictationDestination::QuestionAnswer,
+            )
+            .expect("streaming start");
+        assert_eq!(exec.destination(), DictationDestination::QuestionAnswer);
+        assert!(exec.stop().is_none());
+        let effects = exec.on_stream_settled(gen, Ok("streamed answer".into()));
+        assert_eq!(
+            effects[0],
+            RecorderEffect::AppendText {
+                dest: "question-answer".into(),
+                text: "streamed answer".into(),
+            }
+        );
+    }
+
+    // parity: learnharness/components/question-dock.tsx:547-559 — spec 06 §2.10
+    #[test]
+    fn dictdock_question_submit_gate_waits_only_for_its_dock_destination() {
+        // Own destination (thinking, batch): finish first, gated until
+        // settle, released exactly once as a QUESTION submit.
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start_with_destination(
+                groq_snapshot(),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                DictationDestination::QuestionThinking,
+            )
+            .expect("start");
+        match exec.begin_finish_for_question_submit(DictationDestination::QuestionThinking) {
+            SubmitGate::Wait(Some(job)) => assert_eq!(job.generation, gen),
+            other => panic!("expected Wait(Some(job)), got {other:?}"),
+        }
+        assert_eq!(exec.phase(), RecorderPhase::Stopping);
+        assert!(
+            exec.pending_submit_is_question(),
+            "gated as question submit"
+        );
+        assert!(!exec.take_pending_submit(), "still gated while stopping");
+        let effects = exec.on_batch_settled(gen, Ok("spoken reasoning".into()));
+        assert!(effects.iter().any(
+            |e| matches!(e, RecorderEffect::AppendText { dest, .. } if dest == "question-thinking")
+        ));
+        assert!(exec.take_pending_submit(), "released after settle+append");
+        assert!(!exec.take_pending_submit(), "fires exactly once");
+        assert!(!exec.pending_submit_is_question());
+
+        // Own destination (answer, streaming): Wait(None), same release.
+        let mut exec = DictationExecutor::new();
+        let mut opener = FakeOpener::new();
+        let gen = exec
+            .start_streaming_with_destination(
+                deepgram_snapshot(true),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 2048]])),
+                &mut opener,
+                DictationDestination::QuestionAnswer,
+            )
+            .expect("streaming start");
+        assert_eq!(
+            exec.begin_finish_for_question_submit(DictationDestination::QuestionAnswer),
+            SubmitGate::Wait(None)
+        );
+        assert!(exec.pending_submit_is_question());
+        let effects = exec.on_stream_settled(gen, Ok("spoken answer".into()));
+        assert!(effects.iter().any(
+            |e| matches!(e, RecorderEffect::AppendText { dest, .. } if dest == "question-answer")
+        ));
+        assert!(exec.take_pending_submit());
+
+        // Failed settle aborts the gated question submit (draft kept).
+        let mut exec = DictationExecutor::new();
+        let gen = exec
+            .start_with_destination(
+                groq_snapshot(),
+                Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+                DictationDestination::QuestionAnswer,
+            )
+            .expect("start");
+        assert!(matches!(
+            exec.begin_finish_for_question_submit(DictationDestination::QuestionAnswer),
+            SubmitGate::Wait(Some(_))
+        ));
+        let _ = exec.on_batch_settled(gen, Err("Transcription failed".into()));
+        assert!(!exec.take_pending_submit(), "failure must not submit");
+        assert!(!exec.pending_submit_is_question());
+    }
+
+    // parity: learnharness/components/question-dock.tsx:547-559 — spec 06 §2.10
+    #[test]
+    fn dictdock_submit_gates_ignore_wrong_destination_runs_both_directions() {
+        // Composer run vs the QUESTION submit gate: proceed at once,
+        // run untouched (finishFor wrong-destination law).
+        let mut exec = DictationExecutor::new();
+        exec.start(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+        )
+        .expect("composer start");
+        assert_eq!(
+            exec.begin_finish_for_question_submit(DictationDestination::QuestionThinking),
+            SubmitGate::Proceed
+        );
+        assert_eq!(exec.phase(), RecorderPhase::Recording, "run untouched");
+        assert!(!exec.take_pending_submit());
+        assert!(!exec.pending_submit_is_question());
+
+        // Dock (thinking) run vs the COMPOSER submit gate: proceed at
+        // once, run untouched — the symmetric direction.
+        let mut exec = DictationExecutor::new();
+        exec.start_with_destination(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+            DictationDestination::QuestionThinking,
+        )
+        .expect("thinking start");
+        assert_eq!(exec.begin_finish_for_submit(), SubmitGate::Proceed);
+        assert_eq!(exec.phase(), RecorderPhase::Recording, "run untouched");
+        assert!(!exec.take_pending_submit());
+
+        // Dock (answer) run vs the composer gate; reading run vs the
+        // question gate (already pinned for composer, now both dock
+        // flavours): proceed untouched.
+        let mut exec = DictationExecutor::new();
+        exec.start_with_destination(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+            DictationDestination::QuestionAnswer,
+        )
+        .expect("answer start");
+        assert_eq!(exec.begin_finish_for_submit(), SubmitGate::Proceed);
+        assert_eq!(exec.phase(), RecorderPhase::Recording);
+
+        let mut exec = DictationExecutor::new();
+        exec.start_with_destination(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+            DictationDestination::QuestionReading,
+        )
+        .expect("reading start");
+        assert_eq!(
+            exec.begin_finish_for_question_submit(DictationDestination::QuestionThinking),
+            SubmitGate::Proceed
+        );
+        assert_eq!(exec.phase(), RecorderPhase::Recording);
+
+        // The reveal gate is unchanged: a dock run never blocks (or is
+        // stopped by) a reveal — only reading runs gate the reveal.
+        let mut exec = DictationExecutor::new();
+        exec.start_with_destination(
+            groq_snapshot(),
+            Box::new(ScriptedCapture::new(1, 16000, vec![vec![0.25; 4000]])),
+            DictationDestination::QuestionThinking,
+        )
+        .expect("thinking start");
+        assert_eq!(exec.begin_finish_for_reveal(), RevealGate::Proceed);
+        assert_eq!(exec.phase(), RecorderPhase::Recording, "run untouched");
+        assert!(!exec.take_pending_reveal());
     }
 }
