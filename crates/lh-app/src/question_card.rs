@@ -1019,19 +1019,425 @@ fn render_reading_thinking_field(draft: &QuestionDraft, lh: &LhTheme) -> impl In
         )
 }
 
+/// parity: learnharness/components/question-preview.tsx:25-86
+/// (`remarkQuestionPreviewPrefix`) — the invitation preview's text law,
+/// ported at source level (no AST here): text whitespace collapses
+/// (:39), inline code keeps its content verbatim (:41-42), emphasis /
+/// strong / delete markers drop (:48-51), links keep only the label
+/// (:53-60), images keep alt text (:61-64), breaks become a space
+/// (:65-66), HTML is dropped (:68-70), and a fenced code block or block
+/// math stops the prefix (:34-37) — the oracle then marks the line cut
+/// (:83) and appends "..." even when the prefix fits (:136-138,184),
+/// reproduced here by appending "..." whenever the scan stopped early.
+/// Inline math spans stay as source text (the oracle renders KaTeX
+/// glyphs instead, question-preview.tsx:180-182; glyph preview pending).
+fn question_preview_text(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let (text, cut) = preview_prefix_scan(&chars);
+    let mut text = text.trim().to_string();
+    if cut {
+        text.push_str("...");
+    }
+    text
+}
+
+/// Source-level scan behind [`question_preview_text`]; returns the
+/// prefix text and whether it stopped at a code block / block math.
+/// Approximations vs the oracle AST walk: the first closing marker run
+/// wins (no flanking/nesting rules beyond the `_` word-boundary check),
+/// and a stop inside emphasis/link content does not halt the outer scan.
+fn preview_prefix_scan(chars: &[char]) -> (String, bool) {
+    fn run_len(chars: &[char], mut i: usize, ch: char) -> usize {
+        let mut n = 0;
+        while i < chars.len() && chars[i] == ch {
+            n += 1;
+            i += 1;
+        }
+        n
+    }
+    fn find_closing_run(
+        chars: &[char],
+        from: usize,
+        ch: char,
+        min_len: usize,
+    ) -> Option<(usize, usize)> {
+        let mut i = from;
+        while i < chars.len() {
+            if chars[i] == ch {
+                let n = run_len(chars, i, ch);
+                if n >= min_len {
+                    return Some((i, n));
+                }
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
+    fn find_seq(chars: &[char], from: usize, seq: &[char]) -> Option<usize> {
+        if seq.is_empty() || chars.len() < seq.len() {
+            return None;
+        }
+        (from..=chars.len() - seq.len()).find(|&s| &chars[s..s + seq.len()] == seq)
+    }
+    fn push_space(out: &mut String) {
+        if !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+
+    let mut out = String::new();
+    let mut cut = false;
+    let mut i = 0usize;
+    let mut bol = true; // only whitespace so far on this line
+    while i < chars.len() {
+        let c = chars[i];
+        if bol {
+            // Fenced code block / block math stop the prefix
+            // (question-preview.tsx:34-37 `code`/`math` nodes).
+            if (c == '`' || c == '~') && run_len(chars, i, c) >= 3 {
+                cut = true;
+                break;
+            }
+            if c == '$'
+                && chars.get(i + 1) == Some(&'$')
+                && find_seq(chars, i + 2, &['$', '$']).is_some()
+            {
+                cut = true;
+                break;
+            }
+            if c == '\\'
+                && chars.get(i + 1) == Some(&'[')
+                && find_seq(chars, i + 2, &['\\', ']']).is_some()
+            {
+                cut = true;
+                break;
+            }
+            // Heading / blockquote / list markers: the oracle recurses
+            // into the container's children (:71-75); dropping the marker
+            // leaves the container's text, and newline collapsing below
+            // supplies the separating space.
+            if c == '#' {
+                let n = run_len(chars, i, '#');
+                if (1..=6).contains(&n) && chars.get(i + n) == Some(&' ') {
+                    i += n;
+                    bol = false;
+                    continue;
+                }
+            }
+            if c == '>' {
+                i += 1;
+                continue;
+            }
+            if (c == '-' || c == '+' || c == '*') && chars.get(i + 1) == Some(&' ') {
+                i += 1;
+                bol = false;
+                continue;
+            }
+            if c.is_ascii_digit() {
+                let mut j = i;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if matches!(chars.get(j), Some('.') | Some(')'))
+                    && chars.get(j + 1) == Some(&' ')
+                {
+                    i = j + 1;
+                    bol = false;
+                    continue;
+                }
+            }
+            if c == '|' {
+                // GFM table separator row: no text nodes, skip the line.
+                let mut j = i;
+                let mut sep = true;
+                while j < chars.len() && chars[j] != '\n' {
+                    if !matches!(chars[j], '|' | '-' | ':' | ' ' | '\t') {
+                        sep = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if sep {
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        match c {
+            '\\' => match chars.get(i + 1) {
+                Some('(') => match find_seq(chars, i + 2, &['\\', ')']) {
+                    Some(end) => {
+                        out.extend(&chars[i..end + 2]);
+                        i = end + 2;
+                    }
+                    None => {
+                        out.push('\\');
+                        i += 1;
+                    }
+                },
+                // Mid-line `\[` is literal text here (the block case was
+                // handled at bol); emit both chars so `[` cannot open a link.
+                Some('[') => {
+                    out.extend(['\\', '[']);
+                    i += 2;
+                }
+                Some('\n') => {
+                    push_space(&mut out);
+                    i += 2;
+                    bol = true;
+                    continue;
+                }
+                Some(&n) if n.is_ascii_punctuation() => {
+                    out.push(n);
+                    i += 2;
+                }
+                _ => {
+                    out.push('\\');
+                    i += 1;
+                }
+            },
+            '`' => {
+                let n = run_len(chars, i, '`');
+                let mut j = i + n;
+                let mut closed = None;
+                while j < chars.len() {
+                    if chars[j] == '`' {
+                        let m = run_len(chars, j, '`');
+                        if m == n {
+                            closed = Some(j);
+                            break;
+                        }
+                        j += m;
+                    } else {
+                        j += 1;
+                    }
+                }
+                match closed {
+                    Some(s) => {
+                        out.extend(&chars[i + n..s]);
+                        i = s + n;
+                    }
+                    None => {
+                        for _ in 0..n {
+                            out.push('`');
+                        }
+                        i += n;
+                    }
+                }
+            }
+            '$' => {
+                if chars.get(i + 1) == Some(&'$') {
+                    match find_seq(chars, i + 2, &['$', '$']) {
+                        Some(end) => {
+                            out.extend(&chars[i..end + 2]);
+                            i = end + 2;
+                        }
+                        None => {
+                            out.push_str("$$");
+                            i += 2;
+                        }
+                    }
+                } else {
+                    let mut j = i + 1;
+                    let mut closed = None;
+                    while j < chars.len() {
+                        if chars[j] == '\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if chars[j] == '$' {
+                            closed = Some(j);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    let opener_ok = matches!(chars.get(i + 1), Some(n) if !n.is_whitespace());
+                    let closer_ok =
+                        matches!(closed, Some(e) if !chars[e - 1].is_whitespace() && e > i + 1);
+                    match (closed, opener_ok, closer_ok) {
+                        (Some(end), true, true) => {
+                            out.extend(&chars[i..=end]);
+                            i = end + 1;
+                        }
+                        _ => {
+                            out.push('$');
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            '!' | '[' => {
+                let is_img = c == '!' && chars.get(i + 1) == Some(&'[');
+                let parsed = if c == '[' || is_img {
+                    let lb = if is_img { i + 1 } else { i };
+                    let mut j = lb + 1;
+                    let mut rb = None;
+                    while j < chars.len() {
+                        if chars[j] == '\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if chars[j] == ']' {
+                            rb = Some(j);
+                            break;
+                        }
+                        if chars[j] == '[' {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    rb.and_then(|e| match chars.get(e + 1) {
+                        Some('(') => {
+                            let mut k = e + 2;
+                            while k < chars.len() && chars[k] != ')' {
+                                k += 1;
+                            }
+                            if k < chars.len() {
+                                Some((lb + 1, e, k + 1))
+                            } else {
+                                None
+                            }
+                        }
+                        Some('[') => {
+                            let mut k = e + 2;
+                            while k < chars.len() && chars[k] != ']' {
+                                k += 1;
+                            }
+                            if k < chars.len() {
+                                Some((lb + 1, e, k + 1))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
+                match parsed {
+                    Some((s, e, next)) => {
+                        let (inner, _) = preview_prefix_scan(&chars[s..e]);
+                        out.push_str(inner.trim_end());
+                        i = next;
+                    }
+                    None => {
+                        out.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            '<' => {
+                if chars[i..].starts_with(&['<', '!', '-', '-']) {
+                    match find_seq(chars, i + 4, &['-', '-', '>']) {
+                        Some(e) => {
+                            i = e + 3;
+                        }
+                        None => {
+                            i = chars.len();
+                        }
+                    }
+                } else {
+                    let mut j = i + 1;
+                    while j < chars.len() && chars[j] != '>' && !chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    let inner: String = chars[i + 1..j].iter().collect();
+                    if j < chars.len()
+                        && chars[j] == '>'
+                        && j > i + 1
+                        && (inner.contains(':') || inner.contains('@'))
+                    {
+                        // Autolink: the oracle keeps the link label (:53-60).
+                        out.push_str(&inner);
+                        i = j + 1;
+                    } else if j < chars.len()
+                        && chars[j] == '>'
+                        && chars
+                            .get(i + 1)
+                            .is_some_and(|n| n.is_alphabetic() || *n == '/' || *n == '!' || *n == '?')
+                    {
+                        i = j + 1;
+                    } else if chars.get(i + 1).is_some_and(|n| {
+                        n.is_alphabetic() || *n == '/' || *n == '!' || *n == '?'
+                    }) {
+                        // Tag with attributes: drop through '>' (:68-70).
+                        let mut k = i + 1;
+                        while k < chars.len() && chars[k] != '>' {
+                            k += 1;
+                        }
+                        i = if k < chars.len() { k + 1 } else { chars.len() };
+                    } else {
+                        out.push('<');
+                        i += 1;
+                    }
+                }
+            }
+            '*' | '_' | '~' => {
+                let n = run_len(chars, i, c);
+                let min_len = if c == '~' { 2 } else { 1 };
+                // `_` intraword is literal in markdown (snake_case).
+                let boundary_ok = c != '_' || i == 0 || !chars[i - 1].is_alphanumeric();
+                let mut handled = false;
+                if n >= min_len && boundary_ok {
+                    let need = if c == '*' { n.min(2) } else { min_len };
+                    if let Some((cs, cn)) = find_closing_run(chars, i + n, c, need) {
+                        let after_ok = c != '_'
+                            || chars
+                                .get(cs + cn)
+                                .is_none_or(|nc| !nc.is_alphanumeric());
+                        if after_ok {
+                            let (inner, _) = preview_prefix_scan(&chars[i + n..cs]);
+                            out.push_str(inner.trim_end());
+                            i = cs + cn;
+                            handled = true;
+                        }
+                    }
+                }
+                if !handled {
+                    for _ in 0..n {
+                        out.push(c);
+                    }
+                    i += n;
+                }
+            }
+            _ if c.is_whitespace() => {
+                if c == '\n' {
+                    bol = true;
+                }
+                push_space(&mut out);
+                i += 1;
+                continue;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+        bol = false;
+    }
+    (out, cut)
+}
+
 /// ─── C5R ─── the collapsed teach-check invitation
 /// (`QuestionDockBar` reveal variant, question-dock.tsx:338-359):
 /// play disc, "Check your understanding", one-line question preview,
 /// "Open" + chevron. Click expands+reveals (oracle finishes dictation
-/// first, DICTREAD gate — question-dock.tsx:274-276). The oracle
-/// preview is a measured one-liner (`question-preview.tsx`); here it
-/// is whitespace-flattened text with ellipsis (deviation candidate).
+/// first, DICTREAD gate — question-dock.tsx:274-276). The preview text
+/// follows `question-preview.tsx`'s prefix law ([`question_preview_text`]);
+/// its one-line fit is measured at render by gpui-pre's native text
+/// truncation (`TextOverflow::Truncate`, priced with real font advances
+/// at the definite available width and re-measured on resize -
+/// gpui-pre-0.3.15 `elements/text.rs` measure + `text_system/
+/// line_wrapper.rs::truncate_line`), with the oracle's "..." affix
+/// (question-preview.tsx:184) instead of gpui's default "…".
 fn render_reveal_invitation(
     q: &QuestionView,
     lh: &LhTheme,
     cx: &Context<LearnHarnessApp>,
 ) -> impl IntoElement {
-    let preview: String = q.question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = question_preview_text(&q.question);
     let hover_bg = lh.hover_surface;
     h_flex()
         .id(ElementId::Name(
@@ -1076,7 +1482,8 @@ fn render_reveal_invitation(
                 .child(
                     div()
                         .overflow_hidden()
-                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_overflow(TextOverflow::Truncate("...".into()))
                         .font_family(lh.prose_font.clone())
                         .text_size(px(TEXT_XS))
                         .text_color(lh.text_muted)
@@ -1567,8 +1974,8 @@ pub fn render_active_question_dock(
 #[cfg(test)]
 mod tests {
     use super::{
-        dictation_text_mode_for, initial_revealed, non_empty_trimmed, reading_thinking_for,
-        requires_reveal_for,
+        dictation_text_mode_for, initial_revealed, non_empty_trimmed, question_preview_text,
+        reading_thinking_for, requires_reveal_for,
     };
     use lh_core::dock_state::reveal_pending;
     use lh_server::{OptionView, QuestionView};
@@ -1708,5 +2115,78 @@ mod tests {
         assert_eq!(reading_thinking_for(true, ""), None);
         assert_eq!(reading_thinking_for(false, "while reading"), None);
         assert_eq!(reading_thinking_for(false, ""), None);
+    }
+
+    // parity: learnharness/components/question-preview.tsx:25-86,136-138,184
+    // — D112. Text law only; the one-line measured fit (and its "..."
+    // affix on overflow) is gpui-pre's native truncation at render.
+    #[test]
+    fn preview_text_fits_unchanged_no_dots() {
+        assert_eq!(question_preview_text("What is 2 + 2?"), "What is 2 + 2?");
+        assert_eq!(question_preview_text(""), "");
+        assert_eq!(question_preview_text("  \n\t "), "");
+        // Long plain text passes through whole; the dots appear only when
+        // the measured render truncates (or the scan cut, below).
+        let long = "word ".repeat(40);
+        let expected = long.trim().to_string();
+        assert_eq!(question_preview_text(&long), expected);
+        assert!(!question_preview_text(&long).ends_with("..."));
+    }
+
+    #[test]
+    fn preview_text_collapses_whitespace_and_strips_markers() {
+        assert_eq!(question_preview_text("a\n\n  b\tc"), "a b c");
+        assert_eq!(
+            question_preview_text("What is **bold** and *ital* and ~~gone~~?"),
+            "What is bold and ital and gone?"
+        );
+        assert_eq!(question_preview_text("snake_case stays"), "snake_case stays");
+        assert_eq!(
+            question_preview_text("see [the docs](https://x.test/p) now"),
+            "see the docs now"
+        );
+        assert_eq!(
+            question_preview_text("pic ![a cat](cat.png) here"),
+            "pic a cat here"
+        );
+        assert_eq!(question_preview_text("a <b>bold</b> <br> b"), "a bold b");
+        assert_eq!(question_preview_text("# Heading\n\nbody"), "Heading body");
+        assert_eq!(question_preview_text("- one\n- two"), "one two");
+    }
+
+    #[test]
+    fn preview_text_inline_code_verbatim_spaces() {
+        // question-preview.tsx:41-42 — inlineCode content is not collapsed.
+        assert_eq!(
+            question_preview_text("run `make  test` now"),
+            "run make  test now"
+        );
+    }
+
+    #[test]
+    fn preview_text_stops_at_code_block_and_block_math() {
+        // Oracle cut marker (:83) appends "..." even when the prefix fits
+        // (:136-138 truncated check, :184 ellipsis span).
+        assert_eq!(
+            question_preview_text("Intro\n```\ncode\n```\nrest"),
+            "Intro..."
+        );
+        assert_eq!(question_preview_text("```\ncode"), "...");
+        assert_eq!(
+            question_preview_text("Intro\n$$\nx^2\n$$\nrest"),
+            "Intro..."
+        );
+        assert_eq!(question_preview_text("Intro\n\\[x\\]\nrest"), "Intro...");
+    }
+
+    #[test]
+    fn preview_text_inline_math_kept_as_source() {
+        // Interim: the oracle renders KaTeX glyphs
+        // (question-preview.tsx:180-182); the text layer keeps the span.
+        assert_eq!(
+            question_preview_text("If \\(p_1 = 0.70\\) holds, pick"),
+            "If \\(p_1 = 0.70\\) holds, pick"
+        );
+        assert_eq!(question_preview_text("cost is $5 today"), "cost is $5 today");
     }
 }

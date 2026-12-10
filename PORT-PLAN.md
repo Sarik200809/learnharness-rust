@@ -517,6 +517,26 @@ reverted at staging (fmt-only, tests identical). Next queue: STT4a,
 graph 3b (anchored card placement + dismissals + deep-links), D112
 measured invitation preview.
 
+**Wave 6 (10 Dec 2026):** STT4a (owns lh-server `local_stt.rs` new + additive
+app/lib wiring; model service only, no sherpa dep, worker is STT4b),
+graph 3b (owns graph_view.rs/home.rs + additive app_view; anchored
+placement + dismissals + session deep-links), D112 (owns question_card.rs;
+measured one-line preview). Disk 7.9G free — jobs=2, no new target dirs,
+no model downloads (fake seams in tests). Agents: STT4A
+`ses_da0773efcffedWPiHWL00u6JRC`, G-UI3B `ses_da0773efaffeuEuZKlPZCPX6o0`,
+D112 `ses_da0773ebdffeCvTGpr63296gOH`.
+Status (10 Dec 2026): all landed. STT4a (model service complete incl.
+409 fence/single-flight/stall watchdog; transcribe 502 byte-identical;
+lh-http faces still echo — STT4c). G-UI3B (anchored placement vs pure
+height estimate D124; empty-click/Esc dismissals; session deep-links
+chat-only D125). D112 narrowed (measured `...` truncation + source law;
+math-glyph preview remains). D126 (lastError char slice). Integration
+note: `cargo test -p lh-app -p lh-server` combined fails ~19 lh-server
+sidecar-spawn tests at BOTH 70a271e and HEAD (pre-existing invocation
+artifact — separate-package gates pass: lh-app 121, lh-server 116+all
+binaries). Next queue: STT4b worker+supervisor, graph camera via stage,
+STT4c http faces (after 4b seam).
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,

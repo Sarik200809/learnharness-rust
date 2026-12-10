@@ -1166,6 +1166,9 @@ impl LearnHarnessApp {
 // click / camera move (`graph-view.tsx:1382,1400-1404`); the phase-3a
 // corner-mounted card closes via its X button, whose callback (built
 // in `home.rs`) lands here through the stage-style WeakEntity seam.
+// GUI3B adds the empty-stage click (`on_stage_click`, same clear),
+// chat-only session deep-links, and the Esc close below — camera
+// move stays vacuous (no graph camera yet).
 impl LearnHarnessApp {
     /// Clear the graph node selection (detail-card close), notifying
     /// only on change.
@@ -1180,6 +1183,30 @@ impl LearnHarnessApp {
 /// true when one was present (the notify signal).
 fn graph_clear_selection(selected: &mut Option<String>) -> bool {
     selected.take().is_some()
+}
+
+/// ─── graph detail (GUI3B) ─── Esc-close predicate for the detail
+/// card: true only when Esc should clear the graph selection. The
+/// oracle card has NO Esc handler (it dismisses on empty-stage click
+/// / camera move, `graph-view.tsx:1382,1400-1404`), so this is a
+/// Rust-only accessibility addition, deliberately last in the root
+/// key chain: dictation cancel (active) and the pan/zoom stage both
+/// claim Esc first, settings keeps its own Esc while open, and the
+/// card only exists on Home — elsewhere Esc is left untouched.
+fn graph_detail_esc_closes(
+    is_escape: bool,
+    dictation_active: bool,
+    stage_open: bool,
+    settings_open: bool,
+    is_home_route: bool,
+    has_graph_selection: bool,
+) -> bool {
+    is_escape
+        && has_graph_selection
+        && is_home_route
+        && !dictation_active
+        && !stage_open
+        && !settings_open
 }
 
 /// Pure `GraphLoaded` transition over the GUI2 fields: Ok projects the
@@ -1378,6 +1405,33 @@ impl Render for LearnHarnessApp {
                     this.close_stage(cx);
                 }
             }))
+            // ─── graph detail (GUI3B) ─── Esc closes the node detail
+            // card only when nothing with a stronger Esc claim took it:
+            // dictation idle (its handler above claims Esc while
+            // active), stage closed (its handler above claims Esc
+            // while open), settings closed (keeps its own Esc), on
+            // Home (the card's only route) with a selection present.
+            // The oracle card has no Esc (`graph-view.tsx:1382,
+            // 1400-1404` dismissals only) — Rust a11y addition, see
+            // `graph_detail_esc_closes`.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                let key = &event.keystroke.key;
+                let is_escape =
+                    key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc");
+                let dictation_active =
+                    this.dictation.phase() != lh_core::dictation::RecorderPhase::Idle;
+                if graph_detail_esc_closes(
+                    is_escape,
+                    dictation_active,
+                    this.stage_open.is_some(),
+                    this.settings_view.is_some(),
+                    matches!(this.route, Route::Home),
+                    this.graph_selected.is_some(),
+                ) {
+                    cx.stop_propagation();
+                    this.clear_graph_selection(cx);
+                }
+            }))
             .child(
                 h_flex()
                     .size_full()
@@ -1395,7 +1449,10 @@ impl Render for LearnHarnessApp {
 // crate — precedent: `graph_view.rs` projection/fit unit tests).
 #[cfg(test)]
 mod graph_ui_tests {
-    use super::{graph_apply_loaded, graph_clear_selection, graph_take_click, GraphScene};
+    use super::{
+        graph_apply_loaded, graph_clear_selection, graph_detail_esc_closes, graph_take_click,
+        GraphScene,
+    };
     use crate::graph_view::project_graph_view;
     use serde_json::Value;
     use std::sync::{Arc, Mutex};
@@ -1506,6 +1563,22 @@ mod graph_ui_tests {
         *slot.lock().unwrap() = Some("n_a".to_string());
         assert!(!graph_take_click(&slot, &None, &mut selected));
         assert_eq!(selected.as_deref(), Some("n_b"));
+    }
+
+    // ─── graph detail (GUI3B) ───
+    #[test]
+    fn graph_detail_esc_closes_only_when_unclaimed() {
+        // (is_escape, dictation, stage, settings, home, selection)
+        // The one closing case: Esc on Home with a card open and no
+        // stronger Esc owner.
+        assert!(graph_detail_esc_closes(true, false, false, false, true, true));
+        // Every stronger claim / absence vetoes it.
+        assert!(!graph_detail_esc_closes(false, false, false, false, true, true));
+        assert!(!graph_detail_esc_closes(true, true, false, false, true, true));
+        assert!(!graph_detail_esc_closes(true, false, true, false, true, true));
+        assert!(!graph_detail_esc_closes(true, false, false, true, true, true));
+        assert!(!graph_detail_esc_closes(true, false, false, false, false, true));
+        assert!(!graph_detail_esc_closes(true, false, false, false, true, false));
     }
 
     // ─── graph detail (GUI3) ───

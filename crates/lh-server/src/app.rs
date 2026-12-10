@@ -318,6 +318,12 @@ pub(crate) struct Inner {
     /// per-session mint. Held directly (not via an `Arc<AppDeepgramMint>`)
     /// to avoid an `Inner → mint → App → Inner` reference cycle.
     pub deepgram_warm: Arc<Mutex<WarmMinter>>,
+    // ─── STT4a (STT4A) ─── Parakeet local-model service: the App-owned
+    /// status/download/remove state machine (`crate::local_stt`), built
+    /// in `App::start` from `config.data_dir` — download progress, the
+    /// recorded error and the removal fence must persist across calls
+    /// (TS `globalThis` singleton, `local-stt/http.ts:13-21`).
+    pub local_stt: Arc<crate::local_stt::LocalSttService>,
     /// Live side-answer registry: (chat_id, thread_id) → run (TS
     /// `__lhSideChatService` runs map, side-chat.ts:64). The mutex is
     /// held across dedupe-check + persist + insert in `ask` (brief
@@ -406,6 +412,10 @@ impl App {
                 graph: graph.clone(),
             }),
         ));
+        // ─── STT4a (STT4A) ─── Parakeet model service over this data dir.
+        let local_stt = Arc::new(crate::local_stt::LocalSttService::new(
+            &config.data_dir,
+        ));
         let app = App {
             inner: Arc::new(Inner {
                 config,
@@ -434,6 +444,7 @@ impl App {
                 demo_verifier: Mutex::new(None),
                 deepgram_grant: Mutex::new(None),
                 deepgram_warm: Arc::new(Mutex::new(WarmMinter::new())),
+                local_stt,
                 side_runs: Mutex::new(HashMap::new()),
                 side_answerer: Mutex::new(Some(production_side_answerer)),
                 side_stopper: Mutex::new(None),

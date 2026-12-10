@@ -44,6 +44,7 @@ pub use stt::{DeepgramGrant, ReqwestDeepgramGrant, SttError};
 mod app;
 mod appearance;
 pub mod jobs;
+pub mod local_stt;
 pub use appearance::{load_appearance, Appearance};
 pub use compaction::{CompactionDeps, CompactionKind, Summarize};
 pub use lh_core::themes::{ThemeColors, ThemeMode};

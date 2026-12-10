@@ -15,8 +15,8 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use crate::app_view::LearnHarnessApp;
 use crate::composer::render_dock_shell_and_stats;
 use crate::graph_view::{
-    render_graph_scene_sized, render_node_detail, GraphCallbacks, DEFAULT_GRAPH_HEIGHT,
-    DEFAULT_GRAPH_WIDTH,
+    detail_card_position, detail_card_size_estimate, fit_graph, render_graph_scene_sized,
+    render_node_detail, GraphCallbacks, DEFAULT_GRAPH_HEIGHT, DEFAULT_GRAPH_WIDTH,
 };
 use crate::sidebar::render_sidebar_reopen_button;
 use crate::stage::bounds_snapshot;
@@ -76,8 +76,21 @@ pub fn render_home_screen(
     // (stage-callback seam, `graph_view::GraphCallbacks`), backed by a
     // WeakEntity update clearing the selection (oracle card dismiss:
     // `graph-view.tsx:1382,1400-1404` — the oracle has no X button;
-    // the corner-mounted 3a card's close is its only dismiss).
+    // the Rust-only X stays as an accessible dismiss alongside the
+    // 3b empty-stage click and Esc).
     let close_weak = cx.entity().downgrade();
+    // ─── graph detail (GUI3B) ─── empty-stage click dismisses the
+    // card (oracle `onStageClick`, `graph-view.tsx:1382`); same
+    // WeakEntity clear as the X button. Session rows deep-link to
+    // their chat (oracle `propositionSessionHref`,
+    // `session-navigation.ts:23-26` — chat-only here, no Rust
+    // message-anchor scroll yet): `select_chat` needs a Window, so
+    // the callback carries `&mut Window`/`&mut App` and lands via
+    // `WeakEntity::update_in(app)` (the stage-callback seam; this
+    // GPUI's `Window` is not a `VisualContext`, so the window comes
+    // from the weak entity's window lookup, not the event's).
+    let stage_weak = cx.entity().downgrade();
+    let session_weak = cx.entity().downgrade();
     let graph_callbacks = GraphCallbacks {
         on_node_click: Arc::new(move |id: String| {
             let mut guard = click_slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -86,15 +99,36 @@ pub fn render_home_screen(
         on_detail_close: Arc::new(move |app| {
             let _ = close_weak.update(app, |this, cx| this.clear_graph_selection(cx));
         }),
+        on_stage_click: Arc::new(move |app| {
+            let _ = stage_weak.update(app, |this, cx| this.clear_graph_selection(cx));
+        }),
+        on_session_open: Arc::new(move |chat_id: String, _window, app| {
+            let _ = session_weak.update_in(app, |this, window, cx| {
+                this.select_chat(chat_id, window, cx);
+            });
+        }),
     };
-    // ─── graph detail (GUI3) ─── the card element for the current
-    // selection (None for a stale/implication id — selection is
-    // revalidated on drain/fetch, so this is belt-and-braces).
-    let detail_el: Option<AnyElement> = app.graph_scene.as_ref().and_then(|scene| {
-        app.graph_selected
-            .as_deref()
-            .and_then(|id| render_node_detail(scene, id, &lh, &graph_callbacks))
-    });
+    // ─── graph detail (GUI3B) ─── anchored placement: the selected
+    // node's screen position from the SAME fit transform the canvas
+    // paints with (`fit_graph` over the scene bounds in the measured
+    // graph box), the estimated card size, and the graph box as the
+    // container — all pure inputs already here. parity:
+    // `observeNodeCardPosition` (`graph-view.tsx:941-964`); the oracle
+    // measures real card height, we estimate it (see
+    // `detail_card_size_estimate`).
+    let detail_placed: Option<(AnyElement, (f32, f32))> =
+        app.graph_scene.as_ref().and_then(|scene| {
+            let id = app.graph_selected.as_deref()?;
+            let detail = scene.node_detail(id)?;
+            let node = scene.node(id)?;
+            let bounds = scene.world_bounds()?;
+            let fit = fit_graph(bounds, graph_w, graph_h);
+            let node_pos = fit.map(node.position);
+            let card_size = detail_card_size_estimate(&detail);
+            let pos = detail_card_position(node_pos, card_size, (graph_w, graph_h));
+            let card = render_node_detail(scene, id, &lh, &graph_callbacks)?;
+            Some((card, pos))
+        });
     let graph_el: AnyElement = match &app.graph_scene {
         // An empty scene renders the component's oracle empty state
         // (`graph-view.tsx:1516-1527`) inside `render_graph_scene_sized`.
@@ -117,6 +151,30 @@ pub fn render_home_screen(
             .border_color(lh.border)
             .bg(lh.background)
             .into_any_element(),
+    };
+    // ─── graph detail (GUI3B) ─── canvas + anchored card in one
+    // relative wrapper exactly the graph box: the wrapper's origin IS
+    // the canvas origin the fit transform maps into, so the placement
+    // coordinates apply verbatim (no padding/centering offsets, and
+    // the error line above cannot shift the anchor). The oracle card
+    // is likewise absolutely positioned inside the canvas container
+    // (`graph-view.tsx:1529,1666-1674`).
+    let graph_stack: AnyElement = {
+        let mut stack = div()
+            .relative()
+            .w(px(graph_w))
+            .h(px(graph_h))
+            .child(graph_el);
+        if let Some((card, (x, y))) = detail_placed {
+            stack = stack.child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .child(card),
+            );
+        }
+        stack.into_any_element()
     };
     // Measuring canvas (stage idiom): absolute inset-0 over the graph
     // region, paints nothing, records bounds into the app's slot and
@@ -285,18 +343,11 @@ pub fn render_home_screen(
                                     ),
                             )
                         })
-                        .child(graph_el),
-                )
-                // ─── graph detail (GUI3) ─── card overlaid at the
-                // graph area's top-left corner (below the reopen
-                // button's band), an absolute sibling inside the
-                // measured relative region — the stage overlay idiom
-                // (`app_view.rs` session-area overlay) shrunk to the
-                // card. Anchored-below-node placement is phase 3b
-                // (oracle `observeNodeCardPosition`, :941-964).
-                .when_some(detail_el, |el, card| {
-                    el.child(div().absolute().left_3().top_12().child(card))
-                }),
+                        // ─── graph detail (GUI3B) ─── canvas + anchored
+                        // card stack (see `graph_stack` above); the 3a
+                        // corner mount is gone.
+                        .child(graph_stack),
+                ),
         )
         // Bottom floating dock (max-w 46rem, pb-5, leading TEACH|PRACTICE switch)
         .child(div().w_full().pb_5().child(render_dock_shell_and_stats(

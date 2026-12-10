@@ -53,13 +53,25 @@
 //!   member lists (hull geometry is a renderer concern,
 //!   `graph_read.rs:12-15`).
 //! - Selection is shown as an accent ring on the canvas plus the node
-//!   detail card ([`render_node_detail`], phase 3a). The oracle anchors
-//!   its card below the clicked node and dismisses it on any camera
-//!   move / empty-stage click (`graph-view.tsx:46-50,1382,1400-1404`);
-//!   with no camera in phase 3a the card mounts at the home graph
-//!   area's corner and closes via its X button (a Rust-only affordance
-//!   — the oracle card has none). Anchored placement, session
-//!   deep-links and Markdown rendering of name/statement are phase 3b.
+//!   detail card ([`render_node_detail`]). Phase 3b anchors the card
+//!   below the clicked node via the pure [`detail_card_position`] law
+//!   (gap 12, margin 8, flip above near the bottom, horizontal clamp —
+//!   `observeNodeCardPosition`, `graph-view.tsx:941-964`), computed
+//!   from the current fit transform (there is no camera yet, so the
+//!   oracle's camera-move dismissal, `:1400-1404`, is vacuously
+//!   satisfied until a pan/zoom wave). Card height comes from the
+//!   pure [`detail_card_size_estimate`] (the oracle measures the real
+//!   card with a `ResizeObserver`, `:960-962`; the estimate can err
+//!   near the flip threshold — a recorded deviation candidate).
+//!   Dismissals: empty-stage click (`:1382`, the background hit layer
+//!   in [`render_graph_scene_sized`]) and a Rust-only X button (kept
+//!   from 3a; the oracle card has none) plus a Rust-only Esc close
+//!   (root key handler in `app_view.rs`, after dictation/stage).
+//!   Session rows navigate to their chat (the oracle's
+//!   `propositionSessionHref` message anchor,
+//!   `src/core/session-navigation.ts:23-26`, has no Rust equivalent —
+//!   there is no message-id scroll-to yet, so navigation is chat-only).
+//!   Markdown rendering of name/statement remains a later wave.
 //! - Error states are the caller's: `graph_view()` returning `Err` never
 //!   reaches this module.
 //!
@@ -133,6 +145,41 @@ pub const DETAIL_CARD_WIDTH_PX: f32 = 320.0;
 pub const DETAIL_SESSIONS_HEADING: &str = "Sessions";
 /// Detail-card empty-sources line. parity: `graph-view.tsx:1708`.
 pub const DETAIL_NO_SESSIONS: &str = "No sessions recorded.";
+/// Placement margin (px) kept from every container edge. parity:
+/// `margin = 8` (`graph-view.tsx:945`), also the `1rem` inset in
+/// `max-w-[calc(100%-1rem)]` terms of the oracle card (`:1674`).
+pub const DETAIL_CARD_MARGIN_PX: f32 = 8.0;
+/// Vertical gap (px) between the anchor node and the card. parity:
+/// `gap = 12` (`graph-view.tsx:946`).
+pub const DETAIL_CARD_GAP_PX: f32 = 12.0;
+/// Card padding (px, each side). parity: `p-4` (`graph-view.tsx:1674`).
+pub const DETAIL_CARD_PADDING_PX: f32 = 16.0;
+/// Name line height (px). parity: `text-sm` at leading 1.375
+/// (`graph-view.tsx:925`; `.lh-prose-size`/leading overrides).
+pub const DETAIL_NAME_LINE_HEIGHT_PX: f32 = 19.25;
+/// Statement line height (px). parity: `text-xs` at leading 1.625
+/// (`graph-view.tsx:931`).
+pub const DETAIL_STATEMENT_LINE_HEIGHT_PX: f32 = 19.5;
+/// Approx chars per wrapped name line at 14px in the card's name
+/// column (Ru: card content 286px, minus the close button 14px + gap
+/// 8px ⇒ ~264px at ~7px/char). Estimate only — see
+/// [`detail_card_height_estimate`].
+pub const DETAIL_NAME_CHARS_PER_LINE: usize = 37;
+/// Approx chars per wrapped statement line at 12px across the card
+/// content column (286px at ~6px/char). Estimate only.
+pub const DETAIL_STATEMENT_CHARS_PER_LINE: usize = 47;
+/// Margin above the sources block (px). parity: `mt-3`
+/// (`graph-view.tsx:1678,1708`).
+pub const DETAIL_SOURCES_MARGIN_PX: f32 = 12.0;
+/// Gap (px) between the sources heading and rows, and between rows.
+/// parity: `gap-1` (`graph-view.tsx:1678`).
+pub const DETAIL_SOURCE_GAP_PX: f32 = 4.0;
+/// Approx height of one sources heading / empty-sources line at
+/// `text-xs` with the default line height. Estimate only.
+pub const DETAIL_SOURCES_LINE_HEIGHT_PX: f32 = 16.0;
+/// Approx height of one source row: `py-1.5` (12px) plus one
+/// `text-sm` line (~20px), single-line truncated. Estimate only.
+pub const DETAIL_SOURCE_ROW_HEIGHT_PX: f32 = 32.0;
 
 // ─── Projection ─────────────────────────────────────────────────────────────
 
@@ -869,6 +916,142 @@ pub fn truncate_label(label: &str, max_chars: usize) -> String {
     }
 }
 
+// ─── Detail-card placement (pure, phase 3b) ─────────────────────────────────
+
+/// Greedy word-wrap line count for `text` at `chars_per_line` chars
+/// (chars, not bytes), counting each explicit `\n` paragraph
+/// separately (an empty paragraph is one blank line). A single word
+/// longer than a line occupies `ceil(len / cap)` lines. Estimate
+/// input only — the real card wraps by shaped text, not chars.
+pub fn wrapped_line_count(text: &str, chars_per_line: usize) -> usize {
+    let cap = chars_per_line.max(1);
+    let mut total = 0usize;
+    for paragraph in text.split('\n') {
+        let mut lines = 1usize;
+        let mut cur = 0usize; // chars on the current line (0 = fresh)
+        for word in paragraph.split_whitespace() {
+            let len = word.chars().count();
+            if cur == 0 {
+                if len > cap {
+                    // Long word spans multiple lines from a fresh line;
+                    // the last partial line keeps the remainder.
+                    let extra = (len - 1) / cap;
+                    lines += extra;
+                    cur = len - extra * cap;
+                } else {
+                    cur = len;
+                }
+                continue;
+            }
+            if cur + 1 + len <= cap {
+                cur += 1 + len;
+            } else {
+                lines += 1;
+                if len > cap {
+                    let extra = (len - 1) / cap;
+                    lines += extra;
+                    cur = len - extra * cap;
+                } else {
+                    cur = len;
+                }
+            }
+        }
+        total += lines;
+    }
+    total.max(1)
+}
+
+/// Estimated wrapped height (px) of the detail card for `detail`,
+/// mirroring [`render_node_detail`]'s layout constants. The oracle
+/// places against the card's *measured* height and re-places on
+/// resize (`observeNodeCardPosition`, `graph-view.tsx:941-964`); GPUI
+/// construction has no measured height, so Home places against this
+/// estimate. Near the flip threshold an estimate error can flip (or
+/// not) against the oracle — a recorded deviation candidate; a
+/// measured two-pass height is the follow-up if it bites.
+pub fn detail_card_height_estimate(detail: &GraphNodeDetail) -> f32 {
+    // p-4 padding (top+bottom) + 1px borders (top+bottom).
+    let mut h = DETAIL_CARD_PADDING_PX * 2.0 + 2.0;
+    h += wrapped_line_count(&detail.name, DETAIL_NAME_CHARS_PER_LINE) as f32
+        * DETAIL_NAME_LINE_HEIGHT_PX;
+    if !detail.statement.is_empty() {
+        h += 4.0; // mt-1 above the statement
+        h += wrapped_line_count(&detail.statement, DETAIL_STATEMENT_CHARS_PER_LINE) as f32
+            * DETAIL_STATEMENT_LINE_HEIGHT_PX;
+    }
+    h += DETAIL_SOURCES_MARGIN_PX; // mt-3
+    if detail.sources.is_empty() {
+        h += DETAIL_SOURCES_LINE_HEIGHT_PX;
+    } else {
+        h += DETAIL_SOURCES_LINE_HEIGHT_PX; // "Sessions" heading
+        let n = detail.sources.len() as f32;
+        h += n * DETAIL_SOURCE_ROW_HEIGHT_PX;
+        h += n * DETAIL_SOURCE_GAP_PX; // heading→row and row→row gaps
+    }
+    h
+}
+
+/// Estimated `(width, height)` of the detail card: fixed oracle width
+/// `w-80` (320px, [`DETAIL_CARD_WIDTH_PX`]) and the estimated height.
+pub fn detail_card_size_estimate(detail: &GraphNodeDetail) -> (f32, f32) {
+    (
+        DETAIL_CARD_WIDTH_PX,
+        detail_card_height_estimate(detail),
+    )
+}
+
+/// Anchored detail-card position (top-left, element-relative px):
+/// centered horizontally on `node_screen_pos`, placed
+/// [`DETAIL_CARD_GAP_PX`] below it, flipped above when the card would
+/// cross `container_h - margin`, and clamped to the margin on both
+/// axes. Exact mirror of the oracle law:
+///
+/// ```text
+/// left = min(max(anchor.x - width/2, 8),
+///            max(container.clientWidth  - width  - 8, 8))
+/// top  = anchor.y + 12
+/// if top + height > container.clientHeight - 8 {
+///     top = max(anchor.y - 12 - height, 8)
+/// }
+/// ```
+///
+/// parity: `observeNodeCardPosition` (`graph-view.tsx:941-964`,
+/// pinned by `tests/render-graph-chrome.test.tsx:159-194`). Inputs are
+/// sanitized like [`fit_graph`] (non-finite/negative sizes read as 0)
+/// so a degenerate caller cannot produce NaN geometry; for sane
+/// inputs the law above is exact, including the strict `>` flip test.
+pub fn detail_card_position(
+    node_screen_pos: (f32, f32),
+    card_size: (f32, f32),
+    container_size: (f32, f32),
+) -> (f32, f32) {
+    let sane = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let (card_w, card_h) = (sane(card_size.0), sane(card_size.1));
+    let (cont_w, cont_h) = (sane(container_size.0), sane(container_size.1));
+    let (ax, ay) = (
+        if node_screen_pos.0.is_finite() {
+            node_screen_pos.0
+        } else {
+            0.0
+        },
+        if node_screen_pos.1.is_finite() {
+            node_screen_pos.1
+        } else {
+            0.0
+        },
+    );
+    let margin = DETAIL_CARD_MARGIN_PX;
+    let gap = DETAIL_CARD_GAP_PX;
+    let left = (ax - card_w / 2.0)
+        .max(margin)
+        .min((cont_w - card_w - margin).max(margin));
+    let mut top = ay + gap;
+    if top + card_h > cont_h - margin {
+        top = (ay - gap - card_h).max(margin);
+    }
+    (left, top)
+}
+
 // ─── Arrow geometry (pure, screen space) ────────────────────────────────────
 
 /// One edge's screen-space geometry: shaft endpoints plus, for headed
@@ -962,6 +1145,20 @@ pub struct GraphCallbacks {
     /// home wiring backs this with a `WeakEntity` update clearing the
     /// selection without a view `Context` at the click site.
     pub on_detail_close: Arc<dyn Fn(&mut App) + Send + Sync>,
+    /// A session source row on the detail card was clicked (phase
+    /// 3b): the chat id to open. parity: the oracle's deep-link
+    /// `Link` (`graph-view.tsx:1696-1702`, href from
+    /// `propositionSessionHref`, `src/core/session-navigation.ts:23-26`
+    /// — whose message anchor has no Rust scroll-to yet, so this
+    /// opens the chat only). The `&mut Window`/`&mut App` pair mirrors
+    /// the stage seam extended with the window `select_chat` needs
+    /// (`app_view.rs` navigation takes both); Home backs this with
+    /// `WeakEntity::update_in`. File rows stay inert (oracle static).
+    pub on_session_open: Arc<dyn Fn(String, &mut Window, &mut App) + Send + Sync>,
+    /// The empty stage (canvas background, no node) was clicked
+    /// (phase 3b): dismiss the detail card. parity:
+    /// `onStageClick: () => setSelected(null)` (`graph-view.tsx:1382`).
+    pub on_stage_click: Arc<dyn Fn(&mut App) + Send + Sync>,
 }
 
 impl GraphCallbacks {
@@ -970,6 +1167,8 @@ impl GraphCallbacks {
         Self {
             on_node_click: Arc::new(|_| {}),
             on_detail_close: Arc::new(|_| {}),
+            on_session_open: Arc::new(|_, _, _| {}),
+            on_stage_click: Arc::new(|_| {}),
         }
     }
 }
@@ -1341,6 +1540,30 @@ pub fn render_graph_scene_sized(
         .bg(theme.background)
         .child(canvas_el);
 
+    // Empty-stage click layer (phase 3b): an absolute div BELOW the
+    // node hit divs but above the canvas. GPUI hit-testing picks the
+    // topmost element under the cursor and bubbles through ancestors
+    // only (siblings never see each other's events — the same
+    // layering the settings/transcript card stop-propagation guards
+    // rely on), so a click missing every disc lands here and a node
+    // click lands on its hit div instead; both then bubble to the
+    // Home ancestor listener, which drains node clicks and finds the
+    // slot empty after a stage click. Node hit divs therefore must
+    // NOT stop propagation on click (that would starve the drain).
+    // parity: `onStageClick` (`graph-view.tsx:1382`).
+    let on_stage_click = callbacks.on_stage_click.clone();
+    container = container.child(
+        div()
+            .id("graph-stage-background")
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .bg(gpui_kit::transparent_black())
+            .on_click(move |_, _, cx| on_stage_click(cx)),
+    );
+
     // Invisible hit divs over proposition nodes (implication nodes are
     // never picked). Element-relative coords come from the same fit
     // transform the canvas paints with.
@@ -1369,7 +1592,7 @@ pub fn render_graph_scene_sized(
     container.into_any_element()
 }
 
-// ─── Node detail card (phase 3a, GUI3) ──────────────────────────────────────
+// ─── Node detail card (phase 3a GUI3; phase 3b GUI3B links) ─────────────────
 
 /// Render the node detail card for `node_id`, or `None` when the id is
 /// unknown or names an implication node ([`GraphScene::node_detail`]).
@@ -1378,25 +1601,29 @@ pub fn render_graph_scene_sized(
 /// `w-80` (320px) rounded-xl bordered card on the card surface with
 /// shadow, `p-4`. Name first (`text-sm` medium, leading 1.375 —
 /// `NodeCardText`, `:920-937`), then the statement (`mt-1`, `text-xs`
-/// muted, leading 1.625) when non-empty — plain wrapped text in phase
-/// 3a (the oracle renders both through Markdown `ToolContentResponse`;
-/// that renderer reuse is phase 3b). Sources follow (`mt-3`):
+/// muted, leading 1.625) when non-empty — plain wrapped text (the
+/// oracle renders both through Markdown `ToolContentResponse`,
+/// `graph-view.tsx:920-937`; that renderer reuse is a later wave).
+/// Sources follow (`mt-3`):
 /// [`DETAIL_SESSIONS_HEADING`] over one row per resolved source —
 /// file sources static with a `FileText` icon (`size-3.5`, muted),
-/// session sources foreground rows (the oracle's deep-link `Link`,
-/// `graph-view.tsx:1696-1702`; navigation is phase 3b, rows are inert
-/// here) — or [`DETAIL_NO_SESSIONS`] when none resolve. Aliases and
-/// neighbours are projected on the model but, as in the oracle, not
-/// rendered.
+/// session sources foreground rows invoking
+/// `callbacks.on_session_open` with the chat id (the oracle's
+/// deep-link `Link`, `graph-view.tsx:1696-1702`; chat-only here —
+/// the oracle's message anchor has no Rust scroll-to yet) — or
+/// [`DETAIL_NO_SESSIONS`] when none resolve. Aliases and neighbours
+/// are projected on the model but, as in the oracle, not rendered.
 ///
-/// Placement is the caller's: the oracle anchors below the clicked
-/// node (flipping above near the bottom, `observeNodeCardPosition`
-/// `:941-964`); phase 3a has no camera/anchor, so Home mounts this
-/// absolute at the graph area's corner. The X close button (top-right
-/// of the name row) is a Rust-only affordance invoking
-/// `callbacks.on_detail_close`; the oracle dismisses via empty-stage
-/// click / camera move instead (`:1382,1400-1404`). Clicks inside the
-/// card stop propagating so they never re-drain a node click.
+/// Placement is the caller's: Home anchors this card below the
+/// clicked node with [`detail_card_position`] (flipping above near
+/// the bottom, `observeNodeCardPosition` `:941-964`) inside a wrapper
+/// sharing the canvas's origin. The X close button (top-right of the
+/// name row) is a Rust-only affordance invoking
+/// `callbacks.on_detail_close` (kept from phase 3a; the oracle card
+/// has no close button and dismisses via empty-stage click / camera
+/// move, `:1382,1400-1404` — empty-stage click is wired in 3b, camera
+/// move is vacuous until a camera exists). Clicks inside the card
+/// stop propagating so they never re-drain a node click.
 pub fn render_node_detail(
     scene: &GraphScene,
     node_id: &str,
@@ -1486,7 +1713,7 @@ pub fn render_node_detail(
                     .text_color(muted)
                     .child(DETAIL_SESSIONS_HEADING),
             );
-        for source in &detail.sources {
+        for (idx, source) in detail.sources.iter().enumerate() {
             let row = match source.kind {
                 GraphSourceKind::File => h_flex()
                     .items_center()
@@ -1507,19 +1734,37 @@ pub fn render_node_detail(
                             .text_color(muted)
                             .child(source.label.clone()),
                     ),
-                GraphSourceKind::Session => h_flex().items_center().gap(px(6.0)).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .rounded(px(6.0)) // rounded-md
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .text_size(px(14.0))
-                        .text_color(fg)
-                        .hover(move |s| s.bg(hover_bg))
-                        .child(source.label.clone()),
-                ),
+                // Session row (phase 3b): clickable deep-link stand-in
+                // (oracle `Link`, `graph-view.tsx:1696-1702`). The card's
+                // mousedown stop-propagation does not block this click
+                // (close-button precedent), and the handler opens the
+                // chat via `on_session_open` — chat-only, as the oracle's
+                // `propositionSessionHref` message anchor
+                // (`session-navigation.ts:23-26`) has no Rust scroll-to.
+                GraphSourceKind::Session => {
+                    let on_session_open = callbacks.on_session_open.clone();
+                    let chat_id = source.id.clone();
+                    h_flex().items_center().gap(px(6.0)).child(
+                        div()
+                            .id(ElementId::Name(
+                                format!("graph-detail-session-{idx}").into(),
+                            ))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .cursor_pointer()
+                            .rounded(px(6.0)) // rounded-md
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .text_size(px(14.0))
+                            .text_color(fg)
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(move |_, window, cx| {
+                                on_session_open(chat_id.clone(), window, cx)
+                            })
+                            .child(source.label.clone()),
+                    )
+                }
             };
             list = list.child(row);
         }
@@ -1537,10 +1782,13 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        arrow_geometry, fit_graph, node_radius_px, project_graph_view, render_node_detail,
-        truncate_label, GraphCallbacks, GraphEdgeKind, GraphSourceKind, ARROWHEAD_LENGTH_PX,
-        ARROWHEAD_WIDTH_PX, DETAIL_NO_SESSIONS, DETAIL_SESSIONS_HEADING, NODE_RADIUS_MAX_PX,
-        NODE_RADIUS_MIN_PX, NODE_RADIUS_WORLD,
+        arrow_geometry, detail_card_height_estimate, detail_card_position,
+        detail_card_size_estimate, fit_graph, node_radius_px, project_graph_view,
+        render_node_detail, truncate_label, wrapped_line_count, GraphCallbacks, GraphEdgeKind,
+        GraphNodeDetail, GraphSourceKind, GraphSourceView, ARROWHEAD_LENGTH_PX,
+        ARROWHEAD_WIDTH_PX, DETAIL_CARD_WIDTH_PX, DETAIL_NAME_LINE_HEIGHT_PX,
+        DETAIL_NO_SESSIONS, DETAIL_SESSIONS_HEADING, NODE_RADIUS_MAX_PX, NODE_RADIUS_MIN_PX,
+        NODE_RADIUS_WORLD,
     };
 
     /// Parse a JSON literal fixture (text, not `json!`, to stay under
@@ -2238,5 +2486,123 @@ mod tests {
         assert!(render_node_detail(&scene, "n_ghost", &theme, &callbacks).is_none());
         assert!(render_node_detail(&scene, "arg_ccc", &theme, &callbacks).is_none());
         assert!(render_node_detail(&scene, "n_aaa", &theme, &callbacks).is_some());
+    }
+
+    // ─── anchored placement (GUI3B) ─────────────────────────────────
+
+    #[test]
+    fn detail_card_position_matches_oracle_cases() {
+        // parity: observeNodeCardPosition (graph-view.tsx:941-964),
+        // pinned by render-graph-chrome.test.tsx:159-194 (card
+        // 320 wide; container 600x560 unless noted).
+        // Flip above near the bottom (:159-161): 500+12+164 > 560-8.
+        assert_eq!(
+            detail_card_position((300.0, 500.0), (320.0, 164.0), (600.0, 560.0)),
+            (140.0, 324.0)
+        );
+        // Taller late content re-flips with the same 12px gap (:164-167).
+        assert_eq!(
+            detail_card_position((300.0, 500.0), (320.0, 308.0), (600.0, 560.0)),
+            (140.0, 180.0)
+        );
+        // Narrower container keeps the horizontal clamp (:168-170).
+        assert_eq!(
+            detail_card_position((300.0, 500.0), (320.0, 308.0), (360.0, 560.0)),
+            (32.0, 180.0)
+        );
+        // Taller container has room below again (:171-173).
+        assert_eq!(
+            detail_card_position((300.0, 500.0), (320.0, 308.0), (600.0, 900.0)),
+            (140.0, 512.0)
+        );
+        // Left-edge clamp + initial below placement (:188-189).
+        assert_eq!(
+            detail_card_position((10.0, 30.0), (320.0, 100.0), (600.0, 560.0)),
+            (8.0, 42.0)
+        );
+        // Right-edge clamp + oversized content top-margin clamp (:192-194).
+        assert_eq!(
+            detail_card_position((590.0, 500.0), (320.0, 700.0), (600.0, 560.0)),
+            (272.0, 8.0)
+        );
+    }
+
+    #[test]
+    fn detail_card_position_flip_boundary_is_strict() {
+        // The flip test is strict `>` (graph-view.tsx:952): a card
+        // whose bottom lands exactly on container_h - margin stays
+        // below; one pixel further flips.
+        // top = 440+12 = 452; 452+100 == 560-8 ⇒ stays.
+        assert_eq!(
+            detail_card_position((300.0, 440.0), (320.0, 100.0), (600.0, 560.0)),
+            (140.0, 452.0)
+        );
+        // 453+100 > 552 ⇒ flips to 441-12-100 = 329.
+        assert_eq!(
+            detail_card_position((300.0, 441.0), (320.0, 100.0), (600.0, 560.0)),
+            (140.0, 329.0)
+        );
+        // Degenerate inputs never produce NaN (fit_graph tolerance).
+        let (x, y) = detail_card_position((f32::NAN, 10.0), (320.0, 100.0), (600.0, 560.0));
+        assert!(x.is_finite() && y.is_finite());
+        assert_eq!(
+            detail_card_position((300.0, 30.0), (320.0, 100.0), (0.0, 0.0)),
+            (8.0, 8.0)
+        );
+    }
+
+    fn bare_detail(name: &str, statement: &str, source_count: usize) -> GraphNodeDetail {
+        GraphNodeDetail {
+            id: "n_x".to_string(),
+            name: name.to_string(),
+            statement: statement.to_string(),
+            aliases: Vec::new(),
+            sources: (0..source_count)
+                .map(|i| GraphSourceView {
+                    id: format!("chat_{i}"),
+                    label: format!("Chat {i}"),
+                    kind: GraphSourceKind::Session,
+                })
+                .collect(),
+            neighbor_ids: Vec::new(),
+            neighbor_labels: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn wrapped_line_count_word_and_paragraph_law() {
+        assert_eq!(wrapped_line_count("Solo", 37), 1);
+        assert_eq!(wrapped_line_count("", 37), 1);
+        // Exact fit stays one line; one space-word over wraps.
+        assert_eq!(wrapped_line_count("aa bb", 5), 1);
+        assert_eq!(wrapped_line_count("aa bb cc", 5), 2);
+        // A word longer than the line spans ceil(len/cap) lines.
+        assert_eq!(wrapped_line_count("abcdefghij", 4), 3);
+        // Explicit paragraphs count separately (blank para = 1).
+        assert_eq!(wrapped_line_count("one\n\ntwo words here", 11), 4);
+        // Multi-byte chars count as chars, never split.
+        assert_eq!(wrapped_line_count("⟹⟹⟹⟹⟹", 2), 3);
+    }
+
+    #[test]
+    fn detail_card_size_estimate_grows_with_content() {
+        // Width is the oracle w-80 card width, always.
+        let sparse = bare_detail("Solo", "", 0);
+        let (w, h) = detail_card_size_estimate(&sparse);
+        assert_eq!(w, DETAIL_CARD_WIDTH_PX);
+        // Sparse: padding 32 + border 2 + one name line + mt-3 + one
+        // empty-sources line.
+        assert!(
+            (h - (34.0 + DETAIL_NAME_LINE_HEIGHT_PX + 12.0 + 16.0)).abs() < 0.01,
+            "sparse height {h}"
+        );
+        // A long statement and more sources only grow the estimate
+        // (the flip decision's input; cf. oracle re-measure at
+        // render-graph-chrome.test.tsx:164-167).
+        let long_statement = "word ".repeat(120);
+        let rich = bare_detail("A much longer proposition name than before", &long_statement, 3);
+        assert!(detail_card_height_estimate(&rich) > h);
+        let one_source = bare_detail("Solo", "", 1);
+        assert!(detail_card_height_estimate(&one_source) > h);
     }
 }
