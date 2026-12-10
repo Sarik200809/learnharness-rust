@@ -1,0 +1,15 @@
+[package]
+name = "lh-ui-mermaid"
+description = "LearnHarness Mermaid rendering core: merman 0.12.0 (exact pin) behind a renderer-agnostic wrapper — source-init/frontmatter stripping, classic-frontmatter synthesis with house theme tokens, DrawList-first routing with interaction nulling, outlined-SVG fallback, incomplete-fence gate, and a bounded LRU cache. No GPUI types."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Exact facade pin + feature set hoisted centrally (root Cargo.toml):
+# 0.12.3 breaks the outlined-svg + draw-list combo (C4 spike gate); no
+# layout-elk (EPL-2.0). Subcrate versions ride the workspace lockfile.
+merman.workspace = true

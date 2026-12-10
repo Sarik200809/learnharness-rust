@@ -26,6 +26,7 @@ lh-agent = { path = "crates/lh-agent" }
 lh-server = { path = "crates/lh-server" }
 lh-media = { path = "crates/lh-media" }
 lh-http = { path = "crates/lh-http" }
+lh-ui-math = { path = "crates/lh-ui-math" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -52,6 +53,10 @@ dagre = "0.1.2"
 ratex-parser = "=0.1.16"
 ratex-layout = "=0.1.16"
 ratex-types = "=0.1.16"
+ratex-render = { version = "=0.1.16", features = ["embed-fonts"] }
+# Exact facade pin: 0.12.3 breaks the outlined-svg + draw-list feature combo
+# (C4 spike gate). Subcrates resolve per lockfile (0.12.2 graph, tests green).
+merman = { version = "=0.12.0", default-features = false, features = ["all-diagrams", "svg", "layout-dagre", "layout-cytoscape", "math", "outlined-svg", "draw-list", "native-fonts", "bundled-fonts"] }
 tower = { version = "0.5", features = ["util"] }
 subtle = "2"
 

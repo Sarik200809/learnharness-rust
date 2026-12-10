@@ -20,6 +20,7 @@ use lh_server::QuestionView;
 
 use crate::app_view::LearnHarnessApp;
 use crate::assets::{GLYPH_CHECK_PATH, GLYPH_X_PATH};
+use crate::math_plugin::math_plugins_for_theme;
 use crate::format::{
     CONFIDENCE_COLORS, CONFIDENCE_STOPS, DEFAULT_CONFIDENCE_INDEX, nearest_confidence_index,
     option_letter, question_card_label,
@@ -456,6 +457,7 @@ pub fn render_answered_question(
     let det_md_id = ElementId::Name(format!("ans-det-{chat_id}-{}", q.tool_call_id).into());
     let exp_md_id = ElementId::Name(format!("ans-exp-{chat_id}-{}", q.tool_call_id).into());
     let comm_md_id = ElementId::Name(format!("ans-comm-{chat_id}-{}", q.tool_call_id).into());
+    let (math_inline, math_block) = math_plugins_for_theme(&lh);
 
     let why_key = format!("{chat_id}/{}", q.tool_call_id);
     let why_open = app.open_why.contains(&why_key);
@@ -517,7 +519,9 @@ pub fn render_answered_question(
                 .child(
                     TextView::markdown(q_md_id, q.question.clone())
                         .selectable(true)
-                        .w_full(),
+                        .w_full()
+                        .plugin(math_inline.clone())
+                        .plugin(math_block.clone()),
                 ),
         )
         // Optional details
@@ -531,7 +535,9 @@ pub fn render_answered_question(
                     .child(
                         TextView::markdown(det_md_id, details.clone())
                             .selectable(true)
-                            .w_full(),
+                            .w_full()
+                            .plugin(math_inline.clone())
+                            .plugin(math_block.clone()),
                     ),
             )
         });
@@ -604,7 +610,27 @@ pub fn render_answered_question(
                                     .text_size(px(15.0))
                                     .line_height(relative(1.4))
                                     .text_color(text_color)
-                                    .child(opt.label.clone()),
+                                    // Math plugins registered; the oracle
+                                    // `calc(100%+0.4em)` label cap is not
+                                    // computable inside render_inline (no
+                                    // container width) — interim is atomic
+                                    // wrap, see math_plugin module docs.
+                                    .child(
+                                        TextView::markdown(
+                                            ElementId::Name(
+                                                format!(
+                                                    "ans-opt-{chat_id}-{}-{}",
+                                                    q.tool_call_id, opt.index
+                                                )
+                                                .into(),
+                                            ),
+                                            opt.label.clone(),
+                                        )
+                                        .selectable(false)
+                                        .w_full()
+                                        .plugin(math_inline.clone())
+                                        .plugin(math_block.clone()),
+                                    ),
                             )
                             .when_some(
                                 (!is_quiz).then_some(opt.description.as_ref()).flatten(),
@@ -742,7 +768,9 @@ pub fn render_answered_question(
                                         format!("**Why:** {explanation}"),
                                     )
                                     .selectable(true)
-                                    .w_full(),
+                                    .w_full()
+                                    .plugin(math_inline.clone())
+                                    .plugin(math_block.clone()),
                                 ),
                         )
                     }),
@@ -767,7 +795,9 @@ pub fn render_answered_question(
                             format!("**The answer:** {committed}"),
                         )
                         .selectable(true)
-                        .w_full(),
+                        .w_full()
+                        .plugin(math_inline.clone())
+                        .plugin(math_block.clone()),
                     ),
             );
         }
@@ -797,6 +827,7 @@ pub fn render_active_question_dock(
 
     let q_md_id = ElementId::Name(format!("active-q-{chat_id}-{}", q.tool_call_id).into());
     let det_md_id = ElementId::Name(format!("active-q-det-{chat_id}-{}", q.tool_call_id).into());
+    let (math_inline, math_block) = math_plugins_for_theme(&lh);
 
     let hover_bg = lh.hover_surface;
     let fg = lh.text;
@@ -865,7 +896,24 @@ pub fn render_active_question_dock(
                                 .text_size(px(15.0))
                                 .line_height(relative(1.4))
                                 .text_color(fg)
-                                .child(opt.label.clone()),
+                                // Math plugins registered; oracle label cap
+                                // interim is atomic wrap (see math_plugin).
+                                .child(
+                                    TextView::markdown(
+                                        ElementId::Name(
+                                            format!(
+                                                "active-opt-{}-{opt_index}",
+                                                q.tool_call_id
+                                            )
+                                            .into(),
+                                        ),
+                                        opt.label.clone(),
+                                    )
+                                    .selectable(false)
+                                    .w_full()
+                                    .plugin(math_inline.clone())
+                                    .plugin(math_block.clone()),
+                                ),
                         )
                         .when_some(
                             is_ask.then_some(opt.description.as_ref()).flatten(),
@@ -1035,7 +1083,9 @@ pub fn render_active_question_dock(
                         .child(
                             TextView::markdown(q_md_id, q.question.clone())
                                 .selectable(true)
-                                .w_full(),
+                                .w_full()
+                                .plugin(math_inline.clone())
+                                .plugin(math_block.clone()),
                         ),
                 )
                 // Details / instructions line
@@ -1050,7 +1100,9 @@ pub fn render_active_question_dock(
                             .child(
                                 TextView::markdown(det_md_id, details.clone())
                                     .selectable(true)
-                                    .w_full(),
+                                    .w_full()
+                                    .plugin(math_inline.clone())
+                                    .plugin(math_block.clone()),
                             ),
                     )
                 })

@@ -9,6 +9,7 @@ mod assets;
 mod composer;
 mod format;
 mod home;
+mod math_plugin;
 mod question_card;
 mod runtime;
 mod settings;

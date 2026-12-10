@@ -11,6 +11,14 @@ path = "src/main.rs"
 [dependencies]
 lh-core.workspace = true
 lh-server.workspace = true
+# GPUI math plugin (route B, spec/spikes/math-gpui.md): em metrics/display
+# list from lh-ui-math, PNG raster from ratex-render, decode via image.
+# ratex-types is named here only to match DisplayItem/Color variants on the
+# re-exported DisplayList.
+lh-ui-math.workspace = true
+ratex-render.workspace = true
+ratex-types.workspace = true
+image.workspace = true
 gpui-kit = "0.12"
 tokio.workspace = true
 anyhow.workspace = true

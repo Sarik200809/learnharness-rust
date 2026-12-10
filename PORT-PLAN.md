@@ -384,6 +384,20 @@ capture trait+cpal+linear resample+batch sink · STT3b (M) streaming wiring
 meter + key handling. Five stale spec 06 spots listed in the assessment —
 corrections ride the STT3a commit. STT3a queued after C2 leaves lh-app.
 
+**C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
+(transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
+inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,
+baseline guard never emits invalid baseline, `\textcolor` preserved;
+deviation D97 for the option-label cap). `cargo check -p lh-app` green
+locally (3m01s cold, jobs=2) and lh-app tests 16/16 — local GPUI builds
+confirmed. New `lh-ui-mermaid` crate (zero `lh-*` deps): D93–D96 duties
+implemented, DrawList-first with interaction nulling, outlined fallback
+behind fail-closed scan, 38 tests pass. Pins hoisted centrally
+(`ratex-render`, `lh-ui-math` path, `merman =0.12.0` facade in workspace
+deps; subcrates ride lockfile at 0.12.2 — decision in root Cargo.toml).
+Unverified: visual run (block scroll under MaxContent measurement,
+baseline appearance 12–24px, wide-formula first-paint raster).
+
 Demo/visual design (09 Dec 2026): V1 lh-media svg+annotation (resvg, headless) →
 V2 lh-browser thin CDP client (system Chrome only per spec 07 Option A; new
 unavailable wording + deviation since no Electron helper exists in Rust;

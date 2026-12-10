@@ -18,6 +18,7 @@ use gpui_kit::{prelude::FluentBuilder as _, *};
 use lh_server::{QuestionView, SessionView, ViewItem};
 
 use crate::app_view::{BackendStatus, LearnHarnessApp};
+use crate::math_plugin::math_plugins_for_theme;
 use crate::question_card::{render_answered_question, render_status_badge, render_thinking_block};
 use crate::sidebar::render_sidebar_reopen_button;
 use crate::theme::{LhTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_BASE, TEXT_SM, TEXT_XL, TEXT_XS};
@@ -457,6 +458,7 @@ pub fn render_transcript(
     // Live streaming partial message or quiet THINKING… placeholder
     if view.running {
         if let Some(partial) = view.streaming.as_ref().filter(|s| !s.is_empty()) {
+            let (math_inline, math_block) = math_plugins_for_theme(&lh);
             content = content.child(
                 div()
                     .w_full()
@@ -470,7 +472,9 @@ pub fn render_transcript(
                             partial.clone(),
                         )
                         .selectable(true)
-                        .w_full(),
+                        .w_full()
+                        .plugin(math_inline)
+                        .plugin(math_block),
                     ),
             );
         } else {
@@ -558,6 +562,7 @@ fn render_assistant_message(
     let md_id = ElementId::Name(format!("asst-{chat_id}-{msg_id}-{idx}").into());
     let fg = lh.text;
     let muted = lh.text_muted;
+    let (math_inline, math_block) = math_plugins_for_theme(&lh);
 
     v_flex()
         .w_full()
@@ -619,7 +624,9 @@ fn render_assistant_message(
                     .child(
                         TextView::markdown(md_id, markdown.to_string())
                             .selectable(true)
-                            .w_full(),
+                            .w_full()
+                            .plugin(math_inline.clone())
+                            .plugin(math_block.clone()),
                     ),
             )
         })
@@ -634,6 +641,7 @@ fn render_problem_card(
 ) -> impl IntoElement {
     let lh = LhTheme::global(cx);
     let md_id = ElementId::Name(format!("problem-{chat_id}-{idx}").into());
+    let (math_inline, math_block) = math_plugins_for_theme(lh);
     v_flex()
         .w_full()
         .my_1()
@@ -660,7 +668,9 @@ fn render_problem_card(
                 .child(
                     TextView::markdown(md_id, statement.to_string())
                         .selectable(true)
-                        .w_full(),
+                        .w_full()
+                        .plugin(math_inline)
+                        .plugin(math_block),
                 ),
         )
 }
@@ -696,6 +706,7 @@ fn render_conclude_card(
 
     let verdict_id = ElementId::Name(format!("conc-verd-{chat_id}-{idx}").into());
     let sol_id = ElementId::Name(format!("conc-sol-{chat_id}-{idx}").into());
+    let (math_inline, math_block) = math_plugins_for_theme(&lh);
 
     v_flex()
         .w_full()
@@ -729,7 +740,9 @@ fn render_conclude_card(
                     .child(
                         TextView::markdown(verdict_id, verdict.to_string())
                             .selectable(true)
-                            .w_full(),
+                            .w_full()
+                            .plugin(math_inline.clone())
+                            .plugin(math_block.clone()),
                     ),
             )
         })
@@ -758,7 +771,9 @@ fn render_conclude_card(
                             .child(
                                 TextView::markdown(sol_id, model_solution.to_string())
                                     .selectable(true)
-                                    .w_full(),
+                                    .w_full()
+                                    .plugin(math_inline.clone())
+                                    .plugin(math_block.clone()),
                             ),
                     ),
             )
