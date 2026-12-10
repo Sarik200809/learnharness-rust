@@ -21,13 +21,17 @@
 // a child request).
 //
 // TS also marks never-invoked usage unadmitted (`markUnadmittedUsage` in
-// subscription-request-cycle.ts, a TS-local WeakSet). There is no such
-// consumer in the sidecar (usage accounting lives in the Rust host, which
-// reads the fabricated message's zero usage and `stopReason: "aborted"`),
-// so the wrapper preserves the observable half: a never-invoked abort
-// yields a zero-usage synthetic message and the transport is never called.
+// subscription-request-cycle.ts, a TS-local WeakSet). S2a unifies the
+// marking into the shared sidecar WeakSet (subscription-usage.mjs): a
+// synthetic failure message fabricated before the transport was ever
+// invoked (`#source` never set) has its usage marked, so the DD-2
+// `lhUsageAdmitted` stamp on that message_end reads false; failures
+// after invocation are never marked here (cycle/stream laws own them).
+// BYOK runs carry no annotation (absent ⇒ admitted, DD-2) — the mark
+// is inert unless a subscription cycle stamps it.
 
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import { markUnadmittedUsage } from "./subscription-usage.mjs";
 
 export const DEFAULT_WORKER_LIMIT = 8;
 
@@ -193,14 +197,18 @@ class AdmittedStream extends AssistantMessageEventStream {
 		}
 	}
 
-	// TS `failure` (:119-132), minus the TS-local unadmitted-usage mark
-	// (see the module header).
+	// TS `failure` (:119-132) incl. the unadmitted-usage mark for a
+	// never-invoked transport (worker-request-admission.ts:130,
+	// `if (!this.invoked)`): `#source` is set only when the real
+	// streamFn was called, so a synthetic message fabricated before
+	// that point marks its fresh zero usage.
 	#failure(aborted, error) {
 		const model = this.#args[0];
 		const base = this.#partial ?? {
 			role: "assistant", api: model.api, provider: model.provider, model: model.id,
 			content: [], timestamp: Date.now(), usage: zeroUsage(),
 		};
+		if (!this.#source && !this.#partial) markUnadmittedUsage(base.usage);
 		return {
 			...base,
 			stopReason: aborted ? "aborted" : "error",

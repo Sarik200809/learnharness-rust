@@ -26,6 +26,8 @@
 #       --open CHAT_ID --size 1440x900 --out-res 1600x1000 \
 #       --wait 14 --out /tmp/shot.png [--binary PATH] [--no-smoke]
 #
+#   --home      launch with no --open (Home surface; needs no --open)
+#   --settings [--settings-tab TAB]   pass through app launch flags
 #   --wait N    seconds after launching the app before grim captures
 #               (first-paint series: run once per wait value, e.g. 2, 5, 14)
 #   --keep-runtime  keep the scratch runtime dir (logs) instead of deleting
@@ -50,6 +52,11 @@ BINARY=""
 REPO_ROOT=""
 SMOKE=1
 KEEP_RUNTIME=0
+HOME_MODE=0
+SETTINGS=0
+SETTINGS_TAB=""
+# wave-9 (additive): --home launches with no --open (Home/graph surface);
+# --settings/--settings-tab pass through to the app's launch flags.
 
 usage() {
   sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
@@ -67,6 +74,9 @@ while [ $# -gt 0 ]; do
     --binary) BINARY="$2"; shift 2 ;;
     --repo-root) REPO_ROOT="$2"; shift 2 ;;
     --no-smoke) SMOKE=0; shift ;;
+    --home) HOME_MODE=1; shift ;;
+    --settings) SETTINGS=1; shift ;;
+    --settings-tab) SETTINGS_TAB="$2"; shift 2 ;;
     --keep-runtime) KEEP_RUNTIME=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown arg: $1" >&2; usage >&2; exit 2 ;;
@@ -74,7 +84,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$DATA_DIR" ] || { echo "--data-dir is required" >&2; exit 2; }
-[ -n "$CHAT_ID" ] || { echo "--open <chat_id> is required" >&2; exit 2; }
+[ "$HOME_MODE" = 1 ] || [ -n "$CHAT_ID" ] || { echo "--open <chat_id> is required (or --home)" >&2; exit 2; }
 [ -n "$OUT" ] || { echo "--out <png> is required" >&2; exit 2; }
 [ -n "$AUTH_FILE" ] || AUTH_FILE="$(dirname "$DATA_DIR")/auth.json"
 
@@ -145,9 +155,13 @@ echo "WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
 
 # --- launch app (cwd MUST be repo root: sidecar discovery is cwd-relative)
 cd "$REPO_ROOT" || { echo "cannot cd to repo root: $REPO_ROOT" >&2; exit 2; }
+APP_ARGS=(--size "$SIZE")
+[ "$HOME_MODE" = 1 ] || APP_ARGS+=(--open "$CHAT_ID")
+[ "$SETTINGS" = 1 ] && APP_ARGS+=(--settings)
+[ -n "$SETTINGS_TAB" ] && APP_ARGS+=(--settings-tab "$SETTINGS_TAB")
 # shellcheck disable=SC2086
 LH_DATA_DIR="$DATA_DIR" LH_AUTH_FILE="$AUTH_FILE" LH_IGNORE_ENV_KEYS=1 \
-  "$BINARY" --open "$CHAT_ID" --size "$SIZE" \
+  "$BINARY" "${APP_ARGS[@]}" \
   > "$RUNTIME/app.log" 2>&1 &
 APP_PID=$!
 echo "app pid $APP_PID (wait ${WAIT}s, out $OUT_ABS)"

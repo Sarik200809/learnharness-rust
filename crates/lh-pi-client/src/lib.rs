@@ -56,6 +56,26 @@ pub trait RunHandler: Send + Sync {
     async fn validate_context(&self, _messages: Vec<Value>) -> Result<(), String> {
         Ok(())
     }
+    /// Durable-effect callback from the sidecar-resident subscription
+    /// cycle (S2a substrate, spike DD-1): the cycle awaits this at
+    /// dispatch, before the gated fetch — TS `commitStaged`
+    /// (chat-handler.ts:684-688, save + noteSteersDurable). `Err`
+    /// refuses dispatch (the cycle throws → noDispatch). Default:
+    /// no-op admit. The real durable save is the S2c consumer; until
+    /// it lands no production subscription run can dispatch (the
+    /// owner/registry flip is S3), so the default cannot silently
+    /// skip a real durable write today.
+    async fn commit_staged(&self, _params: CommitStagedParams) -> Result<(), String> {
+        Ok(())
+    }
+    /// Wake-registry callback from the sidecar cycle's
+    /// `finishNativeCycle` (TS `restoreAutomatic`,
+    /// chat-handler.ts:689): automatic ids go back to the queue,
+    /// installed before the admission promise resolves. Default:
+    /// no-op (S2c consumer).
+    async fn restore_automatic(&self, _params: RestoreAutomaticParams) -> Result<(), String> {
+        Ok(())
+    }
     /// A streamed Pi `AgentEvent` for this run.
     fn on_event(&self, _event: Value) {}
 }
@@ -369,6 +389,18 @@ async fn handle_callback(runs: &Runs, method: &str, params: Value) -> Result<Val
                 error: handler.validate_context(p.messages).await.err(),
             };
             to_val(serde_json::to_value(result))
+        }
+        method::HOOK_COMMIT_STAGED => {
+            let p: CommitStagedParams =
+                serde_json::from_value(params).map_err(|e| e.to_string())?;
+            handler.commit_staged(p).await?;
+            to_val(serde_json::to_value(serde_json::json!({})))
+        }
+        method::HOOK_RESTORE_AUTOMATIC => {
+            let p: RestoreAutomaticParams =
+                serde_json::from_value(params).map_err(|e| e.to_string())?;
+            handler.restore_automatic(p).await?;
+            to_val(serde_json::to_value(serde_json::json!({})))
         }
         other => Err(format!("unknown callback {other}")),
     }

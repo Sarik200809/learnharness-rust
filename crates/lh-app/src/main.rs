@@ -13,6 +13,7 @@ mod graph_view;
 mod home;
 mod math_plugin;
 mod mermaid_plugin;
+mod plan_view;
 mod question_card;
 mod runtime;
 mod settings;

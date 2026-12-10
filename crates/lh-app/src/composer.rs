@@ -8,11 +8,41 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex, input::Textarea, tooltip::Tooltip, v_flex};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
+use std::sync::Arc;
+
+use gpui_kit::component::scroll::ScrollableElement as _;
+
+use lh_core::dock_state::{
+    dock_height_budget, dock_width_px, marginalia_visible, min_content_height,
+    plan_flank_width, reveal_pending, DockHeightMeasurements,
+};
+
 use crate::app_view::{BackendStatus, LearnHarnessApp};
-use crate::format::{format_tokens, format_usd, pretty_model};
+use crate::format::{format_tokens, format_usd, pretty_model, question_card_label};
+use crate::plan_view::{plan_canvas_element, popup_paint, GpuiLabelMeasure};
 use crate::question_card::render_active_question_dock;
-use crate::theme::{LhTheme, RADIUS_SM, RADIUS_XL, TEXT_XS};
+use crate::stage::bounds_snapshot;
+use crate::theme::{LhTheme, RADIUS_SM, RADIUS_XL, TEXT_SM, TEXT_XS};
 use crate::transcript::latest_unanswered_question;
+
+/// ─── dockG11 ─── the dock container width, oracle no-solver branch.
+// parity: learnharness/components/chat.tsx:2704-2708 — `adaptedW` is
+// set only when a solved `questionLayout` exists (width + chrome >
+// 46rem container); otherwise `dockW = min(DOCK_W, blockW)`, where
+// DOCK_W is the 46rem container (`questionCardGeometry`,
+// question-layout.ts:202-205; the DOCK class `max-w-[46rem] px-4`,
+// chat.tsx:143, whose `maxWidth` adaptedW overrides at chat.tsx:2937).
+// Rust has no question-layout solver yet (`question_card` renders
+// stacked only), so `questionLayout` is always absent here and the
+// faithful branch is `min(46rem, blockW)` — two-column (and
+// stacked-unbreakable) adaptive widening is a recorded gap, NOT
+// faked with `dockContainerMax` (which as a proxy made dockW =
+// blockW − 16 under Full width, collapsing the plan flank to −24px
+// and permanently hiding the marginalia). Rem is the GPUI default
+// 16 (oracle `rootRem` default, question-layout.ts:193-196).
+fn dock_g11_width(block_w: f64) -> f64 {
+    dock_width_px(false, true, false, None, block_w, 16.0)
+}
 
 /// Render the centered dock (`max-w 46rem` = 736px) used across Home, New Session, and Session views.
 pub fn render_dock_shell_and_stats(
@@ -35,6 +65,76 @@ pub fn render_dock_shell_and_stats(
     let active_question = session_view
         .and_then(|v| latest_unanswered_question(v).map(|q| (v.chat_id.clone(), q)));
     let has_pending_question = active_question.is_some();
+
+    // ─── dockG11 ─── fold/width/budget inputs (pure law lh-core
+    // `dock_state`; state evaluated in app_view). Reveal-pending
+    // keeps the C5 question-card invitation; the scroll-folded bar
+    // replaces the form only when not reveal-pending.
+    let dock_reveal_pending = active_question.as_ref().is_some_and(|(_, q)| {
+        app.question_draft
+            .as_ref()
+            .filter(|d| d.tool_call_id == q.tool_call_id)
+            .is_some_and(|d| reveal_pending(d.requires_reveal, d.revealed))
+    });
+    let dock_folded_bar = has_pending_question && app.dock_folded && !dock_reveal_pending;
+    let dock_block_slot = bounds_snapshot(&app.dock_block_bounds);
+    let dock_column_slot = bounds_snapshot(&app.dock_column_bounds);
+    let dock_block_w = if dock_block_slot.w > 0.0 {
+        dock_block_slot.w
+    } else if dock_column_slot.w > 0.0 {
+        dock_column_slot.w
+    } else {
+        f64::from(app.transcript_scroll.bounds().size.width)
+    };
+    let dock_max_w = dock_g11_width(dock_block_w);
+    let dock_column_h = {
+        let h = f64::from(app.transcript_scroll.bounds().size.height);
+        if h > 0.0 { h } else { dock_column_slot.h }
+    };
+    // Height budget (dock-height.ts:33-52). Estimates are the GPUI
+    // structure's: outside = stats row + pb-5 (56px); question region
+    // = the question body's own 460px scroll cap (question_card),
+    // chrome = its px-4 pt-3 pb-2 (20px). Pre-measure (column or
+    // block unmeasured) the budget stays off and the body's own cap
+    // stands in for the 55dvh fallback (dock_state::
+    // fallback_question_cap_px); the measured cap cannot reach
+    // inside question_card without editing it (seam, reported).
+    let dock_budget = if has_pending_question
+        && !app.dock_folded
+        && !dock_reveal_pending
+        && dock_column_h > 0.0
+        && dock_block_slot.h > 0.0
+    {
+        Some(dock_height_budget(&DockHeightMeasurements {
+            column_height: dock_column_h,
+            outside_height: 56.0,
+            before_shell_height: 0.0,
+            shell_border_height: 2.0,
+            content_height: (dock_block_slot.h - 56.0).max(0.0),
+            question_height: Some(460.0),
+            question_padding_height: 20.0,
+            question_min_content_height: Some(min_content_height(
+                0.0,
+                f64::from(lh.prose_size),
+            )),
+            question_natural_height: None,
+        }))
+    } else {
+        None
+    };
+    let dock_scroll_whole = dock_budget.is_some_and(|b| b.scroll_whole_content);
+    let dock_viewport_max = dock_budget.map(|b| b.viewport_max_height).unwrap_or(0.0);
+    // Collapsed bar copy (question-dock.tsx:361-380): kind chip +
+    // one-line preview + "Answer". Preview here is whitespace-
+    // collapsed (the parser-prefix law lives in question_card,
+    // read-only here); GPUI truncates to one line at render.
+    let dock_bar_chip = active_question
+        .as_ref()
+        .map(|(_, q)| question_card_label(&q.tool, q.question_type.as_deref()).to_string());
+    let dock_bar_preview = active_question.as_ref().map(|(_, q)| {
+        q.question.split_whitespace().collect::<Vec<_>>().join(" ")
+    });
+    // ─── /dockG11 ───
 
     let backend_ready = matches!(app.backend_status, BackendStatus::Ready);
     let composer_has_text = !app.composer_input.read(cx).value().trim().is_empty();
@@ -82,7 +182,9 @@ pub fn render_dock_shell_and_stats(
 
     v_flex()
         .w_full()
-        .max_w(px(736.0))
+        // ─── dockG11 ─── fixed 46rem container (no-solver branch;
+        // adaptive widening awaits a Rust question-layout solver).
+        .max_w(px(dock_max_w as f32))
         .mx_auto()
         .px_4()
         // Above-dock action pills: "Pick nodes" (practice draft/home) + "Add a provider key"
@@ -188,13 +290,81 @@ pub fn render_dock_shell_and_stats(
                 .overflow_hidden()
                 .shadow(dock_shadow)
                 .child(if let Some((chat_id, q)) = active_question {
-                    if let Some(draft) = app
+                    if dock_folded_bar {
+                        // ─── dockG11 ─── scroll-collapsed bar
+                        // (QuestionDockBar "collapsed",
+                        // question-dock.tsx:361-380): kind chip +
+                        // one-line preview + "Answer ↓" (ChevronDown
+                        // stands in for ArrowDown in this icon set).
+                        // Click = expandAndReveal (intent + scroll).
+                        let bar_hover = lh.hover_surface;
+                        h_flex()
+                            .id("question-dock-bar")
+                            .w_full()
+                            .items_center()
+                            .gap(px(10.0))
+                            .px_4()
+                            .py_2()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(bar_hover.opacity(0.4)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dock_g11_expand_on_click(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(lh.mono_font.clone())
+                                    .text_size(px(TEXT_XS))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(muted)
+                                    .child(dock_bar_chip.clone().unwrap_or_default()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_overflow(TextOverflow::Truncate("...".into()))
+                                    .font_family(lh.prose_font.clone())
+                                    .text_size(px(TEXT_SM))
+                                    .text_color(muted)
+                                    .child(dock_bar_preview.clone().unwrap_or_default()),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(TEXT_XS))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child("Answer")
+                                    .child(Icon::new(LucideIcon::ChevronDown).size(px(14.0))),
+                            )
+                            .into_any_element()
+                    } else if let Some(draft) = app
                         .question_draft
                         .as_ref()
                         .filter(|d| d.tool_call_id == q.tool_call_id)
                     {
-                        render_active_question_dock(&chat_id, q, draft, phase, cx)
-                            .into_any_element()
+                        let dock_el =
+                            render_active_question_dock(&chat_id, q, draft, phase, cx)
+                                .into_any_element();
+                        if dock_scroll_whole {
+                            // ─── dockG11 ─── whole-content scrolls
+                            // (dock-height.ts:141,144): the viewport
+                            // scrolls, stats stay outside it. Instant
+                            // (no height morph).
+                            v_flex()
+                                .w_full()
+                                .max_h(px(dock_viewport_max as f32))
+                                .overflow_y_scrollbar()
+                                .child(dock_el)
+                                .into_any_element()
+                        } else {
+                            dock_el
+                        }
                     } else {
                         div().into_any_element()
                     }
@@ -560,6 +730,80 @@ pub fn render_session_dock_overlay(
     let lh = LhTheme::global(cx).clone();
     let practice = app.session_view.as_ref().map(|v| v.practice).unwrap_or(false);
 
+    // ─── dockG11 ─── plan marginalia inputs: bare live diagram
+    // (plan_view popup paint over plan_nodes/edges) in the dock
+    // band's right flank while a question owns the band
+    // (chat.tsx:3061-3087, plan-window.tsx:46-73). plan_view API
+    // exists in-tree, so the mount is built (contract 5).
+    let dock_has_question = app
+        .session_view
+        .as_ref()
+        .is_some_and(|v| latest_unanswered_question(v).is_some());
+    let dock_has_plan = app
+        .session_view
+        .as_ref()
+        .is_some_and(|v| !v.plan_nodes.is_empty());
+    let dock_block_slot = bounds_snapshot(&app.dock_block_bounds);
+    let dock_column_slot = bounds_snapshot(&app.dock_column_bounds);
+    let dock_block_w = if dock_block_slot.w > 0.0 {
+        dock_block_slot.w
+    } else if dock_column_slot.w > 0.0 {
+        dock_column_slot.w
+    } else {
+        f64::from(app.transcript_scroll.bounds().size.width)
+    };
+    let dock_w = dock_g11_width(dock_block_w);
+    let dock_flank = plan_flank_width(dock_block_w, dock_w);
+    let dock_marginalia_on = marginalia_visible(!app.dock_folded, dock_flank);
+    let dock_marginalia_paint = if dock_has_question && dock_has_plan && dock_block_w > 0.0 {
+        app.session_view.as_ref().map(|view| {
+            Arc::new(popup_paint(
+                view,
+                &GpuiLabelMeasure::new(cx, &lh.prose_font),
+            ))
+        })
+    } else {
+        None
+    };
+    // Measuring canvas (stage idiom): the solid block's bounds feed
+    // the reserve offer + width stamps in app_view (change-only
+    // notify via StageBounds::record).
+    let dock_measure_slot = app.dock_block_bounds.clone();
+    let dock_measure_weak = cx.entity().downgrade();
+    let dock_measure_el = div()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .child(
+            canvas(
+                move |bounds, window, _cx| {
+                    let changed = {
+                        let mut guard =
+                            dock_measure_slot.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.record(
+                            f32::from(bounds.origin.x) as f64,
+                            f32::from(bounds.origin.y) as f64,
+                            f32::from(bounds.size.width) as f64,
+                            f32::from(bounds.size.height) as f64,
+                        )
+                    };
+                    if changed {
+                        let weak = dock_measure_weak.clone();
+                        window.on_next_frame(move |_, cx| {
+                            let _ = weak.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .w_full()
+            .h_full(),
+        )
+        .into_any_element();
+    // ─── /dockG11 ───
+
     v_flex()
         .absolute()
         .left_0()
@@ -574,6 +818,7 @@ pub fn render_session_dock_overlay(
         )))
         .child(
             div()
+                .relative()
                 .w_full()
                 .bg(lh.background)
                 .pb_5()
@@ -583,6 +828,43 @@ pub fn render_session_dock_overlay(
                     true,  // is_session
                     practice,
                     cx,
-                )),
+                ))
+                // ─── dockG11 ─── passive block measure + plan
+                // marginalia flank (left 50% + dockW/2 + 16,
+                // bottom-5 top-0 right-4; faded instantly when
+                // folded or flank < 220, click opens the popup).
+                .child(dock_measure_el)
+                .when_some(dock_marginalia_paint, |el: Div, paint| {
+                    let left = dock_block_w / 2.0 + dock_w / 2.0 + 16.0;
+                    // Both branches end as AnyElement (the click
+                    // branch is Stateful<Div> via .id()).
+                    let flank_el: AnyElement = if dock_marginalia_on {
+                        div()
+                            .id("plan-marginalia")
+                            .absolute()
+                            .top_0()
+                            .bottom(px(20.0))
+                            .left(px(left as f32))
+                            .right(px(16.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.plan_popup_open = true;
+                                cx.notify();
+                            }))
+                            .child(plan_canvas_element(paint, lh.clone()))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom(px(20.0))
+                            .left(px(left as f32))
+                            .right(px(16.0))
+                            .opacity(0.0)
+                            .child(plan_canvas_element(paint, lh.clone()))
+                            .into_any_element()
+                    };
+                    el.child(flank_el)
+                }),
         )
 }

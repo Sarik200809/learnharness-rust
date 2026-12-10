@@ -1886,6 +1886,164 @@ pub fn check_plugin_schema(schema: &Value, value: &Value) -> bool {
     validate_against_schema(schema, value).is_ok()
 }
 
+// ─── plugin-question compatibility reconcile (REC) ──────────────────────────
+// parity: learnharness/src/server/plugin-questions.ts:166-187,217-225
+// (`cancellation`, `unreadablePending`, `pluginQuestionCompatibilityAppends`)
+// — the pure classification half of `reconcilePluginQuestionCompatibility`
+// (:228-241; store execution + emission live in lh-server `turn.rs`). TS
+// returns the appended `LhMessage`s (id/timestamp minted by `nativeResult`,
+// :35-41); here the plan is the cancellation's identity triple and
+// lh-server stamps the bytes with its existing `plugin_cancellation_result`.
+
+/// The resolver-status half of TS `QuestionTypeResolution`
+/// (`src/server/plugin-questions.ts:16-18`): compatibility reconcile
+/// reads only the status, never the definition or its signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginQuestionTypeStatus {
+    Available,
+    Incompatible,
+    Unavailable,
+}
+
+/// One compatibility cancellation to append. TS:
+/// `PluginQuestionCancellation` (`src/core/plugin-questions.ts:128-134`)
+/// as produced by `cancellation()` with reason `incompatible` or
+/// `unreadable-protocol` (`src/server/plugin-questions.ts:166-172,221,224`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginQuestionCompatibilityAppend {
+    pub occurrence: PluginQuestionOccurrence,
+    pub question_id: Option<String>,
+    /// `"incompatible"` | `"unreadable-protocol"` (the TS reason strings).
+    pub reason: &'static str,
+}
+
+/// The raw saved annotation at one call occurrence, verified against
+/// the actual toolCall block (message id, content index, call id,
+/// tool name) — the lookup `readMessageAnnotation` binds
+/// (`src/core/plugin-questions.ts:465-475`).
+fn raw_annotation_at<'a>(
+    messages: &'a [Value],
+    occurrence: &PluginQuestionOccurrence,
+) -> Option<&'a Value> {
+    messages.iter().find_map(|m| {
+        if m.get("role").and_then(Value::as_str) != Some("assistant")
+            || m.get("id").and_then(Value::as_str) != Some(occurrence.message_id.as_str())
+        {
+            return None;
+        }
+        let call = m
+            .get("content")?
+            .as_array()?
+            .get(occurrence.content_index)?;
+        if call.get("type").and_then(Value::as_str) != Some("toolCall")
+            || call.get("id").and_then(Value::as_str) != Some(occurrence.tool_call_id.as_str())
+            || call.get("name").and_then(Value::as_str) != Some(occurrence.tool_name.as_str())
+        {
+            return None;
+        }
+        m.pointer(&format!("/lhQuestions/{}", occurrence.content_index))
+    })
+}
+
+/// TS `unreadablePending` (`src/server/plugin-questions.ts:175-187`):
+/// the first unreadable call, its recovered questionId, and whether a
+/// quiet (host-initiated) cancellation is eligible. Eligibility needs
+/// the embedded binding — the annotation's own `occurrence` naming
+/// the actual call (`plugin-questions.ts:437-439`) — never metadata
+/// alone; a malformed `lhQuestions` map binds nothing. The Rust
+/// annotation read does not carry the binding arm, so it is
+/// recomputed from the raw saved annotation here.
+fn unreadable_pending(
+    messages: &[Value],
+) -> Option<(PluginQuestionOccurrence, Option<String>, bool)> {
+    let calls = crate::messages::plugin_question_calls_of(messages);
+    let call = calls
+        .iter()
+        .find(|c| c.status == crate::messages::PluginQuestionCallStatus::Unreadable)?;
+    let identity_question_id = match &call.annotation {
+        PluginQuestionAnnotationRead::Unreadable { identity } => {
+            identity.as_ref().map(|i| i.question_id.clone())
+        }
+        _ => None,
+    };
+    let Some(raw) = raw_annotation_at(messages, &call.occurrence) else {
+        return Some((call.occurrence.clone(), identity_question_id, false));
+    };
+    let embedded = raw.get("occurrence").and_then(occurrence_of);
+    let binding = embedded
+        .as_ref()
+        .filter(|e| same_occurrence(e, &call.occurrence));
+    let binding_question_id = if binding.is_some() && text_value(raw.get("questionId")) {
+        raw.get("questionId").and_then(Value::as_str).map(str::to_string)
+    } else {
+        None
+    };
+    // TS: `binding?.questionId ?? identity?.questionId` (:179).
+    let question_id = binding_question_id.or(identity_question_id);
+    Some((call.occurrence.clone(), question_id, binding.is_some()))
+}
+
+/// The reconcile entry gate (`src/server/plugin-questions.ts:231`):
+/// true when a pending (answerable) question or any unreadable call
+/// is present — including a malformed map that can never authorize a
+/// quiet append. No pending/unreadable ⇒ reconcile writes nothing.
+pub fn plugin_question_compatibility_pending(messages: &[Value]) -> bool {
+    let calls = crate::messages::plugin_question_calls_of(messages);
+    calls.iter().any(|c| {
+        matches!(
+            c.status,
+            crate::messages::PluginQuestionCallStatus::Answerable
+                | crate::messages::PluginQuestionCallStatus::Unreadable
+        )
+    })
+}
+
+/// TS `pluginQuestionCompatibilityAppends`
+/// (`src/server/plugin-questions.ts:217-225`): at most one
+/// cancellation. A pending question appends only when the live
+/// resolver declares its saved contract `incompatible` (available and
+/// unavailable both keep it pending); with no pending question, the
+/// first unreadable call appends its quiet `unreadable-protocol`
+/// cancellation iff the embedded binding makes it eligible. Once the
+/// append is saved, the call resolves (`pluginQuestionResultMatches`)
+/// and a second pass plans nothing — reconcile is idempotent.
+pub fn plugin_question_compatibility_appends(
+    messages: &[Value],
+    resolve: impl Fn(&str, &str, u64) -> PluginQuestionTypeStatus,
+) -> Vec<PluginQuestionCompatibilityAppend> {
+    let calls = crate::messages::plugin_question_calls_of(messages);
+    if let Some(pending) = calls
+        .iter()
+        .find(|c| c.status == crate::messages::PluginQuestionCallStatus::Answerable)
+    {
+        let Some(snapshot) = &pending.snapshot else {
+            return Vec::new();
+        };
+        return if resolve(
+            &snapshot.plugin_id,
+            &snapshot.type_id,
+            snapshot.contract_version,
+        ) == PluginQuestionTypeStatus::Incompatible
+        {
+            vec![PluginQuestionCompatibilityAppend {
+                occurrence: pending.occurrence.clone(),
+                question_id: Some(snapshot.question_id.clone()),
+                reason: "incompatible",
+            }]
+        } else {
+            Vec::new()
+        };
+    }
+    match unreadable_pending(messages) {
+        Some((occurrence, question_id, true)) => vec![PluginQuestionCompatibilityAppend {
+            occurrence,
+            question_id,
+            reason: "unreadable-protocol",
+        }],
+        _ => Vec::new(),
+    }
+}
+
 /// Compact answer text is the sole text authority; labels identify
 /// image channels. TS: `nativeAnswerContent` in
 /// `src/core/native-messages.ts:217-224`.
@@ -1908,4 +2066,190 @@ pub fn native_answer_content(
         }
     }
     content
+}
+
+#[cfg(test)]
+mod reconcile_tests {
+    use super::*;
+    use crate::messages::plugin_question_calls_of;
+
+    // parity: learnharness/tests/plugin-question-native.test.ts:159-192
+    // — spec 03 §3.3 / plugin-questions.ts:217-225. Fixtures mirror the
+    // canonical posed snapshot from that test (nativePose).
+
+    fn occurrence_json() -> Value {
+        json!({
+            "messageId": "pose", "contentIndex": 0,
+            "toolCallId": "call~2", "toolName": "plugin_code"
+        })
+    }
+
+    fn snapshot_json() -> Value {
+        json!({
+            "protocolVersion": 1, "pluginId": "fixture", "typeId": "code",
+            "label": "Code answer", "variant": "probe", "questionId": "q-1",
+            "occurrence": occurrence_json(), "contractVersion": 1,
+            "input": {"question": "Write a value.\n", "payload": {"privateReference": "SECRET"}},
+            "questionSchema": {"type": "object"},
+            "answerSchema": {"anyOf": [{"type": "string"}]},
+            "showThinking": true, "requiresAnswerRefinement": false
+        })
+    }
+
+    fn canonical() -> Vec<Value> {
+        vec![
+            json!({"id": "u1", "role": "user", "content": [{"type": "text", "text": "Start"}], "timestamp": 1}),
+            json!({
+                "id": "pose", "role": "assistant", "stopReason": "toolUse", "timestamp": 2,
+                "content": [{"type": "toolCall", "id": "call~2", "name": "plugin_code", "arguments": {"question": "Write a value.\n", "payload": {"privateReference": "SECRET"}}}],
+                "lhQuestions": {"0": snapshot_json()}
+            }),
+        ]
+    }
+
+    /// The saved cancellation `plugin_cancellation_result` (lh-server)
+    /// would mint for a plan entry, reduced to the fields the result
+    /// match reads.
+    fn cancellation_message(plan: &PluginQuestionCompatibilityAppend) -> Value {
+        let mut details = serde_json::Map::new();
+        details.insert("kind".into(), json!("plugin-question-cancelled"));
+        if let Some(q) = &plan.question_id {
+            details.insert("questionId".into(), json!(q));
+        }
+        details.insert(
+            "occurrence".into(),
+            json!({
+                "messageId": plan.occurrence.message_id,
+                "contentIndex": plan.occurrence.content_index,
+                "toolCallId": plan.occurrence.tool_call_id,
+                "toolName": plan.occurrence.tool_name,
+            }),
+        );
+        details.insert("reason".into(), json!(plan.reason));
+        json!({
+            "id": "cancel-1", "role": "toolResult",
+            "toolCallId": plan.occurrence.tool_call_id,
+            "toolName": plan.occurrence.tool_name,
+            "content": [{"type": "text", "text": "cancelled"}],
+            "details": Value::Object(details),
+            "lhQuestionOccurrence": json!({
+                "messageId": plan.occurrence.message_id,
+                "contentIndex": plan.occurrence.content_index,
+                "toolCallId": plan.occurrence.tool_call_id,
+                "toolName": plan.occurrence.tool_name,
+            }),
+            "isError": false, "timestamp": 3
+        })
+    }
+
+    // parity: plugin-question-native.test.ts:164-168 — unavailable and
+    // available keep the pending question; explicit incompatibility
+    // plans the honest silent cancellation.
+    #[test]
+    fn incompatible_plans_cancellation_and_second_pass_is_noop() {
+        let messages = canonical();
+        assert!(plugin_question_compatibility_pending(&messages));
+        for status in [
+            PluginQuestionTypeStatus::Unavailable,
+            PluginQuestionTypeStatus::Available,
+        ] {
+            assert!(
+                plugin_question_compatibility_appends(&messages, |_, _, _| status).is_empty(),
+                "{status:?} keeps the question pending"
+            );
+        }
+        let seen = std::cell::RefCell::new(Vec::new());
+        let plan = plugin_question_compatibility_appends(&messages, |p, t, v| {
+            seen.borrow_mut().push((p.to_string(), t.to_string(), v));
+            PluginQuestionTypeStatus::Incompatible
+        });
+        assert_eq!(
+            seen.into_inner(),
+            vec![("fixture".to_string(), "code".to_string(), 1)]
+        );
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].reason, "incompatible");
+        assert_eq!(plan[0].question_id.as_deref(), Some("q-1"));
+        assert_eq!(plan[0].occurrence.tool_call_id, "call~2");
+        assert_eq!(plan[0].occurrence.message_id, "pose");
+        assert_eq!(plan[0].occurrence.content_index, 0);
+        assert_eq!(plan[0].occurrence.tool_name, "plugin_code");
+
+        // Idempotence: once the cancellation is saved, the call
+        // resolves and the next reconcile plans (and writes) nothing.
+        let mut settled = messages.clone();
+        settled.push(cancellation_message(&plan[0]));
+        assert!(plugin_question_calls_of(&settled).is_empty());
+        assert!(!plugin_question_compatibility_pending(&settled));
+        assert!(plugin_question_compatibility_appends(&settled, |_, _, _| {
+            PluginQuestionTypeStatus::Incompatible
+        })
+        .is_empty());
+    }
+
+    // parity: plugin-question-native.test.ts:174-188 — quiet
+    // cancellation requires the embedded binding; forged/malformed
+    // metadata authorizes nothing.
+    #[test]
+    fn unreadable_quiet_cancellation_requires_binding() {
+        let canonical = canonical();
+
+        // Malformed map (`lhQuestions: null`): unreadable, but the
+        // gate still opens and no quiet target is authorized.
+        let mut malformed = canonical.clone();
+        malformed[1]
+            .as_object_mut()
+            .unwrap()
+            .insert("lhQuestions".into(), Value::Null);
+        assert!(plugin_question_compatibility_pending(&malformed));
+        assert!(plugin_question_compatibility_appends(&malformed, |_, _, _| {
+            PluginQuestionTypeStatus::Unavailable
+        })
+        .is_empty());
+
+        // Unknown protocol with the embedded occurrence binding but
+        // no questionId: quiet append, no questionId carried.
+        let mut unknown_ann = snapshot_json();
+        unknown_ann
+            .as_object_mut()
+            .unwrap()
+            .insert("protocolVersion".into(), json!(99));
+        unknown_ann.as_object_mut().unwrap().remove("questionId");
+        let mut unknown = canonical.clone();
+        unknown[1]["lhQuestions"] = json!({"0": unknown_ann});
+        assert!(plugin_question_compatibility_pending(&unknown));
+        let plan = plugin_question_compatibility_appends(&unknown, |_, _, _| {
+            PluginQuestionTypeStatus::Unavailable
+        });
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].reason, "unreadable-protocol");
+        assert_eq!(plan[0].question_id, None);
+        assert_eq!(plan[0].occurrence.tool_call_id, "call~2");
+
+        // Idempotence holds for the quiet append too.
+        let mut settled = unknown.clone();
+        settled.push(cancellation_message(&plan[0]));
+        assert!(plugin_question_calls_of(&settled).is_empty());
+        assert!(!plugin_question_compatibility_pending(&settled));
+        assert!(plugin_question_compatibility_appends(&settled, |_, _, _| {
+            PluginQuestionTypeStatus::Unavailable
+        })
+        .is_empty());
+    }
+
+    // parity: plugin-questions.ts:231 — a chat with no plugin
+    // questions never enters reconcile's write path.
+    #[test]
+    fn no_plugin_questions_is_noop() {
+        let messages = vec![
+            json!({"id": "u1", "role": "user", "content": [{"type": "text", "text": "hi"}], "timestamp": 1}),
+            json!({"id": "a1", "role": "assistant", "content": [{"type": "text", "text": "hello"}], "timestamp": 2}),
+        ];
+        assert!(!plugin_question_compatibility_pending(&messages));
+        assert!(plugin_question_compatibility_appends(&messages, |_, _, _| {
+            PluginQuestionTypeStatus::Incompatible
+        })
+        .is_empty());
+        assert!(!plugin_question_compatibility_pending(&[]));
+    }
 }

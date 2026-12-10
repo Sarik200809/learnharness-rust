@@ -12,6 +12,18 @@
 // One deliberate exception: src/heal.mjs — Pi's prepareArguments seam is
 // synchronous, so the argument heal cannot await a host round-trip there
 // (see heal.mjs for the evidence).
+// Second exception family (S2a, delegated default DD-1 in
+// spec/spikes/subscription-cycle.md §5 — recorded as a pending
+// deviation expanding D10, owner ratification OD-1 outstanding): the
+// subscription dispatch substrate is sidecar-resident —
+// subscription-cycle.mjs / chatgpt-bridge.mjs / chatgpt-stream.mjs /
+// chatgpt-owner.mjs — because its load-bearing invariants (event
+// hold/release ordering, commit-before-fetch, foreground resume,
+// denial tables) are process-local in TS and cannot be re-derived
+// across this JSON seam without invention (spike §1.5 Option A).
+// Durable/wake effects stay Rust-side behind the hook.commitStaged /
+// hook.restoreAutomatic callbacks; no LearnHarness teaching logic,
+// prompts, or persistence lives in the sidecar.
 
 import { createInterface } from "node:readline";
 import { Agent } from "@earendil-works/pi-agent-core";
@@ -28,6 +40,12 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { healEncodedArguments } from "./heal.mjs";
 import { WorkerAdmissionPool, wrapStreamFn } from "./admission.mjs";
+import { ChatGPTBridge } from "./chatgpt-bridge.mjs";
+import { createFileChatGPTttOwner, chatGPTCredentialsPath } from "./chatgpt-owner.mjs";
+import { chatGPTStream } from "./chatgpt-stream.mjs";
+import { SubscriptionRequestCycle } from "./subscription-cycle.mjs";
+import { nativeInputCause } from "./native-cause.mjs";
+import { stampMessageEnd, stripUsageAnnotation, usageWasAdmitted } from "./subscription-usage.mjs";
 
 const PROTOCOL_VERSION = 1;
 
@@ -143,6 +161,59 @@ function ensureCustomProvider(spec) {
 	customFingerprint = fingerprint;
 }
 
+// ─── ChatGPT subscription bridge (S2a, DD-1/DD-3) ─────────────────────────
+// One process-wide bridge over the read-only file owner (chatgpt-owner.mjs):
+// the credential path resolves from the sidecar env per call, so a host
+// `env.set` re-points it without a restart. The catalog refresh at run
+// start is the sidecar analogue of TS `refreshConnectionCatalog`
+// (chat-handler.ts:322) — without it the bridge catalog is empty and
+// engine resolution throws the same catalog error as before S2a.
+const chatGPTBridge = new ChatGPTBridge({
+	owner: createFileChatGPTttOwner({ file: () => chatGPTCredentialsPath(process.env) }),
+	supportedModels: () => piModels().getModels("openai").filter((m) => m.api === "openai-responses"),
+});
+
+/** parity: chat-handler.ts:618,680 — staged automatic input is the
+ * steers appends (automatic-caused prompt messages against the prior
+ * history); it becomes durable only at beforeDispatch commitStaged. */
+function deriveStagedMessages(history, prompt) {
+	const staged = [];
+	const preceding = [...history];
+	for (const m of prompt) {
+		if (nativeInputCause(m, preceding) === "automatic") staged.push(m);
+		preceding.push(m);
+	}
+	return staged;
+}
+
+/** Create the per-run cycle (spike §1.2; chat-handler.ts:678-690).
+ * `purpose` is seeded from the wire `background` flag (S1) — the
+ * inherited classification at construction (lh-core
+ * ForegroundOwedAccounting mirror). Durable/wake effects ride host
+ * callbacks; the Rust consumers land in S2c (trait defaults in
+ * lh-pi-client are no-ops until then). */
+function createRunCycle(p, purpose) {
+	const initialMessages = [...(p.messages ?? []), ...(p.prompt ?? [])];
+	const staged = deriveStagedMessages(p.messages ?? [], p.prompt ?? []);
+	return new SubscriptionRequestCycle({
+		initialMessages,
+		staged: staged.length ? staged : undefined,
+		foregroundOwed: !purpose.background, // chat-handler.ts:681
+		purpose,
+		scopeCurrent: (scope) => chatGPTBridge.scopeCurrent(scope),
+		commitStaged: async () => {
+			await callHost("hook.commitStaged", { runId: p.runId, messages: initialMessages });
+		},
+		restoreAutomatic: async (automaticIds, retainedIds) => {
+			await callHost("hook.restoreAutomatic", {
+				runId: p.runId,
+				automaticIds: [...automaticIds],
+				retainedIds: [...retainedIds],
+			});
+		},
+	});
+}
+
 /** A scripted fake provider for tests. Steps are plain JSON content blocks. */
 function fauxEngine(spec) {
 	const faux = createFauxCore({ tokenSize: { min: 64, max: 64 } });
@@ -183,7 +254,7 @@ function resolveEngine(spec) {
 // (workerConcurrency set, or bypassWorkerAdmission explicitly false) are
 // wrapped; bypass/absent runs keep the bare engine streamFn unchanged.
 const workerPool = new WorkerAdmissionPool();
-const runs = new Map(); // runId -> { agent, controller }
+const runs = new Map(); // runId -> { agent, controller, cycle? }
 
 /** message_update carries the full partial message; drop the duplicate delta event. */
 function slimEvent(event) {
@@ -203,7 +274,37 @@ async function agentRun(p) {
 	if (p.model?.customProvider !== undefined) ensureCustomProvider(p.model.customProvider);
 	else if (p.customProvider !== undefined) ensureCustomProvider(p.customProvider);
 	const runAbort = new AbortController();
-	const engine = resolveEngine(p.model);
+	// Request purpose (S1 wire `background`; teacher-agent.ts:407-422
+	// shared object). Seeded here, flipped live by prepareRequest, and
+	// read per-request by the ChatGPT stream's purpose getter. Unused
+	// (inert) for every non-subscription run — BYOK behavior unchanged.
+	const purpose = { background: !!p.background };
+	const teacherSeenInputs = new Set(); // TS teacher-agent seenInputs (:408-418)
+	let cycle = null;
+	let engine;
+	if (p.model.provider === "chatgpt") {
+		// TS piEngineForSpec chatgpt leg (models.ts:221,273): bridge
+		// catalog model + chatGPTStream. Refresh first (the sidecar
+		// analogue of the handler's pre-turn catalog refresh); a miss
+		// throws the identical catalog error BYOK resolution throws.
+		await chatGPTBridge.refreshModels();
+		const model = chatGPTBridge.model(p.model.id);
+		if (!model) throw new Error(`chatgpt catalog has no model ${p.model.id}`);
+		const supported = getSupportedThinkingLevels(model);
+		const level = p.model.thinkingLevel
+			? clampThinkingLevel(model, p.model.thinkingLevel)
+			: (["medium", "low", "high", "minimal", "xhigh", "max"].find((l) => supported.includes(l)) ?? supported[0] ?? "off");
+		cycle = createRunCycle(p, purpose);
+		const stream = chatGPTStream(() => purpose.background, cycle, { bridge: chatGPTBridge });
+		engine = {
+			model,
+			level,
+			streamFn: (requestModel, context, options) =>
+				stream(requestModel, context, { ...options, reasoning: level === "off" ? undefined : level }),
+		};
+	} else {
+		engine = resolveEngine(p.model);
+	}
 	const admitted =
 		!p.bypassWorkerAdmission &&
 		(p.workerConcurrency != null || p.bypassWorkerAdmission === false);
@@ -276,31 +377,104 @@ async function agentRun(p) {
 		// first, after prepared/queued messages joined. A host {error}
 		// throws here; Pi's runWithLifecycle synthesizes the zero-usage
 		// error assistant (handleRunFailure) — verified empirically.
-		prepareRequest: p.hooks?.validateContext
+		// Subscription runs compose the TS order (:407-428): teacher
+		// purpose flip over unseen inputs, cycle.prepare, then the host
+		// validation (whose refusal marks the cycle locally rejected).
+		prepareRequest: cycle || p.hooks?.validateContext
 			? async (request) => {
-					const r = await callHost("hook.validateContext", {
-						runId: p.runId,
-						messages: request.context.messages,
-					});
-					if (r?.error) throw new Error(r.error);
+					if (cycle) {
+						let learner = false;
+						let automatic = false;
+						const messages = request.context.messages;
+						for (let i = 0; i < messages.length; i++) {
+							const message = messages[i];
+							const id = message?.id;
+							const cause = nativeInputCause(message, messages.slice(0, i));
+							if (cause === "neutral") continue;
+							if (id && teacherSeenInputs.has(id)) continue;
+							if (id) teacherSeenInputs.add(id);
+							if (cause === "learner" && id) learner = true;
+							else automatic = true; // missing/unrecognized identity never grants foreground
+						}
+						if (automatic) purpose.background = true;
+						else if (learner) purpose.background = false;
+						cycle.prepare(request);
+					}
+					if (p.hooks?.validateContext) {
+						const r = await callHost("hook.validateContext", {
+							runId: p.runId,
+							messages: request.context.messages,
+						});
+						if (r?.error) {
+							cycle?.rejectLocalRequest();
+							throw new Error(r.error);
+						}
+					}
 					return undefined;
 				}
 			: undefined,
 	});
-	runs.set(p.runId, { agent, controller: runAbort });
+	runs.set(p.runId, { agent, controller: runAbort, cycle });
 
-	agent.subscribe((event) => {
-		notify("agent.event", { runId: p.runId, event: slimEvent(event) });
-	});
+	// Event release path (TS ui-stream `handle`, :273-276): with a
+	// cycle, events the cycle holds never reach the host until commit
+	// releases them in order; agent_end is always held and synthesized
+	// once at settle below (ui-stream.ts:289). The DD-2 stamp is
+	// applied here, on the outgoing copy only — collector law
+	// teacher-agent.ts:437 (usageWasAdmitted && cycle.acceptsUsage),
+	// aborted check stays with the Rust consumer.
+	let sawAbort = false;
+	let notifiedAgentEnd = false;
+	const notifyEvent = (event) => {
+		if (event.type === "agent_end") notifiedAgentEnd = true;
+		if (event.type === "message_end" && event.message?.role === "assistant" && event.message?.stopReason === "aborted") sawAbort = true;
+		let wire = slimEvent(event);
+		if (cycle && wire.type === "message_end") {
+			const message = wire.message;
+			if (message?.role === "assistant" && message?.usage) {
+				wire = stampMessageEnd(wire, usageWasAdmitted(message.usage) && cycle.acceptsUsage(message));
+			}
+		}
+		notify("agent.event", { runId: p.runId, event: wire });
+	};
+	if (cycle) {
+		cycle.bindRelease(notifyEvent);
+		agent.subscribe((event) => {
+			if (!cycle.hold(event)) notifyEvent(event);
+		});
+	} else {
+		agent.subscribe(notifyEvent);
+	}
 
 	try {
-		if (p.prompt && p.prompt.length) await agent.prompt(p.prompt);
-		else await agent.continue();
-		await agent.waitForIdle();
-		const messages = agent.state.messages.filter((m) => m.role !== "system");
+		// TS runner loop (ui-stream.ts:280-292) adapted to the sidecar's
+		// prompt/continue entry: first iteration delivers `prompt`,
+		// resume iterations continue() on the retained messages the
+		// cycle installed into agent.state.messages.
+		let first = true;
+		while (true) {
+			if (first && p.prompt && p.prompt.length) await agent.prompt(p.prompt);
+			else await agent.continue();
+			first = false;
+			await agent.waitForIdle();
+			if (!cycle) break;
+			const denied = cycle.deniedBeforeDispatch;
+			const locallyRejected = cycle.locallyRejected;
+			const outcome = await cycle.finishNativeCycle(agent.state.messages);
+			if (denied || locallyRejected) agent.state.messages = outcome.messages;
+			if (outcome.action !== "resumeForeground" || sawAbort) break;
+		}
+		if (cycle && !notifiedAgentEnd) {
+			notifyEvent({ type: "agent_end", messages: [...agent.state.messages] });
+		}
+		// Returned transcript is the persisted shape: strip any DD-2
+		// annotation defensively (stamping copies, so this is normally
+		// identity — the seam guarantees no leak by construction).
+		const messages = agent.state.messages.filter((m) => m.role !== "system").map(stripUsageAnnotation);
 		return { messages, errorMessage: agent.state.errorMessage ?? null };
 	} finally {
 		runs.delete(p.runId);
+		cycle?.dispose();
 		// Retire the run scope (TS createWorkerRequestScope close, pi-run.ts):
 		// cancels any still-queued acquire for this run.
 		runAbort.abort();
@@ -354,8 +528,10 @@ const methods = {
 	},
 	async "agent.abort"({ runId }) {
 		const entry = runs.get(runId);
-		// Cancel queued worker acquires first (the per-run signal the
-		// admitted streamFn composes), then abort the Agent itself.
+		// Mark the cycle user-aborted first (TS cycle.abort: denial
+		// classification becomes "all", no foreground retry), then
+		// cancel queued worker acquires, then abort the Agent itself.
+		entry?.cycle?.abort();
 		entry?.controller.abort();
 		entry?.agent.abort();
 		return { ok: !!entry };

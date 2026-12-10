@@ -3,6 +3,8 @@
 //! Mirrors `learnharness/components/settings/settings-dialog.tsx`,
 //! `keys-section.tsx`, and `agent-section.tsx`, plus `.scratch/ts-screens/settings-0..2.png`.
 
+use std::time::Duration;
+
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     Icon, h_flex,
@@ -12,6 +14,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
+use lh_server::local_stt::{LocalSttModelState, LocalSttStatus};
 use lh_server::{ModelInfo, SettingsSummary};
 
 use crate::app_view::LearnHarnessApp;
@@ -116,6 +119,128 @@ pub const PROVIDER_KEYS: &[(&str, &str)] = &[
 
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high"];
 
+// ─── STT4row: Parakeet local-model row (pure state → view mapping) ──────────
+
+/// Poll cadence of the oracle row: one status read per second while the
+/// settings surface is mounted (`dictation-settings.tsx:102,111` — the
+/// poll reschedules itself 1000 ms after each settle; cleanup clears
+/// the timer on unmount, `:114`).
+/// parity: learnharness/components/settings/dictation-settings.tsx:97-115 — spec spike parakeet §1.3
+pub const PARAKEET_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The row label, verbatim (oracle `SettingsRow label=…`, `:135`).
+/// parity: learnharness/components/settings/dictation-settings.tsx:135 — spec spike parakeet §4.5
+pub const PARAKEET_ROW_LABEL: &str = "Parakeet TDT 0.6B v3";
+
+/// Oracle `mb(bytes)` (`:86`): whole megabytes, `Math.round` (half away
+/// from zero for the non-negative byte counts this row ever sees).
+/// parity: learnharness/components/settings/dictation-settings.tsx:86 — spec spike parakeet §1.3
+fn parakeet_mb(bytes: u64) -> String {
+    format!("{} MB", (bytes as f64 / 1_000_000.0).round() as u64)
+}
+
+/// The row as rendered for one status snapshot: hint line, the single
+/// state-driven button (if any), the download progress fraction (only
+/// while downloading), and the displayed error line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParakeetRowView {
+    pub hint: String,
+    pub button_label: Option<&'static str>,
+    pub progress_fraction: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// Map a model status (+ any transient poll/action error) to the row.
+/// Law (oracle `:135-143`): hint by state (`Downloading X of Y…` /
+/// `Ready · Y` / `Download · Y` / `Checking model…` before the first
+/// poll lands); one button by state (`Download` / `Cancel` / `Remove`,
+/// none before the first poll); the progress element only while
+/// downloading (`:140`); the displayed error is the transient error
+/// when present, else the missing-state `model.error` (already
+/// truncated to 300 chars by the backend service, spike §1.3).
+/// parity: learnharness/components/settings/dictation-settings.tsx:133-143 — spec spike parakeet §1.3
+pub fn parakeet_row_view(
+    status: Option<&LocalSttStatus>,
+    transient_error: Option<&str>,
+) -> ParakeetRowView {
+    let error = transient_error
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+        .or_else(|| match status.map(|s| &s.state) {
+            Some(LocalSttModelState::Missing {
+                error: Some(model_error),
+            }) => Some(model_error.clone()),
+            _ => None,
+        });
+    let Some(status) = status else {
+        return ParakeetRowView {
+            hint: "Checking model…".to_string(),
+            button_label: None,
+            progress_fraction: None,
+            error,
+        };
+    };
+    match &status.state {
+        LocalSttModelState::Missing { .. } => ParakeetRowView {
+            hint: format!("Download · {}", parakeet_mb(status.total_bytes)),
+            button_label: Some("Download"),
+            progress_fraction: None,
+            error,
+        },
+        LocalSttModelState::Downloading { received_bytes } => ParakeetRowView {
+            hint: format!(
+                "Downloading {} of {}…",
+                parakeet_mb(*received_bytes),
+                parakeet_mb(status.total_bytes)
+            ),
+            button_label: Some("Cancel"),
+            progress_fraction: Some(parakeet_progress_fraction(
+                *received_bytes,
+                status.total_bytes,
+            )),
+            error,
+        },
+        LocalSttModelState::Ready => ParakeetRowView {
+            hint: format!("Ready · {}", parakeet_mb(status.total_bytes)),
+            button_label: Some("Remove"),
+            progress_fraction: None,
+            error,
+        },
+    }
+}
+
+/// `receivedBytes / totalBytes` for the progress element (oracle
+/// `<progress max={totalBytes} value={receivedBytes}>`, `:140` — the
+/// browser clamps to [0, 1]; a zero total reads as no progress).
+fn parakeet_progress_fraction(received_bytes: u64, total_bytes: u64) -> f64 {
+    if total_bytes == 0 {
+        return 0.0;
+    }
+    (received_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0)
+}
+
+/// What the row's single button does for a status: the oracle issues
+/// POST (download) only from `missing` and DELETE from both other
+/// states (`:136`) — so the downloading state's "Cancel" is the remove
+/// action, whose backend path aborts the download and awaits cleanup
+/// (spike §1.3: a cancelled download reads back as plain `missing`,
+/// with no `lastError`).
+/// parity: learnharness/components/settings/dictation-settings.tsx:136-137 — spec spike parakeet §1.3
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParakeetRowAction {
+    Download,
+    Remove,
+}
+
+pub fn parakeet_row_action(status: &LocalSttStatus) -> ParakeetRowAction {
+    match status.state {
+        LocalSttModelState::Missing { .. } => ParakeetRowAction::Download,
+        LocalSttModelState::Downloading { .. } | LocalSttModelState::Ready => {
+            ParakeetRowAction::Remove
+        }
+    }
+}
+
 /// Stateful modal content for Settings (mounted inside `LearnHarnessApp`'s overlay layer).
 pub struct SettingsView {
     bridge: BackendBridge,
@@ -136,6 +261,20 @@ pub struct SettingsView {
     active_slot_picker: Option<&'static str>,
     model_search_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
+    // ─── STT4row ─── Parakeet model row state (Providers › Dictation).
+    /// Last polled model status; `None` until the first poll lands
+    /// (oracle `useState<LocalSttStatus | null>(null)`, `:90`).
+    parakeet_status: Option<LocalSttStatus>,
+    /// Transient poll/action error line (oracle `error` state, `:91`);
+    /// takes precedence over the missing-state `model.error`.
+    parakeet_error: Option<String>,
+    /// A download/remove action is in flight (oracle `busy`, `:92`):
+    /// the button is inert and the poll skips its tick (`:102`).
+    parakeet_busy: bool,
+    /// The 1 s poll loop is spawned (meter-tick idiom: the flag gates
+    /// `ensure_parakeet_poll`; the stored handle keeps the task alive).
+    parakeet_poll_running: bool,
+    _parakeet_poll_task: Option<Task<()>>,
 }
 
 impl SettingsView {
@@ -207,6 +346,11 @@ impl SettingsView {
             active_slot_picker: None,
             model_search_input,
             _subscriptions: subscriptions,
+            parakeet_status: None,
+            parakeet_error: None,
+            parakeet_busy: false,
+            parakeet_poll_running: false,
+            _parakeet_poll_task: None,
         }
     }
 
@@ -220,6 +364,111 @@ impl SettingsView {
             Err(err) => {
                 self.models_error = Some(err);
             }
+        }
+        cx.notify();
+    }
+
+    // ─── STT4row ─── Parakeet model row: action result, poll tick,
+    // poll lifecycle, and the button handler. The poll copies the
+    // STT3c meter-tick idiom (`dictation.rs` `ensure_meter_tick`):
+    // a `cx.spawn` loop on a 1 s background timer, ensured lazily from
+    // render while the Providers section (the row's home) is shown,
+    // self-terminating when the section changes away or the entity is
+    // dropped (modal closed) — no timer task while hidden, no busy
+    // loop. Serialized with mutations exactly like the oracle: while
+    // an action is in flight the tick does not read (`:102`).
+    // parity: learnharness/components/settings/dictation-settings.tsx:93-115 — spec spike parakeet §1.3
+
+    /// Apply a download/remove action result (`UiEvent::ParakeetModelLoaded`):
+    /// clears `busy`; Ok replaces the status and clears the error line,
+    /// Err keeps the status and shows the error (`:120-131`).
+    pub fn set_parakeet_model(
+        &mut self,
+        result: Result<LocalSttStatus, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.parakeet_busy = false;
+        match result {
+            Ok(status) => {
+                self.parakeet_status = Some(status);
+                self.parakeet_error = None;
+            }
+            Err(err) => {
+                self.parakeet_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// One poll tick: read the in-process status and fold it in
+    /// (Ok → status + clear error, `:108`; backend not ready → keep the
+    /// last status, show "Could not check speech model", `:110`).
+    fn poll_parakeet_status(&mut self) {
+        match self.bridge.parakeet_model_status() {
+            Some(status) => {
+                self.parakeet_status = Some(status);
+                self.parakeet_error = None;
+            }
+            None => {
+                self.parakeet_error = Some("Could not check speech model".to_string());
+            }
+        }
+    }
+
+    /// Ensure the 1 s poll loop is running. The first tick is immediate
+    /// (oracle `void poll()` at mount, `:113`), then one tick per
+    /// [`PARAKEET_POLL_INTERVAL`]; the loop exits as soon as the
+    /// Providers section is no longer shown, and render re-ensures it
+    /// on return. Dropping this view (modal closed) fails the entity
+    /// update and ends the loop (oracle cleanup `:114`).
+    fn ensure_parakeet_poll(&mut self, cx: &mut Context<Self>) {
+        if self.parakeet_poll_running {
+            return;
+        }
+        self.parakeet_poll_running = true;
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                let keep = this.update(cx, |view, cx| {
+                    if view.section != SettingsSection::Providers {
+                        view.parakeet_poll_running = false;
+                        return false;
+                    }
+                    if !view.parakeet_busy {
+                        view.poll_parakeet_status();
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(PARAKEET_POLL_INTERVAL)
+                    .await;
+            }
+        });
+        self._parakeet_poll_task = Some(task);
+    }
+
+    /// The row button: dispatch by the mapped action for the current
+    /// status (missing → download; downloading/ready → remove, i.e.
+    /// Cancel/Remove). Sets `busy` and clears the error line first
+    /// (oracle `:117-120`); a second click while busy is a no-op
+    /// (`:117`). The oracle also disables while dictation is active
+    /// (`:136`); GPUI has no settings-visible activity signal, so only
+    /// the busy gate is wired here.
+    fn parakeet_row_button_clicked(&mut self, cx: &mut Context<Self>) {
+        if self.parakeet_busy {
+            return;
+        }
+        let Some(status) = self.parakeet_status.clone() else {
+            return;
+        };
+        self.parakeet_busy = true;
+        self.parakeet_error = None;
+        match parakeet_row_action(&status) {
+            ParakeetRowAction::Download => self.bridge.download_parakeet_model(),
+            ParakeetRowAction::Remove => self.bridge.remove_parakeet_model(),
         }
         cx.notify();
     }
@@ -772,6 +1021,13 @@ impl SettingsView {
                                     .child(if deepgram_present { "configured" } else { "not set" }),
                             ),
                     )
+                    // ─── STT4row ─── Parakeet local-model row (Download /
+                    // Cancel / Remove + 1 s poll), where the STT4d
+                    // pre-mic refusal deep-links. Shown unconditionally
+                    // (the Deepgram row above is likewise unconditional):
+                    // GPUI has no engine picker yet to gate it on, unlike
+                    // the oracle (`keys-section.tsx:653`).
+                    .child(self.render_parakeet_row(lh, cx))
                     .child(
                         h_flex()
                             .w_full()
@@ -1167,6 +1423,121 @@ impl SettingsView {
             )
     }
 
+    /// The Parakeet local-model row (oracle `ParakeetDictationSettings`,
+    /// `:134-144`): label + state hint, the single state-driven button,
+    /// the download progress bar while downloading, the on-device
+    /// privacy line, and the error line. Rendered in the Providers
+    /// DICTATION block next to Deepgram — the section the STT4d
+    /// pre-mic refusal deep-links to (`dictation.rs`).
+    /// parity: learnharness/components/settings/dictation-settings.tsx:134-144 — spec spike parakeet §4.5
+    fn render_parakeet_row(
+        &self,
+        lh: &LhTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let fg = lh.text;
+        let muted = lh.text_muted;
+        let hover_bg = lh.hover_surface;
+        let view = parakeet_row_view(
+            self.parakeet_status.as_ref(),
+            self.parakeet_error.as_deref(),
+        );
+        let busy = self.parakeet_busy;
+
+        let mut root = v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .id("parakeet-model-row")
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_family(lh.prose_font.clone())
+                                    .text_size(px(16.0))
+                                    .text_color(fg)
+                                    .child(PARAKEET_ROW_LABEL),
+                            )
+                            .child(
+                                div()
+                                    .font_family(lh.mono_font.clone())
+                                    .text_size(px(TEXT_XS))
+                                    .text_color(muted)
+                                    .child(view.hint.clone()),
+                            ),
+                    )
+                    .when_some(view.button_label, |el, label| {
+                        el.child(
+                            div()
+                                .id("parakeet-model-action-btn")
+                                .flex_shrink_0()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(RADIUS_SM))
+                                .border_1()
+                                .border_color(lh.border)
+                                .bg(lh.background)
+                                .font_family(lh.mono_font.clone())
+                                .text_size(px(TEXT_XS))
+                                .text_color(fg)
+                                .cursor_pointer()
+                                .when(busy, |el| el.opacity(0.4))
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.parakeet_row_button_clicked(cx);
+                                }))
+                                .child(label),
+                        )
+                    }),
+            );
+
+        if let Some(fraction) = view.progress_fraction {
+            root = root.child(
+                h_flex()
+                    .id("parakeet-model-progress")
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(lh.border)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(fraction as f32))
+                            .bg(fg),
+                    ),
+            );
+        }
+
+        root = root
+            .child(
+                div()
+                    .font_family(lh.mono_font.clone())
+                    .text_size(px(TEXT_XS))
+                    .text_color(muted.opacity(0.75))
+                    .child(
+                        "Audio is processed on the machine running LearnHarness, without a cloud transcription service.",
+                    ),
+            )
+            .when_some(view.error.as_ref(), |el, err| {
+                el.child(
+                    div()
+                        .font_family(lh.mono_font.clone())
+                        .text_size(px(TEXT_XS))
+                        .text_color(lh.lh_error)
+                        .child(err.clone()),
+                )
+            });
+
+        root
+    }
+
     fn render_unported_section(&self, lh: &LhTheme) -> impl IntoElement {
         v_flex()
             .w_full()
@@ -1280,6 +1651,13 @@ impl Render for SettingsView {
         }
 
         nav = nav.child(div().my_2().w_full().border_t_1().border_color(lh.border));
+
+        // ─── STT4row ─── 1 s Parakeet status poll lives only while the
+        // Providers section (the row's home) is shown; ensure is
+        // idempotent and the loop self-terminates on section change.
+        if self.section == SettingsSection::Providers {
+            self.ensure_parakeet_poll(cx);
+        }
 
         let body: AnyElement = match self.section {
             SettingsSection::Providers => self.render_providers_section(&lh, cx).into_any_element(),
@@ -1452,7 +1830,11 @@ pub fn model_matches_query(model: &ModelInfo, query_lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::model_matches_query;
+    use super::{
+        parakeet_mb, parakeet_row_action, parakeet_row_view, ParakeetRowAction,
+    };
     use lh_server::ModelInfo;
+    use lh_server::local_stt::{LocalSttModelState, LocalSttStatus};
 
     fn sample_model() -> ModelInfo {
         ModelInfo {
@@ -1469,6 +1851,121 @@ mod tests {
             cost: None,
             input_limits: None,
         }
+    }
+
+    // ─── STT4row ─── pure state → row mapping tests (fixture statuses
+    // only: no bridge, no download, no network — the action paths are
+    // exercised against the real service in lh-server's local_stt tests).
+    // parity: learnharness/components/settings/dictation-settings.tsx:86,133-143 — spec spike parakeet §1.3
+
+    fn parakeet_status(state: LocalSttModelState, total_bytes: u64) -> LocalSttStatus {
+        LocalSttStatus {
+            state,
+            total_bytes,
+            id: "parakeet-tdt-0.6b-v3-int8".to_string(),
+            label: "Parakeet v3".to_string(),
+        }
+    }
+
+    #[test]
+    fn parakeet_missing_shows_download_and_model_error() {
+        let status = parakeet_status(
+            LocalSttModelState::Missing {
+                error: Some("Model download stalled".to_string()),
+            },
+            670_576_784,
+        );
+        let view = parakeet_row_view(Some(&status), None);
+        assert_eq!(view.button_label, Some("Download"));
+        assert_eq!(view.hint, "Download · 671 MB");
+        assert_eq!(view.progress_fraction, None);
+        assert_eq!(view.error.as_deref(), Some("Model download stalled"));
+        assert_eq!(parakeet_row_action(&status), ParakeetRowAction::Download);
+    }
+
+    #[test]
+    fn parakeet_transient_error_takes_precedence_over_model_error() {
+        let status = parakeet_status(
+            LocalSttModelState::Missing {
+                error: Some("Model download stalled".to_string()),
+            },
+            670_576_784,
+        );
+        let view = parakeet_row_view(Some(&status), Some("Could not check speech model"));
+        assert_eq!(view.error.as_deref(), Some("Could not check speech model"));
+        // No recorded model error and no transient error: nothing shown.
+        let clean = parakeet_status(
+            LocalSttModelState::Missing { error: None },
+            670_576_784,
+        );
+        assert_eq!(parakeet_row_view(Some(&clean), None).error, None);
+    }
+
+    #[test]
+    fn parakeet_downloading_shows_cancel_progress_and_remove_action() {
+        // Cancel is the remove action: the oracle issues DELETE from
+        // the downloading state (dictation-settings.tsx:136-137).
+        let status = parakeet_status(
+            LocalSttModelState::Downloading {
+                received_bytes: 335_500_000,
+            },
+            671_000_000,
+        );
+        let view = parakeet_row_view(Some(&status), None);
+        assert_eq!(view.button_label, Some("Cancel"));
+        assert_eq!(view.hint, "Downloading 336 MB of 671 MB…");
+        assert_eq!(view.progress_fraction, Some(0.5));
+        assert_eq!(view.error, None);
+        assert_eq!(parakeet_row_action(&status), ParakeetRowAction::Remove);
+    }
+
+    #[test]
+    fn parakeet_progress_is_clamped_and_zero_total_is_empty() {
+        let over = parakeet_status(
+            LocalSttModelState::Downloading {
+                received_bytes: 900_000_000,
+            },
+            671_000_000,
+        );
+        assert_eq!(
+            parakeet_row_view(Some(&over), None).progress_fraction,
+            Some(1.0)
+        );
+        let zero = parakeet_status(
+            LocalSttModelState::Downloading { received_bytes: 0 },
+            0,
+        );
+        assert_eq!(
+            parakeet_row_view(Some(&zero), None).progress_fraction,
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn parakeet_ready_shows_remove() {
+        let status = parakeet_status(LocalSttModelState::Ready, 670_576_784);
+        let view = parakeet_row_view(Some(&status), None);
+        assert_eq!(view.button_label, Some("Remove"));
+        assert_eq!(view.hint, "Ready · 671 MB");
+        assert_eq!(view.progress_fraction, None);
+        assert_eq!(parakeet_row_action(&status), ParakeetRowAction::Remove);
+    }
+
+    #[test]
+    fn parakeet_checking_before_first_poll() {
+        let view = parakeet_row_view(None, None);
+        assert_eq!(view.hint, "Checking model…");
+        assert_eq!(view.button_label, None);
+        assert_eq!(view.progress_fraction, None);
+        assert_eq!(view.error, None);
+    }
+
+    #[test]
+    fn parakeet_mb_rounds_like_oracle() {
+        // Math.round(bytes / 1_000_000) (dictation-settings.tsx:86).
+        assert_eq!(parakeet_mb(670_576_784), "671 MB");
+        assert_eq!(parakeet_mb(123_456_789), "123 MB");
+        assert_eq!(parakeet_mb(0), "0 MB");
     }
 
     #[test]

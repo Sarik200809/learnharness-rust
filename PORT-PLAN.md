@@ -600,6 +600,57 @@ row still deferred). Next queue: S2 subscription cycle (OD-1 delegated
 DD-1 sidecar-resident per design), dictation-settings row batch,
 plugin-question reconcile port, VIS re-capture of graph camera.
 
+**Wave 8 (10 Dec 2026):** committed `fd6db1e` (STT4b/c/d + GCAM + EVENTS),
+stage-verified in clean lh-stage (lh-app 130, lh-server lib 126, lh-http
+56+27, worker 11+3+1ignored), pushed fork `loop`/`main`. Disk: shared-target
+verify duplicated path-hashed artifacts (1.9G free) — pruned to newest-10
+hash dirs per crate in `target/debug/build` (610 dirs, 11.5G recovered →
+12G free); next verify should prefer its own target or accept the rebuild
+cost consciously. Queue (3 agents, jobs=2): S2a subscription cycle slice
+(sidecar-resident per design DD-1 + DD-2 wire annotation, sidecar/pi-protocol/
+pi-client only — lh-server consumers are S2b), dictation settings row GPUI
+(local-model Download/Remove + 1s poll states), plugin-question reconcile
+port (closes D89 residual). Delegated defaults: OD-1 taken as the design's
+DD-1 (rule-6 exception expansion in the D10 family, recorded as a pending
+deviation for owner audit, not a gate); S2a scope cut recorded here before
+launch (no lh-server edits this slice).
+
+**Batch C completion queue (owner, 10 Dec 2026 — "complete the remaining
+batch C items"):** audit found C0/C1/C2/C4 + PZ landed; remaining = (1)
+C3-UI plan DAG rendering (lh-core `plan_layout` is bit-exact but lh-app
+still renders title chips inline + a numbered list popup — `transcript.rs`
+`render_inline_plan_card`/`render_plan_popup`), (2) G11 dock machine
+(fold `COLLAPSE_DIST=96`/`EXPAND_DIST=16` + mutes, height budget +
+`MIN_VISIBLE_LINES=3` scroll fallback, adaptive two-column width morph;
+spec 06 §2.3 DockOverlay — WAAPI morphs have no GPUI primitive, expect
+instant end-state deviations in the D128 family), (3) math/mermaid polish
+residuals D97 (option-label width cap), D105 (mermaid Retry inert),
+D100/D102/D106 (assess, likely remain deviations), (4) VIS verification
+of plan/dock/stage states via `scripts/headless-shot.sh`. Plan-DAG agent
+launched immediately (4th slot); dock + polish + VIS queue as wave-8/9
+slots free. Plan marginalia fold-integration rides the dock agent.
+
+Status (10 Dec 2026, waves 8+9 landed): S2a done — sidecar-resident
+ChatGPT subscription cycle substrate (DD-2 annotation `lhUsageAdmitted` on
+notification copies, BYOK wire unchanged; 72 sidecar tests); S2b (native
+leg), S2c (Rust consumers: annotation-gated usage, durable commit/restore),
+S3 (owners/writes/catalog/routes, OD-2 custody) remain. D134 recorded
+(pending OD-1), G1 narrowed. Dictation settings row done (D135).
+Reconcile ported + GET/dismiss doors wired at integration (D89 fully
+discharged). Plan DAG GPUI done (D129–D133; VIS found blank-canvas defect
+— aspect-height indefinite for %-children — fixed explicit-px, re-captured
+1530+ colors). Dock G11 done (D136/D137; VIS found marginalia proxy
+defect — fixed to oracle no-solver branch, re-captured flank paints under
+default Full). Polish: D105 Retry wired (then render re-entrancy panic
+found by VIS and fixed via gpui-Global slot — zero `entity().read` in
+lh-app now); D97 blocked on paint semantics + dock-owned measuring seam
+(follow-up design recorded in D97); D100/D102/D106 census updated rows.
+VIS: settings/graph/math/mermaid PASS; collapsed bar + plan popup +
+transient graph camera remain headless-unverifiable (no pointer injection).
+Next queue: S2b native leg, S2c consumers, question-layout two-column
+solver port (unblocks D97 measuring + adaptive widening), D97 paint-mode
+probe, scroll-handle exposure in question_card (wheel forwarding).
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,

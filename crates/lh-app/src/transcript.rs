@@ -4,19 +4,27 @@
 //! `components/phase-divider.tsx`, `components/practice-cards.tsx`,
 //! and `components/ai-elements/reasoning.tsx`.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     h_flex, scroll::ScrollableElement as _, text::TextView, tooltip::Tooltip, v_flex, Icon,
 };
 use gpui_kit::{prelude::FluentBuilder as _, *};
-use lh_server::{QuestionView, SessionView, ViewItem};
+use lh_core::pan_zoom::Size;
+use lh_server::{PlanBlockView, QuestionView, SessionView, ViewItem};
 
 use crate::app_view::{BackendStatus, LearnHarnessApp};
 use crate::math_plugin::math_plugins_for_theme;
 use crate::mermaid_plugin::mermaid_plugin_for_theme;
+// ─── planDAG ─── plan DAG paint plan + popup stage wiring (stage.rs helpers).
+use crate::plan_view::{
+    inline_paint, plan_canvas_element, popup_paint, popup_plan_inputs, GpuiLabelMeasure,
+};
 use crate::question_card::{render_answered_question, render_status_badge, render_thinking_block};
+use crate::stage::{
+    bounds_snapshot, scroll_delta_y_line, viewport_focus, StageViewport, STEP_FACTOR, STAGE_HINT,
+};
 use crate::sidebar::render_sidebar_reopen_button;
 use crate::theme::{
     LhTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_BASE, TEXT_SM, TEXT_XL, TEXT_XS,
@@ -160,55 +168,296 @@ pub fn render_session_header(
         )
 }
 
-/// Render the plan popup overlay when the top-bar `PLAN` chip is opened.
-pub fn render_plan_popup(view: &SessionView, cx: &Context<LearnHarnessApp>) -> impl IntoElement {
+/// One popup chrome icon button (28px; oracle `size-7` buttons at
+/// `plan-block.tsx:789-818`, GPUI precedent `stage.rs` chrome buttons).
+/// Mouse-down stops propagation so a press on a button never starts a
+/// viewport pan (oracle `closest("button")` guard, `plan-block.tsx:676`).
+fn plan_chrome_button(
+    lh: &LhTheme,
+    id: &'static str,
+    icon: LucideIcon,
+    tooltip: &'static str,
+    on_click: Arc<dyn Fn(&mut App) + Send + Sync>,
+) -> impl IntoElement {
+    let muted = lh.text_muted;
+    let fg = lh.text;
+    let hover_bg = lh.hover_surface;
+    div()
+        .id(id)
+        .flex()
+        .size(px(28.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(lh.border.opacity(0.7))
+        .bg(lh.surface.opacity(0.8))
+        .text_color(muted)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).text_color(fg))
+        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| on_click(cx))
+        .child(Icon::new(icon).size(px(14.0)))
+}
+
+/// Render the plan popup overlay when the top-bar `PLAN` chip is opened:
+/// the live plan DAG in a pan/zoom viewport (oracle `PlanPopup`,
+/// `plan-block.tsx:592-831` — the fit-floor pan/zoom law shared with
+/// the stage: wheel-to-cursor `:652-667`, drag pan locked at the floor
+/// `:674-699`, step ×/÷1.25 `:700-708`, fit box padded by `POPUP_PAD`
+/// `:624-627`). Shell/handlers kept: backdrop click, X close,
+/// click-inside stop-propagation (Esc lives in app_view).
+pub fn render_plan_popup(
+    app: &LearnHarnessApp,
+    view: &SessionView,
+    cx: &Context<LearnHarnessApp>,
+) -> impl IntoElement {
     let lh = LhTheme::global(cx).clone();
     let hover_bg = lh.hover_surface;
     let fg = lh.text;
     let muted = lh.text_muted;
 
-    let labels: HashMap<&str, &str> = view
-        .plan_nodes
-        .iter()
-        .map(|(id, label)| (id.as_str(), label.as_str()))
-        .collect();
+    // ─── planDAG ─── popup body: DAG stage viewport, or the oracle
+    // empty state when the session has no plan at all.
+    let inputs = popup_plan_inputs(view);
+    let body: AnyElement = if inputs.nodes.is_empty() {
+        // parity: learnharness/components/plan-block.tsx:822-826
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .font_family(lh.prose_font.clone())
+                    .text_size(px(TEXT_BASE))
+                    .text_color(muted)
+                    .child("No plan in this session yet."),
+            )
+            .into_any_element()
+    } else {
+        let measure = GpuiLabelMeasure::new(cx, &lh.prose_font);
+        let paint = Arc::new(popup_paint(view, &measure));
+        let box_size = Size {
+            w: paint.box_w,
+            h: paint.box_h,
+        };
+        // Viewport snapshot: app_view syncs the live stage before this
+        // render (fit / refit / size). The fallback is a fresh unsized
+        // stage — never settled, so nothing flashes at zoom 1.
+        let (viewport_vp, bounds_slot) = match app.plan_stage.as_ref() {
+            Some(stage) => (stage.viewport.clone(), Some(stage.bounds.clone())),
+            None => (StageViewport::new(box_size), None),
+        };
+        let view_vp = viewport_vp.view();
+        let at_floor = viewport_vp.at_floor();
+        let panning = viewport_vp.is_panning();
 
-    let mut nodes_col = v_flex().gap_2();
-    for (i, (id, label)) in view.plan_nodes.iter().enumerate() {
-        nodes_col = nodes_col.child(
-            h_flex()
-                .items_center()
-                .gap_2p5()
-                .rounded(px(RADIUS_MD))
-                .border_1()
-                .border_color(lh.border)
-                .bg(lh.background)
-                .px_3()
-                .py_2()
+        // WeakEntity callbacks over the app-owned stage (the
+        // `stage.rs` PZWIRE wiring precedent in app_view).
+        let weak = cx.entity().downgrade();
+        let wheel_weak = weak.clone();
+        let on_wheel: Arc<dyn Fn(f64, f64, f64, bool, &mut App) + Send + Sync> =
+            Arc::new(move |fx, fy, dy, line_mode, app| {
+                let _ = wheel_weak.update(app, |this, cx| {
+                    this.plan_stage_apply_wheel(fx, fy, dy, line_mode, cx);
+                });
+            });
+        let down_weak = weak.clone();
+        let on_drag_start: Arc<dyn Fn(f64, f64, &mut App) + Send + Sync> =
+            Arc::new(move |x, y, app| {
+                let _ = down_weak.update(app, |this, cx| this.plan_stage_drag_start(x, y, cx));
+            });
+        let move_weak = weak.clone();
+        let on_drag_move: Arc<dyn Fn(f64, f64, &mut App) + Send + Sync> =
+            Arc::new(move |x, y, app| {
+                let _ = move_weak.update(app, |this, cx| this.plan_stage_drag_move(x, y, cx));
+            });
+        let end_weak = weak.clone();
+        let on_drag_end: Arc<dyn Fn(&mut App) + Send + Sync> = Arc::new(move |app| {
+            let _ = end_weak.update(app, |this, cx| this.plan_stage_drag_end(cx));
+        });
+        let end_out_weak = weak.clone();
+        let on_drag_end_out: Arc<dyn Fn(&mut App) + Send + Sync> = Arc::new(move |app| {
+            let _ = end_out_weak.update(app, |this, cx| this.plan_stage_drag_end(cx));
+        });
+        let step_in_weak = weak.clone();
+        let on_step_in: Arc<dyn Fn(&mut App) + Send + Sync> = Arc::new(move |app| {
+            let _ = step_in_weak.update(app, |this, cx| {
+                this.plan_stage_apply_step(STEP_FACTOR, cx);
+            });
+        });
+        let step_out_weak = weak.clone();
+        let on_step_out: Arc<dyn Fn(&mut App) + Send + Sync> = Arc::new(move |app| {
+            let _ = step_out_weak.update(app, |this, cx| {
+                this.plan_stage_apply_step(1.0 / STEP_FACTOR, cx);
+            });
+        });
+        let fit_weak = weak.clone();
+        let on_fit: Arc<dyn Fn(&mut App) + Send + Sync> = Arc::new(move |app| {
+            let _ = fit_weak.update(app, |this, cx| this.plan_stage_apply_fit(cx));
+        });
+
+        // Measuring canvas (ResizeObserver equivalent, oracle
+        // `plan-block.tsx:609-615`): records viewport bounds into the
+        // stage slot on prepaint, fires only on change (stage.rs
+        // measuring-canvas idiom, deferred one-frame notify).
+        let measure_el = bounds_slot.clone().map(|slot| {
+            let changed_weak = weak.clone();
+            let on_changed: Arc<dyn Fn(&mut Window, &mut App) + Send + Sync> =
+                Arc::new(move |window, _app| {
+                    let w2 = changed_weak.clone();
+                    window.on_next_frame(move |_, cx| {
+                        let _ = w2.update(cx, |_, cx| cx.notify());
+                    });
+                });
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
                 .child(
-                    div()
-                        .font_family(lh.mono_font.clone())
-                        .text_size(px(TEXT_XS))
-                        .text_color(muted)
-                        .child(format!("{:02}", i + 1)),
+                    canvas(
+                        move |bounds, window, cx| {
+                            let changed = {
+                                let mut guard = slot
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.record(
+                                    f32::from(bounds.origin.x) as f64,
+                                    f32::from(bounds.origin.y) as f64,
+                                    f32::from(bounds.size.width) as f64,
+                                    f32::from(bounds.size.height) as f64,
+                                )
+                            };
+                            if changed {
+                                on_changed(window, cx);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .w_full()
+                    .h_full(),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .font_family(lh.prose_font.clone())
-                        .text_size(px(TEXT_BASE))
-                        .text_color(fg)
-                        .child(label.clone()),
-                )
-                .child(
-                    div()
-                        .font_family(lh.mono_font.clone())
-                        .text_size(px(TEXT_XS))
-                        .text_color(muted.opacity(0.7))
-                        .child(id.clone()),
-                ),
-        );
-    }
+                .into_any_element()
+        });
+        let wheel_slot = bounds_slot.clone();
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .p_3()
+            .child(
+                div()
+                    .id("plan-popup-viewport")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(lh.border)
+                    .when(panning, |el| el.cursor_grabbing())
+                    .when(!panning && !at_floor, |el| el.cursor_grab())
+                    // Wheel zoom-to-cursor (oracle :655-663; stage.rs law).
+                    .on_scroll(move |event, _, cx| {
+                        let (dy, line_mode) = scroll_delta_y_line(&event.delta);
+                        let bounds = wheel_slot
+                            .as_ref()
+                            .map(|slot| bounds_snapshot(slot))
+                            .unwrap_or_default();
+                        let (fx, fy) = viewport_focus(
+                            &bounds,
+                            f32::from(event.position.x) as f64,
+                            f32::from(event.position.y) as f64,
+                        );
+                        on_wheel(fx, fy, dy, line_mode, cx);
+                    })
+                    // Drag pan (oracle :674-699): primary button only;
+                    // the floor guard lives in StageViewport::drag_start.
+                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                        on_drag_start(
+                            f32::from(event.position.x) as f64,
+                            f32::from(event.position.y) as f64,
+                            cx,
+                        );
+                    })
+                    .on_mouse_move(move |event, _, cx| {
+                        on_drag_move(
+                            f32::from(event.position.x) as f64,
+                            f32::from(event.position.y) as f64,
+                            cx,
+                        );
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| on_drag_end(cx))
+                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                        on_drag_end_out(cx)
+                    })
+                    .when_some(measure_el, |el, m| el.child(m))
+                    // The diagram at view.x/y sized box × zoom (oracle
+                    // transform :760; hidden until first fit :766).
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(view_vp.x as f32))
+                            .top(px(view_vp.y as f32))
+                            .w(px((box_size.w * view_vp.zoom).max(0.0) as f32))
+                            .h(px((box_size.h * view_vp.zoom).max(0.0) as f32))
+                            .opacity(if viewport_vp.settled() { 1.0 } else { 0.0 })
+                            .child(plan_canvas_element(paint.clone(), lh.clone())),
+                    )
+                    // Bottom chrome (oracle :785-820): hint left,
+                    // zoom-out / fit / zoom-in right. No zoom % readout.
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .bottom(px(0.0))
+                            .flex()
+                            .items_end()
+                            .justify_between()
+                            .p_2()
+                            .child(
+                                div()
+                                    .font_family(lh.prose_font.clone())
+                                    .text_size(px(TEXT_XS))
+                                    .text_color(muted.opacity(0.6))
+                                    .child(STAGE_HINT),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(plan_chrome_button(
+                                        &lh,
+                                        "plan-popup-zoom-out",
+                                        LucideIcon::Minus,
+                                        "Zoom out",
+                                        on_step_out,
+                                    ))
+                                    .child(plan_chrome_button(
+                                        &lh,
+                                        "plan-popup-fit",
+                                        LucideIcon::Maximize,
+                                        "Fit plan to screen",
+                                        on_fit,
+                                    ))
+                                    .child(plan_chrome_button(
+                                        &lh,
+                                        "plan-popup-zoom-in",
+                                        LucideIcon::Plus,
+                                        "Zoom in",
+                                        on_step_in,
+                                    )),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    };
 
     div()
         .id("plan-popup-backdrop")
@@ -248,14 +497,25 @@ pub fn render_plan_popup(view: &SessionView, cx: &Context<LearnHarnessApp>) -> i
                         .border_b_1()
                         .border_color(lh.border)
                         .child(
-                            v_flex().child(
-                                div()
-                                    .font_family(lh.title_font.clone())
-                                    .text_size(px(TEXT_XL))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(fg)
-                                    .child("The plan"),
-                            ),
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(lh.title_font.clone())
+                                        .text_size(px(TEXT_XL))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(fg)
+                                        .child("The plan"),
+                                )
+                                // parity: learnharness/components/plan-block.tsx:731
+                                .child(
+                                    div()
+                                        .font_family(lh.prose_font.clone())
+                                        .text_size(px(TEXT_XS))
+                                        .text_color(muted)
+                                        .child("live — statuses derive from your check outcomes"),
+                                ),
                         )
                         .child(
                             div()
@@ -275,32 +535,9 @@ pub fn render_plan_popup(view: &SessionView, cx: &Context<LearnHarnessApp>) -> i
                                 .child(Icon::new(LucideIcon::X).size(px(14.0))),
                         ),
                 )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .p_4()
-                        .gap_3()
-                        .child(nodes_col)
-                        .when(!view.plan_edges.is_empty(), |el| {
-                            let mut edges_col =
-                                v_flex().gap_1().pt_2().border_t_1().border_color(lh.border);
-                            for (from, to) in &view.plan_edges {
-                                let fl =
-                                    labels.get(from.as_str()).copied().unwrap_or(from.as_str());
-                                let tl = labels.get(to.as_str()).copied().unwrap_or(to.as_str());
-                                edges_col = edges_col.child(
-                                    div()
-                                        .font_family(lh.mono_font.clone())
-                                        .text_size(px(TEXT_XS))
-                                        .text_color(muted)
-                                        .child(format!("{fl} → {tl}")),
-                                );
-                            }
-                            el.child(edges_col)
-                        }),
-                ),
+                // ─── planDAG ─── DAG stage viewport (or empty state)
+                // replaces the numbered-list + edges-text body.
+                .child(body),
         )
 }
 
@@ -312,11 +549,18 @@ pub fn render_transcript(
 ) -> impl IntoElement {
     let lh = LhTheme::global(cx).clone();
     let active_q = latest_unanswered_question(view);
-    // Reserve space at bottom so the last transcript row clears the floating dock overlay.
-    let dock_reserve_px = match active_q {
-        Some(q) if q.free_text => 440.0,
-        Some(_) => 640.0,
-        None => 210.0,
+    // ─── dockG11 ─── reserve law (chat.tsx:2714-2726 via lh-core
+    // `dock_state::next_reserve`, evaluated in app_view): the offered
+    // reserve (measured block + 96, sticky while a question owns the
+    // dock) once measured; legacy fixed fallback only pre-measurement.
+    let dock_reserve_px = if app.dock_reserve_px > 0.0 {
+        app.dock_reserve_px
+    } else {
+        match active_q {
+            Some(q) if q.free_text => 440.0,
+            Some(_) => 640.0,
+            None => 210.0,
+        }
     };
 
     let mut content = v_flex()
@@ -326,7 +570,7 @@ pub fn render_transcript(
         })
         .px_6()
         .pt_4()
-        .pb(px(dock_reserve_px))
+        .pb(px(dock_reserve_px as f32))
         .gap_4();
 
     if let BackendStatus::Failed(err) = &app.backend_status {
@@ -417,15 +661,7 @@ pub fn render_transcript(
                 content = content.child(render_phase_divider(phase, *node_count, cx));
             }
             ViewItem::Plan { block } => {
-                // Minimal adaptation (compile-unverified): the inline
-                // card keeps its (id, title) tuple signature this wave;
-                // statuses/`current` ride the block for the DAG wave.
-                let nodes: Vec<(String, String)> = block
-                    .nodes
-                    .iter()
-                    .map(|n| (n.id.clone(), n.title.clone()))
-                    .collect();
-                content = content.child(render_inline_plan_card(&nodes, &block.edges, cx));
+                content = content.child(render_inline_plan_card(block, cx));
             }
             ViewItem::Tool {
                 tool_call_id: _,
@@ -459,7 +695,9 @@ pub fn render_transcript(
         if let Some(partial) = view.streaming.as_ref().filter(|s| !s.is_empty()) {
             let (math_inline, math_block) = math_plugins_for_theme(&lh);
             let mermaid = mermaid_plugin_for_theme(&lh)
-                .with_stage_open(LearnHarnessApp::stage_open_callback(cx)); // PZWIRE
+                .with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
+                .with_retry(LearnHarnessApp::mermaid_retry_callback(cx), LearnHarnessApp::mermaid_retry_attempts_snapshot(cx)) // polishD105
+                .with_source_toggle(LearnHarnessApp::mermaid_source_toggle_callback(cx), LearnHarnessApp::mermaid_expanded_sources_snapshot(cx)); // polishD105
             content = content.child(
                 div()
                     .w_full()
@@ -566,7 +804,9 @@ fn render_assistant_message(
     let muted = lh.text_muted;
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
     let mermaid =
-        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)); // PZWIRE
+        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
+            .with_retry(LearnHarnessApp::mermaid_retry_callback(cx), LearnHarnessApp::mermaid_retry_attempts_snapshot(cx)) // polishD105
+            .with_source_toggle(LearnHarnessApp::mermaid_source_toggle_callback(cx), LearnHarnessApp::mermaid_expanded_sources_snapshot(cx)); // polishD105
 
     v_flex()
         .w_full()
@@ -648,7 +888,9 @@ fn render_problem_card(
     let md_id = ElementId::Name(format!("problem-{chat_id}-{idx}").into());
     let (math_inline, math_block) = math_plugins_for_theme(lh);
     let mermaid =
-        mermaid_plugin_for_theme(lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)); // PZWIRE
+        mermaid_plugin_for_theme(lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
+            .with_retry(LearnHarnessApp::mermaid_retry_callback(cx), LearnHarnessApp::mermaid_retry_attempts_snapshot(cx)) // polishD105
+            .with_source_toggle(LearnHarnessApp::mermaid_source_toggle_callback(cx), LearnHarnessApp::mermaid_expanded_sources_snapshot(cx)); // polishD105
     v_flex()
         .w_full()
         .my_1()
@@ -716,7 +958,9 @@ fn render_conclude_card(
     let sol_id = ElementId::Name(format!("conc-sol-{chat_id}-{idx}").into());
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
     let mermaid =
-        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)); // PZWIRE
+        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
+            .with_retry(LearnHarnessApp::mermaid_retry_callback(cx), LearnHarnessApp::mermaid_retry_attempts_snapshot(cx)) // polishD105
+            .with_source_toggle(LearnHarnessApp::mermaid_source_toggle_callback(cx), LearnHarnessApp::mermaid_expanded_sources_snapshot(cx)); // polishD105
 
     v_flex()
         .w_full()
@@ -841,13 +1085,20 @@ fn render_phase_divider(
 }
 
 /// Quiet monochrome inline plan block (click opens full plan popup).
+/// Oracle `PlanBlock` (`plan-block.tsx:515-547`): borderless DAG,
+/// `monochrome`, pad `GRAPH_PAD`, labels capped at the prose size
+/// (`textCap` :540). The GPUI shell (card chrome + header row) is the
+/// pre-existing local shell, kept per the wave contract; only the
+/// body changed from title chips to the DAG canvas.
 fn render_inline_plan_card(
-    nodes: &[(String, String)],
-    _edges: &[(String, String)],
+    block: &PlanBlockView,
     cx: &Context<LearnHarnessApp>,
 ) -> impl IntoElement {
     let lh = LhTheme::global(cx);
     let hover_bg = lh.hover_surface;
+    // ─── planDAG ─── real-font measure + monochrome paint plan.
+    let measure = GpuiLabelMeasure::new(cx, &lh.prose_font);
+    let paint = Arc::new(inline_paint(block, &measure));
     v_flex()
         .id("inline-plan-card")
         .w_full()
@@ -875,28 +1126,33 @@ fn render_inline_plan_card(
                         .items_center()
                         .gap_1p5()
                         .child(Icon::new(LucideIcon::Waypoints).size(px(12.0)))
-                        .child(format!("LESSON PLAN · {} NODES", nodes.len())),
+                        .child(format!("LESSON PLAN · {} NODES", block.nodes.len())),
                 )
                 .child("Open ›"),
         )
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap_1p5()
-                .children(nodes.iter().map(|(_, title)| {
-                    div()
-                        .rounded(px(RADIUS_SM))
-                        .border_1()
-                        .border_color(lh.lh_line_strong.opacity(0.55))
-                        .bg(lh.background)
-                        .px_2()
-                        .py_1()
-                        .font_family(lh.prose_font.clone())
-                        .text_size(px(TEXT_SM))
-                        .text_color(lh.text)
-                        .child(title.clone())
-                })),
-        )
+        // ─── planDAG ─── the DAG canvas fit to the card width (oracle
+        // svg `w-full` + `textCap` maxWidth, `plan-block.tsx:365-371`);
+        // an empty block keeps the header-only card (oracle draws an
+        // empty 1×1 viewBox there — visually identical, no canvas).
+        .when(!block.nodes.is_empty(), |el| match paint.aspect() {
+            // Explicit px height at the capped width (not
+            // `aspect_ratio`): the canvas child's percentage height
+            // must resolve against a definite size on the first
+            // frame, or `prepare_ops` sees zero bounds and paints
+            // nothing (VIS wave-9 blank inline DAG; stage/popup
+            // wrappers size explicitly the same way). Width still
+            // fills the column up to the oracle `textCap` cap, and
+            // `HolderTransform` letterboxes inside the holder.
+            Some(_) => el.child(
+                div()
+                    .w_full()
+                    .max_w(px(paint.inline_cap_px(lh.prose_size)))
+                    .h(px(paint.inline_holder_height_px(lh.prose_size)))
+                    .mx_auto()
+                    .child(plan_canvas_element(paint.clone(), lh.clone())),
+            ),
+            None => el,
+        })
 }
 
 /// Quiet artifact card or one-liner for tool calls (omits unregistered internal tools).

@@ -2,16 +2,23 @@
 //! Session view (top bar, transcript, floating dock, plan popup), Settings modal,
 //! and backend event bridging.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // ─── pan/zoom stage (PZWIRE) ───
-use crate::mermaid_plugin::stage_replay_element;
+use crate::mermaid_plugin::{
+    bump_retry_attempt, new_retry_slot, retry_attempts_snapshot, retry_expanded_snapshot,
+    stage_replay_element, toggle_retry_expanded, MermaidRetryCallback, MermaidRetryGlobal,
+    MermaidRetrySlot, MermaidSourceToggleCallback,
+};
 use crate::stage::{
     bounds_snapshot, new_bounds_slot, stage_element, StageBoundsSlot, StageCallbacks,
     StageContent, StageKind, StageOpen, StageOpenCallback, StageOpenRequest,
 };
+
+// ─── planDAG ─── popup plan stage state + measure helpers.
+use crate::plan_view::{popup_paint, GpuiLabelMeasure, PlanStage};
 
 // ─── graph UI (GUI2) ───
 use crate::graph_view::{project_graph_view, GraphCameraState, GraphScene}; // GCAM: camera state type
@@ -92,10 +99,25 @@ pub struct LearnHarnessApp {
     pub models_loading: bool,
     pub settings_view: Option<Entity<SettingsView>>,
     pub plan_popup_open: bool,
+    // ─── planDAG ─── live popup pan/zoom stage (viewport + measured
+    // bounds slot); None = closed or no plan. Oracle: `PlanPopup`
+    // mount state (`plan-block.tsx:606-708`) — a fresh fit on every
+    // open, refit on box change unless user-adjusted.
+    pub plan_stage: Option<PlanStage>,
     // ─── pan/zoom stage (PZWIRE) ─── live stage state (viewport +
     // content + measured-bounds slot); None = closed. Oracle:
     // chat-page-owned overlay state (`session-overlay.tsx:24-28`).
     pub stage_open: Option<StageOpen>,
+    // ─── polishD105 ─── mermaid error-card state, keyed by source hash
+    // (`mermaid_plugin::source_hash`): Retry attempt counts (oracle
+    // `setAttempt(a => a + 1)`, `md-blocks.tsx:149,176`) and expanded
+    // source disclosures (oracle `<details>`, `mermaid-error.tsx:37-44`).
+    // The state lives in a shared slot also registered as a gpui Global
+    // at construction (`MermaidRetryGlobal::install` in `new`): plugin
+    // construction runs during this view's render, where reading the
+    // view entity panics — sites snapshot the Global slot instead
+    // (see the polishD105 impl region below).
+    pub mermaid_retry_state: MermaidRetrySlot,
     // ─── graph UI (GUI2) ─── phase-1 home graph canvas state (oracle:
     // `GraphView` mounted by `Home`, `components/home.tsx:192-199`;
     // snapshot state `graph-view.tsx:991`). `graph_scene` is the
@@ -130,6 +152,28 @@ pub struct LearnHarnessApp {
     pub transcript_scroll: ScrollHandle,
     /// Remaining frames to re-apply `scroll_to_bottom` after layout settles.
     scroll_bottom_frames: u8,
+    // ─── dockG11 ─── dock fold machine + reserve + measured geometry.
+    // Pure law in lh-core `dock_state`; this state is GPUI-side timing
+    // (oracle `DockOverlay`, chat.tsx:2525-2885). `dock_folded` is the
+    // fold bar state; stamps are ms on `dock_epoch`.
+    pub dock_folded: bool,
+    pub dock_epoch: std::time::Instant,
+    pub dock_prev_question_key: Option<String>,
+    pub dock_geometry_at_ms: Option<u64>,
+    pub dock_growth_at_ms: Option<u64>,
+    pub dock_expand_intent_at_ms: Option<u64>,
+    /// Offered transcript reserve (block + 96, sticky while a question
+    /// owns the dock); 0 = not yet measured (transcript falls back).
+    pub dock_reserve_px: f64,
+    /// Last block width/height read from the measuring slot (change
+    /// stamps) and the monotonic transcript-content proxy for growth.
+    pub dock_prev_block_w: f64,
+    pub dock_prev_content_max: f64,
+    /// Measuring-canvas slots (stage idiom): the session column
+    /// (transcript viewport region) and the dock's solid block.
+    pub dock_column_bounds: StageBoundsSlot,
+    pub dock_block_bounds: StageBoundsSlot,
+    // ─── /dockG11 ───
     /// Per-message agent thinking toggles (XORed with `LhTheme::expand_agent_thinking`).
     pub toggled_agent_thinking: HashSet<String>,
     /// Per-block user thinking toggles (XORed with `LhTheme::expand_user_thinking`).
@@ -271,7 +315,9 @@ impl LearnHarnessApp {
             models_loading: false,
             settings_view: None,
             plan_popup_open: false,
+            plan_stage: None, // ─── planDAG ───
             stage_open: None, // ─── pan/zoom stage (PZWIRE) ───
+            mermaid_retry_state: new_retry_slot(), // ─── polishD105 ───
             // ─── graph UI (GUI2) ───
             graph_scene: None,
             graph_selected: None,
@@ -288,6 +334,19 @@ impl LearnHarnessApp {
             action_error: None,
             transcript_scroll: ScrollHandle::new(),
             scroll_bottom_frames: 0,
+            // ─── dockG11 ───
+            dock_folded: false,
+            dock_epoch: std::time::Instant::now(),
+            dock_prev_question_key: None,
+            dock_geometry_at_ms: None,
+            dock_growth_at_ms: None,
+            dock_expand_intent_at_ms: None,
+            dock_reserve_px: 0.0,
+            dock_prev_block_w: 0.0,
+            dock_prev_content_max: 0.0,
+            dock_column_bounds: new_bounds_slot(),
+            dock_block_bounds: new_bounds_slot(),
+            // ─── /dockG11 ───
             toggled_agent_thinking: HashSet::new(),
             toggled_user_thinking: HashSet::new(),
             open_why: HashSet::new(),
@@ -296,6 +355,11 @@ impl LearnHarnessApp {
             _subscriptions: subscriptions,
             _tasks: tasks,
         };
+
+        // ─── polishD105 ─── register this app's retry slot as the
+        // process-wide Global before any render can snapshot it
+        // (install-once; see MermaidRetryGlobal).
+        MermaidRetryGlobal::install(cx, app.mermaid_retry_state.clone());
 
         if app.launch.open_settings {
             let section = app
@@ -492,6 +556,18 @@ impl LearnHarnessApp {
             }
             UiEvent::DictationSettled { generation, result } => {
                 self.handle_dictation_settled(generation, result, window, cx);
+            }
+            // ─── STT4row ─── Parakeet download/remove action result:
+            // forward to the settings view (the poll's home), mirroring
+            // `ModelsLoaded`. parity:
+            // learnharness/components/settings/dictation-settings.tsx:125
+            UiEvent::ParakeetModelLoaded(result) => {
+                if let Some(sv) = self.settings_view.as_ref() {
+                    sv.update(cx, |view, cx| {
+                        view.set_parakeet_model(result, cx);
+                    });
+                }
+                cx.notify();
             }
             // ─── graph UI (GUI2) ─── apply the fetch result (pure
             // transition in `graph_apply_loaded`); notify so Home
@@ -1029,6 +1105,94 @@ impl LearnHarnessApp {
         }
     }
 
+    // ─── polishD105 ─── mermaid error-card Retry + source disclosure.
+    // The plugin's `render` sees only `&mut App` (deviation D105 seam,
+    // discharged here by the StageOpenCallback injection pattern):
+    // construction sites in transcript.rs/question_card.rs call
+    // `mermaid_retry_callback(cx)` + `mermaid_retry_attempts_snapshot(cx)`
+    // (+ the source-toggle pair) and chain them via
+    // `MermaidPlugin::with_retry` / `with_source_toggle`. The callbacks
+    // carry the diagram's source hash.
+    //
+    // Render-safety (production panic fix): plugin construction runs
+    // *during* this view's render, when GPUI forbids reading the view
+    // entity ("cannot read LearnHarnessApp while it is already being
+    // updated"). So no snapshot path touches the entity: the counts/set
+    // live in the shared [`MermaidRetrySlot`] registered once as a gpui
+    // Global at construction (`MermaidRetryGlobal::install` in `new`),
+    // snapshots clone from that slot (LhTheme::global precedent,
+    // `theme.rs:75-81`), and the click callbacks bump the slot then
+    // notify through the captured WeakEntity (deferred update, the
+    // stage-callback pattern — dispatch-time, never render-time).
+    // parity: oracle `retry={() => setAttempt((a) => a + 1)}`
+    // (`components/md-blocks.tsx:176`, overlay twin
+    // `session-overlay.tsx:279`) re-executes the render memo
+    // (`md-blocks.tsx:153-158`); `<details>` disclosure
+    // (`components/mermaid-error.tsx:37-44`).
+
+    /// The slot render-time snapshots and click bumps both target: the
+    /// registered Global slot when present (the common case — same Arc
+    /// as `self.mermaid_retry_state`), else this app's own slot.
+    fn mermaid_retry_slot(&self, cx: &App) -> MermaidRetrySlot {
+        MermaidRetryGlobal::slot(cx).unwrap_or_else(|| self.mermaid_retry_state.clone())
+    }
+
+    /// Retry callback for mermaid plugin construction sites: bumps the
+    /// attempt count for the clicked diagram's source hash and notifies
+    /// (the next frame's plugin snapshot re-attempts the render,
+    /// bypassing the wrapper cache — see `mermaid_plugin`).
+    /// `cx.entity().downgrade()` at construction is render-safe (handle
+    /// clone only — stage_open_callback precedent at the same sites);
+    /// the update itself runs at click dispatch, never during render.
+    pub fn mermaid_retry_callback(cx: &Context<Self>) -> MermaidRetryCallback {
+        let weak = cx.entity().downgrade();
+        Arc::new(move |hash, app| {
+            let _ = weak.update(app, |this, cx| this.bump_mermaid_retry(hash, cx));
+        })
+    }
+
+    /// One Retry bump (oracle `setAttempt((a) => a + 1)`): increments
+    /// the shared slot render-time snapshots read from.
+    pub fn bump_mermaid_retry(&mut self, hash: u64, cx: &mut Context<Self>) {
+        let slot = self.mermaid_retry_slot(cx);
+        bump_retry_attempt(&slot, hash);
+        cx.notify();
+    }
+
+    /// Snapshot of current attempt counts for plugin construction.
+    /// Render-safe: reads the registered Global slot only — never the
+    /// view entity (which is being updated while sites construct
+    /// plugins). Empty when no slot is registered (pre-construction).
+    pub fn mermaid_retry_attempts_snapshot(cx: &Context<Self>) -> HashMap<u64, u32> {
+        MermaidRetryGlobal::slot(cx)
+            .map(|slot| retry_attempts_snapshot(&slot))
+            .unwrap_or_default()
+    }
+
+    /// Source-disclosure toggle callback (oracle `<details>` summary):
+    /// flips the clicked diagram's hash in the expanded set and notifies.
+    pub fn mermaid_source_toggle_callback(cx: &Context<Self>) -> MermaidSourceToggleCallback {
+        let weak = cx.entity().downgrade();
+        Arc::new(move |hash, app| {
+            let _ = weak.update(app, |this, cx| this.toggle_mermaid_source(hash, cx));
+        })
+    }
+
+    /// Flip one source's disclosure state in the shared slot.
+    pub fn toggle_mermaid_source(&mut self, hash: u64, cx: &mut Context<Self>) {
+        let slot = self.mermaid_retry_slot(cx);
+        toggle_retry_expanded(&slot, hash);
+        cx.notify();
+    }
+
+    /// Snapshot of expanded-source hashes for plugin construction.
+    /// Render-safe for the same reason as the attempts snapshot.
+    pub fn mermaid_expanded_sources_snapshot(cx: &Context<Self>) -> HashSet<u64> {
+        MermaidRetryGlobal::slot(cx)
+            .map(|slot| retry_expanded_snapshot(&slot))
+            .unwrap_or_default()
+    }
+
     /// Build the overlay element from live state, syncing measured
     /// size first (the measuring canvas scheduled this render via a
     /// deferred one-frame notify; see `stage_element` docs).
@@ -1132,6 +1296,127 @@ impl LearnHarnessApp {
             &lh,
             &callbacks,
         ))
+    }
+}
+
+// ─── planDAG ────────────────────────────────────────────────────────
+// Live popup pan/zoom wiring for crate::plan_view: stage sync (fresh
+// fit per open, refit on box change, measured-size feedback) and the
+// WeakEntity-backed viewport callbacks transcript.rs invokes. Oracle:
+// `PlanPopup` pan/zoom (`plan-block.tsx:606-708`) over the shared
+// fit-floor law in lh_core::pan_zoom (ZOOM_MAX=4 included).
+impl LearnHarnessApp {
+    /// Sync the popup stage with the render's plan/box + measured
+    /// size. Closed popup (or a plan-less session) drops the stage,
+    /// so every open starts from the oracle's fresh fit
+    /// (`plan-block.tsx:630-650`); an open popup refits on box change
+    /// unless the user adjusted (`StageViewport::set_box`).
+    fn sync_plan_popup_stage(&mut self, cx: &mut Context<Self>) {
+        if !self.plan_popup_open {
+            self.plan_stage = None;
+            return;
+        }
+        let Some(view) = self.session_view.as_ref() else {
+            self.plan_stage = None;
+            return;
+        };
+        if view.plan_nodes.is_empty() {
+            self.plan_stage = None;
+            return;
+        }
+        let lh = LhTheme::global(cx).clone();
+        let measure = GpuiLabelMeasure::new(cx, &lh.prose_font);
+        let paint = popup_paint(view, &measure);
+        let box_size = lh_core::pan_zoom::Size {
+            w: paint.box_w,
+            h: paint.box_h,
+        };
+        match self.plan_stage.as_mut() {
+            Some(stage) => {
+                if stage.viewport.box_size() != box_size {
+                    stage.viewport.set_box(box_size);
+                }
+                stage.sync_size();
+            }
+            None => {
+                let mut stage = PlanStage::new(box_size);
+                stage.sync_size();
+                self.plan_stage = Some(stage);
+            }
+        }
+    }
+
+    /// Feed measured bounds into the popup viewport only (wheel path:
+    /// sync size before applying, `stage.rs` precedent).
+    fn sync_plan_stage_size(&mut self) {
+        if let Some(stage) = self.plan_stage.as_mut() {
+            stage.sync_size();
+        }
+    }
+
+    /// Wheel zoom-to-cursor (oracle `plan-block.tsx:652-667`).
+    pub fn plan_stage_apply_wheel(
+        &mut self,
+        fx: f64,
+        fy: f64,
+        dy: f64,
+        line_mode: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_plan_stage_size();
+        if let Some(stage) = self.plan_stage.as_mut() {
+            stage.viewport.on_wheel_delta(fx, fy, dy, line_mode);
+        }
+        cx.notify();
+    }
+
+    /// Step zoom about the center ×/÷1.25 (oracle :700-703,792,813).
+    pub fn plan_stage_apply_step(&mut self, factor: f64, cx: &mut Context<Self>) {
+        if let Some(stage) = self.plan_stage.as_mut() {
+            stage.viewport.step_zoom(factor);
+        }
+        cx.notify();
+    }
+
+    /// Fit button (oracle :704-708; tooltip "Fit plan to screen" :798).
+    pub fn plan_stage_apply_fit(&mut self, cx: &mut Context<Self>) {
+        if let Some(stage) = self.plan_stage.as_mut() {
+            stage.viewport.fit();
+        }
+        cx.notify();
+    }
+
+    /// Drag pan start at a window point (oracle :674-682; floor
+    /// guard in `StageViewport::drag_start`).
+    pub fn plan_stage_drag_start(&mut self, x: f64, y: f64, cx: &mut Context<Self>) {
+        let started = self
+            .plan_stage
+            .as_mut()
+            .map(|stage| stage.viewport.drag_start(x, y))
+            .unwrap_or(false);
+        if started {
+            cx.notify();
+        }
+    }
+
+    /// Drag pan move (oracle :683-690).
+    pub fn plan_stage_drag_move(&mut self, x: f64, y: f64, cx: &mut Context<Self>) {
+        if let Some(stage) = self.plan_stage.as_mut() {
+            if stage.viewport.is_panning() {
+                stage.viewport.drag_move(x, y);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Drag pan end (oracle :691-699): user-adjusted only when moved.
+    pub fn plan_stage_drag_end(&mut self, cx: &mut Context<Self>) {
+        if let Some(stage) = self.plan_stage.as_mut() {
+            if stage.viewport.is_panning() {
+                stage.viewport.drag_end();
+                cx.notify();
+            }
+        }
     }
 }
 
@@ -1386,6 +1671,122 @@ fn graph_take_click(
     }
 }
 
+// ─── dockG11 ─── fold machine + reserve evaluation ───
+// Pure law: lh-core `dock_state` (fold_after_scroll, next_reserve,
+// mutes). Timing/geometry are GPUI-side: stamps are ms on
+// `dock_epoch`; distances come from the transcript ScrollHandle
+// (`offset.y` is −scrollTop, `max_offset.y` is scrollHeight−client,
+// so distance-from-bottom = max + offset — the GPUI twin of
+// chat.tsx:2868). GPUI's scrollable div notifies the view on scroll,
+// so render-time evaluation tracks scroll without a listener seam.
+// `at_bottom` proxy: GPUI has no stick-to-bottom library, so
+// "following the bottom" reads as distance ≤ EXPAND_DIST (the app
+// force-scrolls on refresh via scroll_bottom_frames).
+impl LearnHarnessApp {
+    pub fn dock_now_ms(&self) -> u64 {
+        u64::try_from(self.dock_epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Bar click (oracle `expandAndReveal`, chat.tsx:2816-2820):
+    /// expand, stamp the 2000ms intent suppress, scroll to bottom.
+    pub fn dock_g11_expand_on_click(&mut self, cx: &mut Context<Self>) {
+        self.dock_folded = false;
+        self.dock_expand_intent_at_ms = Some(self.dock_now_ms());
+        self.transcript_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn dock_g11_evaluate(&mut self, _cx: &mut Context<Self>) {
+        use lh_core::dock_state::{
+            arrival_expanded, block_width_changed, expand_intent_active, fold_after_scroll,
+            mute_active, next_reserve, should_stamp_geometry_mute, transcript_grew, FoldInput,
+            FoldState, EXPAND_DIST,
+        };
+        let now = self.dock_now_ms();
+        // Geometry stamp: measured block width moved >1px (chat.tsx:2671).
+        let block = bounds_snapshot(&self.dock_block_bounds);
+        if self.dock_prev_block_w > 0.0 && block_width_changed(self.dock_prev_block_w, block.w) {
+            self.dock_geometry_at_ms = Some(now);
+        }
+        if block.w > 0.0 {
+            self.dock_prev_block_w = block.w;
+        }
+        // Growth stamp proxy: transcript content (max_offset) grew
+        // >0.5px since last evaluation (chat.tsx:2771); monotonic
+        // max mirrors `prevH = Math.max(prevH, h)` (:2772).
+        let max_off = f64::from(self.transcript_scroll.max_offset().y);
+        if transcript_grew(self.dock_prev_content_max, max_off) {
+            self.dock_growth_at_ms = Some(now);
+        }
+        if max_off > self.dock_prev_content_max {
+            self.dock_prev_content_max = max_off;
+        }
+        let pending = self.session_view.as_ref().and_then(|view| {
+            latest_unanswered_question(view)
+                .map(|q| format!("{}:{}", view.chat_id, q.tool_call_id))
+        });
+        let owns_dock = pending.is_some();
+        // Reserve offer from the measured solid block (chat.tsx:2718).
+        if block.h > 0.0 {
+            if let Some(next) = next_reserve(self.dock_reserve_px, block.h, owns_dock) {
+                if should_stamp_geometry_mute(next, self.dock_reserve_px, owns_dock) {
+                    self.dock_geometry_at_ms = Some(now);
+                }
+                self.dock_reserve_px = next;
+            }
+        }
+        let Some(key) = pending else {
+            self.dock_folded = false;
+            self.dock_prev_question_key = None;
+            return;
+        };
+        let offset_y = f64::from(self.transcript_scroll.offset().y);
+        let distance = (max_off + offset_y).max(0.0);
+        let at_bottom = distance <= EXPAND_DIST;
+        // Arrival (chat.tsx:2564-2576): decided on the key change, in
+        // this render — no stale-open frame. A teach check stays
+        // behind its reveal (draft.revealed carries C5 arrival).
+        if self.dock_prev_question_key.as_deref() != Some(key.as_str()) {
+            let was_question = self
+                .dock_prev_question_key
+                .as_ref()
+                .is_some_and(|prev| prev.rsplit(':').next() != key.rsplit(':').next() && prev.starts_with(key.split(':').next().unwrap_or("")));
+            let requires_reveal = self
+                .question_draft
+                .as_ref()
+                .map(|d| d.requires_reveal)
+                .unwrap_or(false);
+            self.dock_folded = !arrival_expanded(requires_reveal, was_question, at_bottom);
+            if !self.dock_folded {
+                self.dock_expand_intent_at_ms = Some(now);
+            }
+            self.dock_prev_question_key = Some(key);
+            return;
+        }
+        let (requires_reveal, revealed) = match self.question_draft.as_ref() {
+            Some(d) => (d.requires_reveal, d.revealed),
+            None => (false, true),
+        };
+        let muted = mute_active(now, self.dock_geometry_at_ms)
+            || mute_active(now, self.dock_growth_at_ms);
+        let prev_folded = self.dock_folded;
+        self.dock_folded = fold_after_scroll(&FoldInput {
+            expanded: !prev_folded,
+            distance_from_bottom: distance,
+            at_bottom,
+            expand_intent: expand_intent_active(now, self.dock_expand_intent_at_ms),
+            requires_reveal,
+            revealed,
+            muted,
+        }) == FoldState::Collapsed;
+        // Auto-expand at the bottom scrolls to the bottom (chat.tsx:2879-2880).
+        if prev_folded && !self.dock_folded {
+            self.transcript_scroll.scroll_to_bottom();
+        }
+    }
+}
+// ─── /dockG11 ───
+
 impl Render for LearnHarnessApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.scroll_bottom_frames > 0 {
@@ -1413,6 +1814,50 @@ impl Render for LearnHarnessApp {
             self.stage_open = None;
         }
         let stage_overlay = self.render_stage_overlay(cx);
+        // ─── planDAG ─── sync the popup plan stage (fresh fit per
+        // open; cleared while closed) before the popup renders.
+        self.sync_plan_popup_stage(cx);
+        // ─── dockG11 ─── fold/reserve evaluation before dock +
+        // transcript render (reserve feeds this frame's padding).
+        self.dock_g11_evaluate(cx);
+        // Measuring canvas (stage idiom, home.rs graph_bounds): the
+        // session column bounds for the dock height budget;
+        // change-only notify guard via StageBounds::record.
+        let dock_measure_slot = self.dock_column_bounds.clone();
+        let dock_measure_weak = cx.entity().downgrade();
+        let dock_measure_el = div()
+            .absolute()
+            .left(px(0.0))
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .child(
+                canvas(
+                    move |bounds, window, _cx| {
+                        let changed = {
+                            let mut guard =
+                                dock_measure_slot.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.record(
+                                f32::from(bounds.origin.x) as f64,
+                                f32::from(bounds.origin.y) as f64,
+                                f32::from(bounds.size.width) as f64,
+                                f32::from(bounds.size.height) as f64,
+                            )
+                        };
+                        if changed {
+                            let weak = dock_measure_weak.clone();
+                            window.on_next_frame(move |_, cx| {
+                                let _ = weak.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .w_full()
+                .h_full(),
+            )
+            .into_any_element();
+        // ─── /dockG11 ───
 
         let main_pane: AnyElement = match &self.route {
             Route::Home => render_home_screen(self, cx).into_any_element(),
@@ -1438,6 +1883,8 @@ impl Render for LearnHarnessApp {
                                 .w_full()
                                 .child(render_transcript(self, view, cx))
                                 .child(render_session_dock_overlay(self, cx))
+                                // ─── dockG11 ─── passive column measure
+                                .child(dock_measure_el)
                                 // ─── pan/zoom stage (PZWIRE) ─── session-scoped
                                 // overlay: absolute sibling of the transcript
                                 // inside the session area (never covers the
@@ -1447,7 +1894,7 @@ impl Render for LearnHarnessApp {
                                 }),
                         )
                         .when(self.plan_popup_open, |el| {
-                            el.child(render_plan_popup(view, cx))
+                            el.child(render_plan_popup(self, view, cx))
                         })
                         .into_any_element()
                 } else {

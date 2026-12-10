@@ -205,6 +205,11 @@ pub async fn get_chat(
     Path(id): Path<String>,
     Query(query): Query<ChatQuery>,
 ) -> Response {
+    // parity: route.ts:12 — reconcile compatibility before the read
+    // (skipped for ?view=stats, which returns above it in TS).
+    if query.view.as_deref() != Some("stats") {
+        state.app.reconcile_plugin_question_compatibility(&id).await;
+    }
     let record = match require_chat(&state.app, &id, "Not found") {
         Ok(record) => record,
         Err(response) => return response,

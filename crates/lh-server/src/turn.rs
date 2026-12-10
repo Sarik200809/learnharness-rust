@@ -104,6 +104,9 @@ pub(crate) async fn send_message_with_images(
     if text.is_empty() && images.is_empty() {
         return Err(AppError::Invalid("empty message".into()));
     }
+    // parity: chat-handler.ts:237 — reconcile compatibility before
+    // any learner input is evaluated (plugin-questions.ts:228-241).
+    reconcile_plugin_question_compatibility(app, chat_id).await;
     // Admission prelude (TS chat-handler.ts steps 6+8, spec 03 §1.3):
     // peek-load (no lock) → BYOK/model refusal → THE COMPACTION GATE,
     // all BEFORE chat_lock/claim and any durable write. The peek
@@ -205,6 +208,8 @@ pub(crate) async fn answer_question_with_images(
     answer: QuestionAnswer,
     images: SubmissionImageChannels,
 ) -> Result<(), AppError> {
+    // parity: chat-handler.ts:237 — reconcile before input evaluation.
+    reconcile_plugin_question_compatibility(app, chat_id).await;
     let has_images = !images.is_empty();
     let mut prepared_channels = SubmissionImageChannels::default();
     let mut captured_key: Option<String> = None;
@@ -409,6 +414,9 @@ pub(crate) async fn answer_plugin_question(
     thinking: Option<String>,
     reading_thinking: Option<String>,
 ) -> Result<(), AppError> {
+    // parity: chat-handler.ts:237 + :260-261 — reconcile first (it
+    // self-guards the running turn), then the running refusal.
+    reconcile_plugin_question_compatibility(app, chat_id).await;
     if app.is_running(chat_id) {
         return Err(AppError::Busy);
     }
@@ -628,6 +636,9 @@ pub(crate) async fn dismiss_plugin_question(
     chat_id: &str,
     tool_call_id: &str,
 ) -> Result<(), AppError> {
+    // parity: app/api/chats/[id]/dismiss/route.ts:28 — reconcile
+    // before the dismissal target is evaluated.
+    reconcile_plugin_question_compatibility(app, chat_id).await;
     let find_target = |messages: &[Value]| -> Option<(
         lh_core::plugin_questions::PluginQuestionOccurrence,
         Option<String>,
@@ -698,7 +709,99 @@ pub(crate) async fn dismiss_plugin_question(
     Ok(())
 }
 
+// ─── reconcile (REC) ────────────────────────────────────────────────────────
+// parity: learnharness/src/server/plugin-questions.ts:217-241
+// (`pluginQuestionCompatibilityAppends` +
+// `reconcilePluginQuestionCompatibility`) — spec 03 §3.3. TS callers:
+// `handleChatInput` entry (chat-handler.ts:237, every learner input),
+// the chat-record GET (app/api/chats/[id]/route.ts:12) and the dismiss
+// route (app/api/chats/[id]/dismiss/route.ts:28). Rust wires the
+// learner-input doors in this module (send/answer/retry heads below);
+// the GET/dismiss route doors ride the lh-http adapter via the pub
+// `App::reconcile_plugin_question_compatibility` wrapper below. Laws
+// mirrored: running-turn checked on entry and
+// again after the gate (:229, :234), the pending/unreadable entry
+// gate (:231), host failure keeps the saved question pending (:233 —
+// no Rust analogue: the in-process host resolves a missing package
+// as Unavailable, which also keeps it pending; only the
+// unreadable-quiet append proceeds without a live host), re-read
+// before planning (:235), write only when the plan is non-empty
+// (:238), and `record-changed` emitted only post-write (:239-240 —
+// AppEvent::RecordChanged per the EVENTS wave). No chat lock, as TS:
+// the running check plus the gate re-read are the guard, and every
+// caller here reconciles before taking the lock.
+pub(crate) async fn reconcile_plugin_question_compatibility(app: &App, chat_id: &str) {
+    if app.is_running(chat_id) {
+        return;
+    }
+    let initial = match app.load_chat(chat_id) {
+        Ok(record) => record,
+        Err(_) => return,
+    };
+    if !lh_core::plugin_questions::plugin_question_compatibility_pending(initial.messages()) {
+        return;
+    }
+    if app.is_running(chat_id) {
+        return;
+    }
+    let mut record = match app.load_chat(chat_id) {
+        Ok(record) => record,
+        Err(_) => return,
+    };
+    let host = app.plugin_host();
+    let plan = lh_core::plugin_questions::plugin_question_compatibility_appends(
+        record.messages(),
+        |plugin_id, type_id, version| {
+            match host.resolve_question_type(plugin_id, type_id, version) {
+                crate::plugin_host::QuestionResolution::Incompatible => {
+                    lh_core::plugin_questions::PluginQuestionTypeStatus::Incompatible
+                }
+                crate::plugin_host::QuestionResolution::Available { .. } => {
+                    lh_core::plugin_questions::PluginQuestionTypeStatus::Available
+                }
+                crate::plugin_host::QuestionResolution::Unavailable => {
+                    lh_core::plugin_questions::PluginQuestionTypeStatus::Unavailable
+                }
+            }
+        },
+    );
+    if plan.is_empty() {
+        return;
+    }
+    for append in &plan {
+        let result = plugin_cancellation_result(
+            &append.occurrence,
+            append.question_id.as_deref(),
+            append.reason,
+        );
+        record.messages_mut().push(result);
+    }
+    record.touch(now_iso());
+    // TS `saveMessages` throws on a vanished chat; at these door heads
+    // each caller's own load surfaces a store failure, so a failed
+    // reconcile write applies (and emits) nothing.
+    if save(app, &record).is_ok() {
+        app.emit(AppEvent::RecordChanged {
+            chat_id: chat_id.to_string(),
+        });
+    }
+}
+
+impl App {
+    /// Route-door surface for [`reconcile_plugin_question_compatibility`]:
+    /// TS `reconcilePluginQuestionCompatibility(stores.chatStore, id)` at
+    /// the GET chat route (`app/api/chats/[id]/route.ts:12`, skipped for
+    /// `?view=stats`) and the dismiss route
+    /// (`app/api/chats/[id]/dismiss/route.ts:28`). No-ops on a missing or
+    /// running chat by the fn's own guard law.
+    pub async fn reconcile_plugin_question_compatibility(&self, chat_id: &str) {
+        reconcile_plugin_question_compatibility(self, chat_id).await;
+    }
+}
+
 pub(crate) async fn retry(app: &App, chat_id: &str) -> Result<(), AppError> {
+    // parity: chat-handler.ts:237 — reconcile before input evaluation.
+    reconcile_plugin_question_compatibility(app, chat_id).await;
     // Admission prelude (TS steps 5-8): peek-load → model refusal →
     // COMPACTION GATE before claim. Projection: saved minus the
     // failed error tail — the same walk `run_turn` applies to the

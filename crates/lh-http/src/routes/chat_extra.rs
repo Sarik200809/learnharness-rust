@@ -51,6 +51,8 @@ pub async fn post_dismiss(
     Path(id): Path<String>,
     body: Bytes,
 ) -> Response {
+    // parity: dismiss/route.ts:28 — reconcile before the existence check.
+    state.app.reconcile_plugin_question_compatibility(&id).await;
     if let Err(response) = require_chat(&state, &id, "Unknown chat") {
         return response;
     }

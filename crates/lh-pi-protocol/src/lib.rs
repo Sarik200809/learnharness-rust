@@ -16,13 +16,15 @@ use serde_json::Value;
 pub const PROTOCOL_VERSION: u32 = 1;
 
 /// DD-2 (spec/spikes/subscription-cycle.md §5): the transient wire
-/// annotation the sidecar will stamp on `message_end` notifications
-/// once the subscription cycle ports (S2), replacing TS's in-process
+/// annotation the sidecar stamps on `message_end` notifications of
+/// subscription runs (S2a chatgpt leg), replacing TS's in-process
 /// `WeakSet` identity (`usageWasAdmitted`,
 /// learnharness/src/agent/subscription-request-cycle.ts:7-12) which
-/// cannot cross the JSON seam. Reserved in S1: nothing emits or
-/// consumes it yet; when it lands it is stripped at Rust ingestion
-/// and never persisted. Absent annotation ⇒ admitted (BYOK).
+/// cannot cross the JSON seam. Stamped sidecar-side on a copy (the
+/// objects Pi holds, and the returned transcript, never carry it);
+/// stripped at Rust ingestion by the S2c consumers and never
+/// persisted. Absent annotation ⇒ admitted (BYOK paths stamp
+/// nothing, so their wire bytes are unchanged).
 pub const LH_USAGE_ADMITTED_ANNOTATION: &str = "lhUsageAdmitted";
 
 // ─── envelopes ────────────────────────────────────────────────────────────
@@ -63,6 +65,13 @@ pub mod method {
     pub const HOOK_CONVERT_TO_LLM: &str = "hook.convertToLlm";
     pub const HOOK_CONTEXT_UPDATES: &str = "hook.contextUpdates";
     pub const HOOK_VALIDATE_CONTEXT: &str = "hook.validateContext";
+    /// Subscription-cycle durable-effect callbacks (S2a substrate,
+    /// spike DD-1): the sidecar-resident cycle awaits commitStaged
+    /// before the gated fetch dispatches, and restoreAutomatic from
+    /// `finishNativeCycle`. Rust consumers land in S2c; the
+    /// lh-pi-client trait defaults are no-ops until then.
+    pub const HOOK_COMMIT_STAGED: &str = "hook.commitStaged";
+    pub const HOOK_RESTORE_AUTOMATIC: &str = "hook.restoreAutomatic";
     pub const AGENT_EVENT: &str = "agent.event";
 }
 
@@ -483,6 +492,33 @@ pub struct ValidateContextResult {
     pub error: Option<String>,
 }
 
+/// `hook.commitStaged` params: the merged durable prefix
+/// (prior history + this run's prompt appends) the cycle commits
+/// synchronously-before-visibility at dispatch. TS:
+/// `commitStaged` wired to `saveMessages` + `noteSteersDurable`
+/// (chat-handler.ts:684-688). An `Err` reply refuses dispatch
+/// (the cycle's beforeDispatch throws → noDispatch).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitStagedParams {
+    pub run_id: String,
+    pub messages: Vec<Value>,
+}
+
+/// `hook.restoreAutomatic` params: automatic ids withheld from the
+/// retained record, and the retained ids that stayed. TS:
+/// `restoreAutomatic(automaticIds, retainedIds)` wired to the wake
+/// registry (chat-handler.ts:689 +
+/// `restoreUncommittedAutomatic`). Installed before the cycle's
+/// admission promise resolves false.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreAutomaticParams {
+    pub run_id: String,
+    pub automatic_ids: Vec<String>,
+    pub retained_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentEventParams {
@@ -778,6 +814,41 @@ mod tests {
         .unwrap();
         assert!(!legacy.background);
         assert!(legacy.bypass_worker_admission);
+    }
+
+    // parity: learnharness/src/agent/subscription-request-cycle.ts:102-108,134-138
+    // + chat-handler.ts:684-689 — spec spikes/subscription-cycle.md §4 S2a:
+    // the cycle callback wire shapes are additive camelCase; the DD-2
+    // annotation name is pinned so sidecar and Rust cannot drift.
+    #[test]
+    fn cycle_callback_wire_shapes() {
+        use serde_json::json;
+        assert_eq!(LH_USAGE_ADMITTED_ANNOTATION, "lhUsageAdmitted");
+        assert_eq!(method::HOOK_COMMIT_STAGED, "hook.commitStaged");
+        assert_eq!(method::HOOK_RESTORE_AUTOMATIC, "hook.restoreAutomatic");
+
+        let commit = CommitStagedParams {
+            run_id: "r1".into(),
+            messages: vec![json!({"id": "m1", "role": "user"})],
+        };
+        let v = serde_json::to_value(&commit).unwrap();
+        assert_eq!(v["runId"], "r1");
+        assert_eq!(v["messages"][0]["id"], "m1");
+        let back: CommitStagedParams = serde_json::from_value(v).unwrap();
+        assert_eq!(back.run_id, "r1");
+        assert_eq!(back.messages.len(), 1);
+
+        let restore = RestoreAutomaticParams {
+            run_id: "r1".into(),
+            automatic_ids: vec!["auto".into()],
+            retained_ids: vec!["keep".into()],
+        };
+        let v = serde_json::to_value(&restore).unwrap();
+        assert_eq!(v["automaticIds"], json!(["auto"]));
+        assert_eq!(v["retainedIds"], json!(["keep"]));
+        let back: RestoreAutomaticParams = serde_json::from_value(v).unwrap();
+        assert_eq!(back.automatic_ids, vec!["auto".to_string()]);
+        assert_eq!(back.retained_ids, vec!["keep".to_string()]);
     }
 
     #[test]

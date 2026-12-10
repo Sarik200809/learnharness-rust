@@ -32,12 +32,20 @@
 //! Fallback/error contract (oracle parity):
 //! - `RenderOutcome::Error` → the `MermaidError` card
 //!   (`components/mermaid-error.tsx:13-49`): title, message, source block.
-//!   The oracle card's Retry button and collapsible source need view state:
-//!   this plugin's `render` receives `&mut App`, not a view `Context`, so
-//!   Retry renders as a disabled pill (no handler, no pointer cursor) and
-//!   the source is always shown expanded (the oracle's `displayOnly`
-//!   branch shape) until transcript plumbing lands — honest interim, no
-//!   fake affordance.
+//!   Retry (D105, discharged): construction sites inject a retry callback
+//!   plus the view's per-source attempt counts (StageOpenCallback pattern,
+//!   `stage.rs:453-458`); clicking Retry bumps the attempt for the diagram's
+//!   source hash in app_view, and the plugin re-attempts the render bypassing
+//!   the wrapper's outcome cache (fresh `lh_ui_mermaid::render`), at parse
+//!   time for fresh mounts and at render time for already-parsed error nodes
+//!   (gpui-base only re-parses on parser-revisionchange, `state.rs:411-428`).
+//!   Oracle law: the attempt state bump re-runs the render memo
+//!   (`md-blocks.tsx:149,155-158,176`). Without an injected callback the card
+//!   keeps the inert interim shape (disabled Retry pill, source expanded —
+//!   the oracle `displayOnly` branch, `mermaid-error.tsx:33-47`). With the
+//!   callback the source starts collapsed behind "Show diagram source"
+//!   (oracle `<details>`, `mermaid-error.tsx:37-44`) and the label toggles
+//!   it via an injected disclosure callback keyed by the same source hash.
 //! - Unclosed fence at parse time (streaming) or the wrapper's
 //!   `IncompleteFence` gate → skeleton ring (oracle streaming shape,
 //!   `md-blocks.tsx:168-174`: centered spinner, `aria-busy`). The ring is
@@ -54,7 +62,7 @@
 //! - Text extents are re-shaped by GPUI (prose-first font, spike §3), so
 //!   widths can drift from merman's measurer inside fixed node boxes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::component::text::{markdown_ast, MarkdownNode, MarkdownParseContext, MarkdownPlugin};
@@ -65,8 +73,8 @@ use lh_ui_mermaid::draw_list::{
     DrawPaint, DrawPath, DrawPathCommand, DrawTextAnchor, DrawTextBaseline, DrawTextStyle,
 };
 use lh_ui_mermaid::{
-    MermaidCache, MermaidError, MermaidTheme, RenderContext, RenderOutcome, RenderRoute,
-    RenderedDiagram,
+    render as render_uncached, MermaidCache, MermaidError, MermaidTheme, RenderContext,
+    RenderOutcome, RenderRoute, RenderedDiagram,
 };
 
 use crate::stage::{StageOpenCallback, StageOpenRequest};
@@ -81,6 +89,98 @@ const RASTER_CAPACITY: usize = 64;
 /// Largest raster dimension (px) admitted for the outlined route; anything
 /// beyond degrades to the error card instead of allocating unboundedly.
 const MAX_RASTER_DIM_PX: u32 = 16384;
+
+/// Injection channel from the error card to the view (D105): plugin
+/// `render` receives only `&mut App`, so app_view builds this from its
+/// `WeakEntity` (StageOpenCallback pattern, `stage.rs:453-458`) and the
+/// card's Retry button invokes it with the diagram's source hash
+/// ([`source_hash`]). The view bumps its per-hash attempt count and
+/// notifies; the next frame's plugin instance carries the new count.
+/// parity: oracle `retry={() => setAttempt((a) => a + 1)}`
+/// (`md-blocks.tsx:176`, `session-overlay.tsx:279`).
+pub type MermaidRetryCallback = Arc<dyn Fn(u64, &mut App) + Send + Sync>;
+
+/// Same injection channel for the error card's source disclosure
+/// (oracle `<details>` summary, `mermaid-error.tsx:37-44`): invoked with
+/// the diagram's source hash; the view toggles the hash in its
+/// expanded-sources set and notifies.
+pub type MermaidSourceToggleCallback = Arc<dyn Fn(u64, &mut App) + Send + Sync>;
+
+/// Shared D105 state behind one slot: per-source-hash Retry attempt
+/// counts plus expanded-source disclosures. The slot is an
+/// `Arc<Mutex<…>>` registered once as a gpui [`Global`]
+/// ([`MermaidRetryGlobal`]) by app construction and cloned into every
+/// plugin snapshot/callback — plugin construction happens *during* the
+/// view's render, when reading the view entity panics ("cannot read …
+/// while it is already being updated"); globals are `App`-level data
+/// and stay readable then (LhTheme precedent, `theme.rs:75-81`).
+/// Poison-tolerant mutex like the plugin caches.
+#[derive(Debug, Default)]
+pub struct MermaidRetryState {
+    pub attempts: HashMap<u64, u32>,
+    pub expanded: HashSet<u64>,
+}
+
+/// The one process-wide retry slot (see [`MermaidRetryState`]).
+pub type MermaidRetrySlot = Arc<Mutex<MermaidRetryState>>;
+
+/// Fresh empty retry slot (app construction).
+pub fn new_retry_slot() -> MermaidRetrySlot {
+    Arc::new(Mutex::new(MermaidRetryState::default()))
+}
+
+/// gpui Global holding the process-wide [`MermaidRetrySlot`]. Installed
+/// exactly once from `LearnHarnessApp::new` (never during render);
+/// construction sites read it via [`MermaidRetryGlobal::slot`].
+#[derive(Debug, Clone)]
+pub struct MermaidRetryGlobal(pub MermaidRetrySlot);
+
+impl Global for MermaidRetryGlobal {}
+
+impl MermaidRetryGlobal {
+    /// The registered slot, if app construction has installed it.
+    pub fn slot(cx: &App) -> Option<MermaidRetrySlot> {
+        cx.try_global::<Self>().map(|global| global.0.clone())
+    }
+
+    /// Register `slot` unless one is already installed (first app wins;
+    /// later constructions share the registered slot so snapshots and
+    /// bumps can never diverge).
+    pub fn install(cx: &mut App, slot: MermaidRetrySlot) {
+        if cx.try_global::<Self>().is_none() {
+            cx.set_global(Self(slot));
+        }
+    }
+}
+
+fn retry_slot_lock(slot: &MermaidRetrySlot) -> std::sync::MutexGuard<'_, MermaidRetryState> {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// One Retry bump on the slot (oracle `setAttempt((a) => a + 1)`).
+pub fn bump_retry_attempt(slot: &MermaidRetrySlot, hash: u64) {
+    let mut state = retry_slot_lock(slot);
+    *state.attempts.entry(hash).or_insert(0) += 1;
+}
+
+/// Flip one source's disclosure state on the slot.
+pub fn toggle_retry_expanded(slot: &MermaidRetrySlot, hash: u64) {
+    let mut state = retry_slot_lock(slot);
+    if !state.expanded.remove(&hash) {
+        state.expanded.insert(hash);
+    }
+}
+
+/// Clone of the slot's attempt counts (plugin construction snapshot).
+pub fn retry_attempts_snapshot(slot: &MermaidRetrySlot) -> HashMap<u64, u32> {
+    retry_slot_lock(slot).attempts.clone()
+}
+
+/// Clone of the slot's expanded-source hashes (plugin snapshot).
+pub fn retry_expanded_snapshot(slot: &MermaidRetrySlot) -> HashSet<u64> {
+    retry_slot_lock(slot).expanded.clone()
+}
 
 /// Immutable theme snapshot feeding the plugin: prose font/size for holder
 /// scaling and text shaping, the `lh-ui-mermaid` pele token snapshot for
@@ -111,6 +211,15 @@ struct MermaidCaches {
     mermaid: MermaidCache,
     /// Outlined-route pixmaps keyed on SVG + theme + pixel/DPR bucket.
     raster: RasterCache,
+    /// Fresh retry outcomes keyed on `(source, attempt)` (D105): the
+    /// wrapper cache stores deterministic failures, so a Retry must
+    /// bypass it (`render_uncached`) exactly once per (source, attempt)
+    /// and memoize here so later frames reuse the re-attempt instead of
+    /// re-rendering per frame. Keyed on the full source string (not the
+    /// hash) so a hash collision can never alias two diagrams' retries.
+    /// Poison-tolerant like the other caches. Unbounded by design: one
+    /// entry per user Retry click on an error card.
+    retry_results: Mutex<HashMap<(String, u32), Arc<MermaidNodeData>>>,
 }
 
 fn shared_caches() -> Arc<MermaidCaches> {
@@ -120,6 +229,7 @@ fn shared_caches() -> Arc<MermaidCaches> {
             Arc::new(MermaidCaches {
                 mermaid: MermaidCache::with_default_capacity(),
                 raster: RasterCache::new(RASTER_CAPACITY),
+                retry_results: Mutex::new(HashMap::new()),
             })
         })
         .clone()
@@ -131,6 +241,10 @@ pub fn mermaid_plugin(snapshot: Arc<MermaidThemeSnapshot>) -> MermaidPlugin {
         snapshot,
         caches: shared_caches(),
         stage_open: None,
+        retry: None,
+        retry_attempts: HashMap::new(),
+        source_toggle: None,
+        expanded_sources: HashSet::new(),
     }
 }
 
@@ -189,6 +303,16 @@ fn hsla_to_rgba_bytes(color: Hsla) -> [u8; 4] {
 fn hsla_to_hex(color: Hsla) -> String {
     let [r, g, b, _a] = hsla_to_rgba_bytes(color);
     format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Stable identity of one diagram source for retry attempts and source
+/// disclosure state (app_view keys both on this hash, D105). FNV-1a over
+/// the exact fence body: identical sources share attempt/disclosure state
+/// across mounts (oracle state is per mounted card, `md-blocks.tsx:149`;
+/// shared-by-source is the documented simplification). Collision risk is
+/// the usual 64-bit hash trade-off.
+pub(crate) fn source_hash(source: &str) -> u64 {
+    fnv1a(source.as_bytes())
 }
 
 /// FNV-1a over bytes — deterministic across processes (math-plugin tex_hash
@@ -250,21 +374,10 @@ enum MermaidNodeData {
     Incomplete,
 }
 
-/// Claim one mermaid fence body: run it (or not, when the fence is still
-/// open) through the wrapper cache and keep the outcome as node data.
-fn claim_node(
-    source: &str,
-    fence_closed: bool,
-    snapshot: &MermaidThemeSnapshot,
-    caches: &MermaidCaches,
-) -> Arc<MermaidNodeData> {
-    if !fence_closed {
-        return Arc::new(MermaidNodeData::Incomplete);
-    }
-    let outcome = caches
-        .mermaid
-        .render(source, &snapshot.mermaid_theme, &RenderContext::default());
-    Arc::new(match &*outcome {
+/// Lower one wrapper outcome to node data (shared by the cached path and
+/// the uncached retry path so both build identical replay plans).
+fn node_data_from_outcome(outcome: &RenderOutcome) -> Arc<MermaidNodeData> {
+    Arc::new(match outcome {
         RenderOutcome::Rendered(rendered) => {
             let diagram = Arc::new((**rendered).clone());
             let plan = match (&diagram.route, &diagram.draw_list_typed) {
@@ -276,6 +389,63 @@ fn claim_node(
         RenderOutcome::Error(e) => MermaidNodeData::Error(Arc::new(e.clone())),
         RenderOutcome::IncompleteFence { .. } => MermaidNodeData::Incomplete,
     })
+}
+
+/// One fresh retry attempt (D105): render `source` bypassing the wrapper
+/// outcome cache (failures are cached there as deterministic — Retry must
+/// actually re-run, oracle `md-blocks.tsx:153-158` memo re-execution),
+/// memoized per `(source, attempt)` so repeated frames at the same
+/// attempt reuse the result. Used at parse time (`claim_node` with
+/// `attempt > 0`, fresh mounts) and at render time for already-parsed
+/// error nodes (gpui-base retains the parsed tree across equivalent
+/// plugin registrations, `state.rs:411-428`).
+fn retry_node_data(
+    caches: &MermaidCaches,
+    snapshot: &MermaidThemeSnapshot,
+    source: &str,
+    attempt: u32,
+) -> Arc<MermaidNodeData> {
+    let key = (source.to_string(), attempt);
+    if let Some(hit) = caches
+        .retry_results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return hit;
+    }
+    let outcome = render_uncached(source, &snapshot.mermaid_theme, &RenderContext::default());
+    let data = node_data_from_outcome(&outcome);
+    caches
+        .retry_results
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key, data.clone());
+    data
+}
+
+/// Claim one mermaid fence body: run it (or not, when the fence is still
+/// open) through the wrapper cache and keep the outcome as node data.
+/// `attempt > 0` (a user Retry bumped this source's count in app_view)
+/// routes through [`retry_node_data`] instead of the cache.
+fn claim_node(
+    source: &str,
+    fence_closed: bool,
+    snapshot: &MermaidThemeSnapshot,
+    caches: &MermaidCaches,
+    attempt: u32,
+) -> Arc<MermaidNodeData> {
+    if !fence_closed {
+        return Arc::new(MermaidNodeData::Incomplete);
+    }
+    if attempt > 0 {
+        return retry_node_data(caches, snapshot, source, attempt);
+    }
+    let outcome = caches
+        .mermaid
+        .render(source, &snapshot.mermaid_theme, &RenderContext::default());
+    node_data_from_outcome(&outcome)
 }
 
 /// Fenced source for copy/markdown parity (node text carries the bare
@@ -1286,12 +1456,35 @@ fn raster_image(
 // ─── Cards (oracle mermaid-error.tsx / md-blocks.tsx streaming shape) ──────
 
 /// Oracle `MermaidError` card shape (`mermaid-error.tsx:20-48`): title,
-/// mono message, source block, Retry. Retry is a disabled pill — plugin
-/// `render` has no view `Context` to re-trigger the parse through (see
-/// module docs); the source is always expanded (oracle `displayOnly`
-/// branch) because there is no disclosure state here either.
-fn error_card(snapshot: &MermaidThemeSnapshot, source: &str, message: &str) -> AnyElement {
-    v_flex()
+/// mono message, source block, Retry. Column/button behavior per the two
+/// oracle branches (D105):
+/// - Interactive (`retry` injected — every transcript/question construction
+///   site): the source sits collapsed behind the "Show diagram source"
+///   summary (`mermaid-error.tsx:37-44`) until the injected toggle expands
+///   it, and Retry is a live button invoking `retry(hash)` (oracle
+///   `onClick={retry}`, `:45-47`; the view bumps the attempt, which
+///   re-runs the render — `md-blocks.tsx:176`).
+/// - Inert (no callback injected; tests/pre-wiring): the pre-D105 interim
+///   shape — source always expanded (oracle `displayOnly` branch,
+///   `mermaid-error.tsx:33-36`) and Retry a disabled pill (no handler, no
+///   pointer cursor). No fake affordance.
+///
+/// `expanded` is the view's disclosure state for this source hash;
+/// without a toggle callback the source always shows (nothing can
+/// collapse it). Internal-gap cards (wrapper/plugin inconsistencies)
+/// share this shape and wiring.
+fn error_card(
+    snapshot: &MermaidThemeSnapshot,
+    source: &str,
+    message: &str,
+    element_id: &str,
+    retry: Option<MermaidRetryCallback>,
+    source_toggle: Option<MermaidSourceToggleCallback>,
+    expanded: bool,
+) -> AnyElement {
+    let hash = source_hash(source);
+    let show_source = expanded || source_toggle.is_none();
+    let mut card = v_flex()
         .w_full()
         .my_4()
         .rounded(px(12.0))
@@ -1314,16 +1507,27 @@ fn error_card(snapshot: &MermaidThemeSnapshot, source: &str, message: &str) -> A
                 .text_size(px(12.0))
                 .text_color(snapshot.muted)
                 .child(message.to_string()),
-        )
-        .child(
-            div()
-                .mt_2()
-                .font_family(snapshot.prose_font.clone())
-                .text_size(px(12.0))
-                .text_color(snapshot.muted)
-                .child("Show diagram source"),
-        )
-        .child(
+        );
+    // Source disclosure summary (oracle `<details><summary>`, :37-40).
+    let mut summary = div()
+        .id(ElementId::Name(
+            format!("{element_id}-src-toggle").into(),
+        ))
+        .mt_2()
+        .font_family(snapshot.prose_font.clone())
+        .text_size(px(12.0))
+        .text_color(snapshot.muted);
+    if let Some(toggle) = &source_toggle {
+        let toggle = toggle.clone();
+        summary = summary.cursor_pointer().on_click(move |event, _, cx| {
+            if event.standard_click() {
+                toggle(hash, cx);
+            }
+        });
+    }
+    card = card.child(summary.child("Show diagram source"));
+    if show_source {
+        card = card.child(
             div()
                 .w_full()
                 .rounded(px(8.0))
@@ -1333,23 +1537,32 @@ fn error_card(snapshot: &MermaidThemeSnapshot, source: &str, message: &str) -> A
                 .text_size(px(12.0))
                 .text_color(snapshot.fg)
                 .child(source.to_string()),
-        )
-        .child(
-            h_flex().mt_3().child(
-                div()
-                    .opacity(0.45)
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(snapshot.border)
-                    .bg(snapshot.surface)
-                    .px_3()
-                    .py_1p5()
-                    .font_family(snapshot.prose_font.clone())
-                    .text_size(px(12.5))
-                    .text_color(snapshot.fg)
-                    .child("Retry"),
-            ),
-        )
+        );
+    }
+    // Retry pill (oracle `Button` outline sm, :45-47): live only with an
+    // injected callback; inert (dimmed, no handler/cursor) otherwise.
+    let mut pill = div()
+        .id(ElementId::Name(format!("{element_id}-retry").into()))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(snapshot.border)
+        .bg(snapshot.surface)
+        .px_3()
+        .py_1p5()
+        .font_family(snapshot.prose_font.clone())
+        .text_size(px(12.5))
+        .text_color(snapshot.fg);
+    if let Some(retry) = &retry {
+        let retry = retry.clone();
+        pill = pill.cursor_pointer().on_click(move |event, _, cx| {
+            if event.standard_click() {
+                retry(hash, cx);
+            }
+        });
+    } else {
+        pill = pill.opacity(0.45);
+    }
+    card.child(h_flex().mt_3().child(pill.child("Retry")))
         .into_any_element()
 }
 
@@ -1386,6 +1599,20 @@ pub struct MermaidPlugin {
     /// (deviation D105 seam). `None` = pre-wiring behavior: the
     /// diagram renders exactly as before, with no click target.
     stage_open: Option<StageOpenCallback>,
+    /// D105: injected retry callback (same WeakEntity pattern). `None` =
+    /// inert Retry pill (pre-wiring behavior).
+    retry: Option<MermaidRetryCallback>,
+    /// D105: snapshot of the view's per-source-hash attempt counts at
+    /// construction time. `attempt_for(source) > 0` routes the claim —
+    /// and the render of an already-parsed error node — through the
+    /// uncached retry path at that attempt.
+    retry_attempts: HashMap<u64, u32>,
+    /// D105: injected source-disclosure toggle (oracle `<details>`).
+    /// `None` = source always expanded.
+    source_toggle: Option<MermaidSourceToggleCallback>,
+    /// D105: snapshot of the view's expanded-source hashes at
+    /// construction time (see `retry_attempts`).
+    expanded_sources: HashSet<u64>,
 }
 
 impl MermaidPlugin {
@@ -1396,6 +1623,61 @@ impl MermaidPlugin {
     pub fn with_stage_open(mut self, callback: StageOpenCallback) -> Self {
         self.stage_open = Some(callback);
         self
+    }
+
+    /// Attach the error-card Retry callback plus the view's current
+    /// attempt-count snapshot (builder; construction sites chain it
+    /// after `with_stage_open`). parity: D105 — oracle
+    /// `retry={() => setAttempt((a) => a + 1)}` (`md-blocks.tsx:176`);
+    /// the callback receives the diagram's [`source_hash`].
+    pub fn with_retry(
+        mut self,
+        callback: MermaidRetryCallback,
+        attempts: HashMap<u64, u32>,
+    ) -> Self {
+        self.retry = Some(callback);
+        self.retry_attempts = attempts;
+        self
+    }
+
+    /// Attach the error-card source-disclosure toggle plus the view's
+    /// current expanded-source snapshot (builder; construction sites
+    /// chain it after `with_retry`). parity: D105 — oracle `<details>`
+    /// disclosure (`mermaid-error.tsx:37-44`).
+    pub fn with_source_toggle(
+        mut self,
+        callback: MermaidSourceToggleCallback,
+        expanded: HashSet<u64>,
+    ) -> Self {
+        self.source_toggle = Some(callback);
+        self.expanded_sources = expanded;
+        self
+    }
+
+    /// Current Retry attempt for one diagram source (0 = never retried).
+    fn attempt_for(&self, source: &str) -> u32 {
+        self.retry_attempts
+            .get(&source_hash(source))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether the view currently shows this source expanded.
+    fn is_source_expanded(&self, source: &str) -> bool {
+        self.expanded_sources.contains(&source_hash(source))
+    }
+
+    /// Error card with this instance's D105 wiring (retry + disclosure).
+    fn error_card(&self, source: &str, message: &str, element_id: &str) -> AnyElement {
+        error_card(
+            &self.snapshot,
+            source,
+            message,
+            element_id,
+            self.retry.clone(),
+            self.source_toggle.clone(),
+            self.is_source_expanded(source),
+        )
     }
 }
 
@@ -1417,19 +1699,19 @@ impl MermaidPlugin {
                     // Wrapper guarantees typed+plan together on this route;
                     // a gap here is an internal inconsistency, shown as an
                     // honest error card rather than a blank hole.
-                    return error_card(
-                        &self.snapshot,
+                    return self.error_card(
                         &diagram.source,
                         "draw-list payload unavailable",
+                        &element_id,
                     );
                 };
                 let [vb_x, vb_y, vb_w, vb_h] = plan.view_box;
                 let _ = (vb_x, vb_y);
                 if !(vb_w.is_finite() && vb_h.is_finite() && vb_w > 0.0 && vb_h > 0.0) {
-                    return error_card(
-                        &self.snapshot,
+                    return self.error_card(
                         &diagram.source,
                         "draw-list payload carries no usable viewBox",
+                        &element_id,
                     );
                 }
                 let cap = holder_cap_px(diagram.holder_em(), self.snapshot.prose_size);
@@ -1476,10 +1758,10 @@ impl MermaidPlugin {
             }
             RenderRoute::OutlinedSvg => {
                 let Some(svg) = diagram.outlined_svg.as_deref() else {
-                    return error_card(
-                        &self.snapshot,
+                    return self.error_card(
                         &diagram.source,
                         "outlined-svg payload unavailable",
+                        &element_id,
                     );
                 };
                 let vb = diagram.view_box;
@@ -1489,10 +1771,10 @@ impl MermaidPlugin {
                     && vb.width > 0.0
                     && vb.height > 0.0)
                 {
-                    return error_card(
-                        &self.snapshot,
+                    return self.error_card(
                         &diagram.source,
                         "outlined-svg payload carries no usable viewBox",
+                        &element_id,
                     );
                 }
                 let cap = holder_cap_px(diagram.holder_em(), self.snapshot.prose_size);
@@ -1511,10 +1793,10 @@ impl MermaidPlugin {
                             )
                             .into_any_element()
                     }
-                    None => error_card(
-                        &self.snapshot,
+                    None => self.error_card(
                         &diagram.source,
                         "diagram failed to rasterize",
+                        &element_id,
                     ),
                 }
             }
@@ -1545,7 +1827,15 @@ impl MarkdownPlugin for MermaidPlugin {
             return None;
         }
         let closed = fence_is_closed(cx.node_source(node));
-        let data = claim_node(&code.value, closed, &self.snapshot, &self.caches);
+        // D105: a retried source claims through the uncached retry path at
+        // its current attempt (fresh mounts / reparses after a bump).
+        let data = claim_node(
+            &code.value,
+            closed,
+            &self.snapshot,
+            &self.caches,
+            self.attempt_for(&code.value),
+        );
         Some(
             MarkdownNode::new(MERMAID_NAME, data)
                 .text(code.value.clone())
@@ -1563,7 +1853,34 @@ impl MarkdownPlugin for MermaidPlugin {
                 MermaidNodeData::Rendered(diagram, plan) => {
                     self.rendered_element(diagram, plan.as_ref(), element_id, window)
                 }
-                MermaidNodeData::Error(e) => error_card(&self.snapshot, &e.source, &e.message),
+                MermaidNodeData::Error(e) => {
+                    // D105 render-time re-attempt: gpui-base retains the
+                    // parsed tree across equivalent plugin registrations
+                    // (state.rs:411-428), so a Retry bump on an already-
+                    // parsed node never re-runs `parse`. Re-attempt here,
+                    // once per (source, attempt), via the memoized
+                    // uncached path; a success paints the diagram, a
+                    // fresh failure repaints the card with the new
+                    // message. parity: oracle attempt bump re-executes
+                    // the render memo (md-blocks.tsx:153-158,176).
+                    let attempt = self.attempt_for(&e.source);
+                    if attempt == 0 {
+                        self.error_card(&e.source, &e.message, &element_id)
+                    } else {
+                        match &*retry_node_data(&self.caches, &self.snapshot, &e.source, attempt) {
+                            MermaidNodeData::Rendered(diagram, plan) => self.rendered_element(
+                                diagram,
+                                plan.as_ref(),
+                                element_id,
+                                window,
+                            ),
+                            MermaidNodeData::Error(e2) => {
+                                self.error_card(&e2.source, &e2.message, &element_id)
+                            }
+                            MermaidNodeData::Incomplete => skeleton_element(&self.snapshot),
+                        }
+                    }
+                }
                 MermaidNodeData::Incomplete => skeleton_element(&self.snapshot),
             },
             None => div()
@@ -1580,9 +1897,12 @@ mod tests {
     // Explicit imports only: `use super::*` would pull the `gpui_kit::*`
     // glob (incl. GPUI's `#[test]` macro) into scope and shadow std's.
     use super::{
-        anchor_x, baseline_y, build_paint, dpr_bucket, draw_color_to_hsla, fence_is_closed, fnv1a,
-        font_for_style, holder_cap_px, hsla_to_hex, identity_transform, plan_draw_list, raster_key,
-        replay_box_size, Affine, Cmd, MermaidCaches, PlannedOp, RasterCache,
+        anchor_x, baseline_y, build_paint, claim_node, dpr_bucket, draw_color_to_hsla,
+        fence_is_closed, fnv1a, font_for_style, holder_cap_px, hsla_to_hex, identity_transform,
+        bump_retry_attempt, mermaid_plugin, new_retry_slot, plan_draw_list, raster_key,
+        replay_box_size, retry_attempts_snapshot, retry_expanded_snapshot, retry_node_data,
+        source_hash, toggle_retry_expanded, Affine, Cmd, MermaidCaches, MermaidNodeData,
+        MermaidThemeSnapshot, PlannedOp, RasterCache,
     };
     use gpui_kit::{FontStyle, FontWeight, Hsla, Rgba};
     use lh_ui_mermaid::draw_list::{
@@ -1595,6 +1915,7 @@ mod tests {
         MermaidCaches {
             mermaid: MermaidCache::new(8),
             raster: RasterCache::new(8),
+            retry_results: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -2014,5 +2335,343 @@ mod tests {
         };
         assert_eq!(rot.scale(), 1.0);
         assert_eq!(rot.apply([1.0, 0.0]), [0.0, 1.0]);
+    }
+
+    fn test_snapshot() -> std::sync::Arc<MermaidThemeSnapshot> {
+        let ink: Hsla = Rgba {
+            r: 0.1,
+            g: 0.1,
+            b: 0.1,
+            a: 1.0,
+        }
+        .into();
+        std::sync::Arc::new(MermaidThemeSnapshot {
+            prose_size: 16.0,
+            prose_font: "Inter".into(),
+            mono_font: "monospace".into(),
+            mermaid_theme: lh_ui_mermaid::MermaidTheme::default(),
+            fg: ink,
+            muted: ink,
+            border: ink,
+            surface: ink,
+            error: ink,
+        })
+    }
+
+    // parity: D105 — oracle Retry bumps the attempt and re-executes the
+    // render (md-blocks.tsx:149,153-158,176); the wrapper cache stores
+    // deterministic failures (cache.rs:11-13), so a retry must bypass it
+    // and memoize once per (source, attempt). The click dispatch itself
+    // is GPUI `on_click` (no headless window harness in lh-app tests —
+    // stage_open_request precedent above), so the bypass/memoize/lookup
+    // mechanics are pinned here instead.
+    #[test]
+    fn retry_bypasses_wrapper_cache_and_memoizes_per_attempt() {
+        use std::sync::Arc;
+
+        let snapshot = test_snapshot();
+        let caches = caches();
+        let bad = "not a diagram @@@\nA --> B";
+        let good = "flowchart LR\nA --> B";
+
+        // Attempt 0: normal cached path stores the deterministic failure.
+        let first = claim_node(bad, true, &snapshot, &caches, 0);
+        assert!(
+            matches!(&*first, MermaidNodeData::Error(_)),
+            "bad source must error at attempt 0"
+        );
+        assert_eq!(caches.mermaid.len(), 1, "attempt 0 caches the outcome");
+
+        // Attempt 1: fresh uncached re-render; the wrapper cache is
+        // neither read for the verdict (same Arc would come back) nor
+        // written (len unchanged), and the result memoizes per attempt.
+        let retry1 = retry_node_data(&caches, &snapshot, bad, 1);
+        assert!(matches!(&*retry1, MermaidNodeData::Error(_)));
+        assert_eq!(
+            caches.mermaid.len(),
+            1,
+            "retry must bypass the wrapper cache entirely"
+        );
+        let retry1_again = retry_node_data(&caches, &snapshot, bad, 1);
+        assert!(
+            Arc::ptr_eq(&retry1, &retry1_again),
+            "same (source, attempt) reuses the memoized re-render"
+        );
+        let retry2 = retry_node_data(&caches, &snapshot, bad, 2);
+        assert!(
+            !Arc::ptr_eq(&retry1, &retry2),
+            "a new attempt re-renders fresh"
+        );
+
+        // Parse-time claim at attempt > 0 lands on the same retry path.
+        let claimed = claim_node(bad, true, &snapshot, &caches, 1);
+        assert!(Arc::ptr_eq(&claimed, &retry1));
+        // A good source renders through the retry path too.
+        let rendered = claim_node(good, true, &snapshot, &caches, 1);
+        assert!(
+            matches!(&*rendered, MermaidNodeData::Rendered(..)),
+            "good source must render at attempt 1"
+        );
+        // Source-hash identity: stable, and distinct across sources.
+        assert_eq!(source_hash(bad), source_hash(bad));
+        assert_ne!(source_hash(bad), source_hash(good));
+    }
+
+    #[test]
+    fn retry_snapshot_lookup_keys_attempts_and_expansion_by_source() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+
+        let retried = "flowchart LR\nbad ^^^\nA --> B";
+        let expanded = "flowchart LR\nA --> B";
+        let retry_cb: super::MermaidRetryCallback = Arc::new(|_, _| {});
+        let toggle_cb: super::MermaidSourceToggleCallback = Arc::new(|_, _| {});
+        let plugin = mermaid_plugin(test_snapshot())
+            .with_retry(retry_cb, HashMap::from([(source_hash(retried), 3)]))
+            .with_source_toggle(toggle_cb, HashSet::from([source_hash(expanded)]));
+        assert_eq!(plugin.attempt_for(retried), 3);
+        assert_eq!(plugin.attempt_for(expanded), 0, "untouched source: no retry");
+        assert!(plugin.is_source_expanded(expanded));
+        assert!(!plugin.is_source_expanded(retried));
+        assert!(plugin.retry.is_some(), "Retry enabled only with a callback");
+    }
+
+    // parity: D105 render-safety fix — snapshots/bumps go through the
+    // shared slot (registered as a gpui Global), never a view-entity
+    // read during render. Pin the slot mechanics the getters and click
+    // callbacks compose: bump counts per hash, toggle flips membership,
+    // snapshots clone exactly what a later plugin instance would see.
+    #[test]
+    fn retry_slot_bump_toggle_snapshot_roundtrip() {
+        use std::collections::{HashMap, HashSet};
+
+        let slot = new_retry_slot();
+        let a = source_hash("flowchart LR\nA --> B");
+        let b = source_hash("flowchart LR\nC --> D");
+        assert!(retry_attempts_snapshot(&slot).is_empty());
+        assert!(retry_expanded_snapshot(&slot).is_empty());
+
+        bump_retry_attempt(&slot, a);
+        bump_retry_attempt(&slot, a);
+        bump_retry_attempt(&slot, b);
+        assert_eq!(
+            retry_attempts_snapshot(&slot),
+            HashMap::from([(a, 2), (b, 1)]),
+            "attempts accumulate per source hash (oracle setAttempt)"
+        );
+
+        toggle_retry_expanded(&slot, a);
+        assert_eq!(retry_expanded_snapshot(&slot), HashSet::from([a]));
+        toggle_retry_expanded(&slot, a);
+        assert!(
+            retry_expanded_snapshot(&slot).is_empty(),
+            "second toggle collapses again (oracle <details>)"
+        );
+        // Attempts are untouched by disclosure toggles.
+        assert_eq!(retry_attempts_snapshot(&slot).len(), 2);
+    }
+
+    /// Measured replay-exposure census (D100/D102/D106 re-check): counts
+    /// over the in-tree corpus battery (contract.rs sources + spike
+    /// shapes: TeX, CJK, ER, gantt, pie, outlined families) of the
+    /// DrawList features GPUI replay cannot honor exactly — `textLength`
+    /// on multi-run items (D106 force-width is single-run only), clips
+    /// of every kind (D102: no clip-path primitive), and rotated/sheared
+    /// group transforms carrying text (D106 anchor-only). D100 proxy:
+    /// text items with a layout `reserved_bounds` (the fixed boxes GPUI
+    /// re-shapes into). Rotation = a transform column with a nonzero
+    /// off-diagonal (pure axis-aligned scale/translate is exact).
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct ExposureCounts {
+        diagrams: usize,
+        draw_list_diagrams: usize,
+        outlined_diagrams: usize,
+        error_diagrams: usize,
+        text_items: usize,
+        text_with_reserved_bounds: usize,
+        text_length_items: usize,
+        text_length_multi_run: usize,
+        diagrams_with_text_length: usize,
+        group_clips: usize,
+        path_clip_items: usize,
+        windowed_items: usize,
+        edge_layer_clip_slots: usize,
+        edge_layer_rows: usize,
+        diagrams_with_clips: usize,
+        transformed_groups: usize,
+        transformed_groups_with_text: usize,
+        transformed_text_groups_scaled: usize,
+        rotated_groups: usize,
+        rotated_groups_with_text: usize,
+        diagrams_with_rotated_groups: usize,
+    }
+
+    fn exposure_counts(dl: &DrawList, counts: &mut ExposureCounts) {
+        use lh_ui_mermaid::draw_list::DrawItem;
+
+        counts.draw_list_diagrams += 1;
+        let mut has_text_length = false;
+        let mut has_clip = false;
+        let mut has_rotated = false;
+        for group in dl.groups() {
+            let effects = group.effects;
+            if effects.and_then(|e| e.clip).is_some() {
+                counts.group_clips += 1;
+                has_clip = true;
+            }
+            let group_has_text = group
+                .items
+                .iter()
+                .any(|i| matches!(i, DrawItem::Text(_) | DrawItem::TextRuns(_)));
+            if let Some(t) = effects.and_then(|e| e.transform) {
+                counts.transformed_groups += 1;
+                if group_has_text {
+                    counts.transformed_groups_with_text += 1;
+                    // Replay maps the anchor per-point but shapes glyphs at
+                    // `style.size × holder scale` — a group column length
+                    // other than 1 would scale the oracle's glyphs.
+                    let [[xx, xy], [yx, yy]] = t.columns;
+                    let len0 = (xx * xx + xy * xy).sqrt();
+                    let len1 = (yx * yx + yy * yy).sqrt();
+                    if (len0 - 1.0).abs() > 1e-9 || (len1 - 1.0).abs() > 1e-9 {
+                        counts.transformed_text_groups_scaled += 1;
+                    }
+                }
+                let [[_, xy], [yx, _]] = t.columns;
+                if xy != 0.0 || yx != 0.0 {
+                    counts.rotated_groups += 1;
+                    has_rotated = true;
+                    if group_has_text {
+                        counts.rotated_groups_with_text += 1;
+                    }
+                }
+            }
+            for item in &group.items {
+                match item {
+                    DrawItem::Text(text) => {
+                        counts.text_items += 1;
+                        if text.reserved_bounds.is_some() {
+                            counts.text_with_reserved_bounds += 1;
+                        }
+                    }
+                    DrawItem::TextRuns(runs) => {
+                        counts.text_items += 1;
+                        if runs.reserved_bounds.is_some() {
+                            counts.text_with_reserved_bounds += 1;
+                        }
+                        if runs.text_length.is_some() {
+                            counts.text_length_items += 1;
+                            has_text_length = true;
+                            if runs.runs.len() > 1 {
+                                counts.text_length_multi_run += 1;
+                            }
+                        }
+                    }
+                    DrawItem::Path(path) => {
+                        if !path.clips.is_empty() {
+                            counts.path_clip_items += 1;
+                            has_clip = true;
+                        }
+                    }
+                    DrawItem::WindowedPath { path, .. } => {
+                        counts.windowed_items += 1;
+                        has_clip = true;
+                        if !path.clips.is_empty() {
+                            counts.path_clip_items += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let layers = dl.edge_layers();
+        counts.edge_layer_clip_slots += layers.clips.iter().filter(|c| c.is_some()).count();
+        counts.edge_layer_rows += layers.paths.iter().map(Vec::len).sum::<usize>();
+        if !layers.clips.is_empty() || !layers.paths.is_empty() {
+            has_clip = true;
+        }
+        if has_text_length {
+            counts.diagrams_with_text_length += 1;
+        }
+        if has_clip {
+            counts.diagrams_with_clips += 1;
+        }
+        if has_rotated {
+            counts.diagrams_with_rotated_groups += 1;
+        }
+    }
+
+    // parity: D100/D102/D106 exposure over the in-tree corpus (contract.rs
+    // sources; spec/spikes/mermaid-gpui.md §3/§5 probe census was
+    // 2 math clips / 0 windowed / textLength null / transforms null over
+    // 3 payloads). Numbers pinned when measured — a jump here means the
+    // corresponding deviation grew and must be re-worded.
+    #[test]
+    fn corpus_exposure_counts() {
+        use lh_ui_mermaid::{RenderContext, RenderOutcome, RenderRoute};
+
+        let battery: &[(&str, &str)] = &[
+            ("flowchart-lr", "flowchart LR\nA[Start] --> B[Done]\nB --> C{Cond}\nC --> D[End]"),
+            ("flowchart-td-vis", "flowchart TD\n    A[Start] --> B{Math ok?}\n    B -->|yes| C[Render block]\n    B -->|no| D[Fallback text]\n    C --> E[Done]"),
+            ("sequence", "sequenceDiagram\nAlice->>Bob: Hello\nBob-->>Alice: Hi"),
+            ("class", "classDiagram\nclass Animal\nAnimal : +int age\nclass Dog\nAnimal <|-- Dog"),
+            ("state", "stateDiagram-v2\n[*] --> Still\nStill --> [*]"),
+            ("er", "erDiagram\nCUSTOMER ||--o{ ORDER : places\nORDER ||--|{ ITEM : contains"),
+            ("tex", "flowchart LR\nA[\"$$\\frac{a}{b}$$\"] --> B"),
+            ("cjk", "flowchart LR\nA[\"漢字漢字 🎉 emoji\"] --> B"),
+            ("gantt", "gantt\ntitle A\n    dateFormat YYYY-MM-DD\n    section S\n    Task a1, 2024-01-01, 30d"),
+            ("pie", "pie title Pets\n    \"Dogs\" : 386\n    \"Cats\" : 85"),
+            ("mindmap", "mindmap\n  root((mind))\n    A\n    B"),
+            ("block", "block-beta\ncolumns 2\nA B\nC D"),
+            ("sankey", "sankey-beta\nA,B,10\nB,C,5"),
+        ];
+        let theme = lh_ui_mermaid::MermaidTheme::default();
+        let ctx = RenderContext::default();
+        let mut counts = ExposureCounts::default();
+        for (name, source) in battery {
+            counts.diagrams += 1;
+            match lh_ui_mermaid::render(source, &theme, &ctx) {
+                RenderOutcome::Rendered(r) => match (&r.route, &r.draw_list_typed) {
+                    (RenderRoute::DrawList, Some(dl)) => exposure_counts(dl, &mut counts),
+                    _ => counts.outlined_diagrams += 1,
+                },
+                RenderOutcome::Error(_) => {
+                    counts.error_diagrams += 1;
+                    println!("exposure battery: {name} errored");
+                }
+                RenderOutcome::IncompleteFence { .. } => {
+                    counts.error_diagrams += 1;
+                    println!("exposure battery: {name} incomplete");
+                }
+            }
+        }
+        println!("exposure counts: {counts:?}");
+        assert_eq!(
+            counts,
+            ExposureCounts {
+                diagrams: 13,
+                draw_list_diagrams: 9,
+                outlined_diagrams: 3,
+                error_diagrams: 1,
+                text_items: 34,
+                text_with_reserved_bounds: 25,
+                text_length_items: 0,
+                text_length_multi_run: 0,
+                diagrams_with_text_length: 0,
+                group_clips: 1,
+                path_clip_items: 22,
+                windowed_items: 5,
+                edge_layer_clip_slots: 0,
+                edge_layer_rows: 0,
+                diagrams_with_clips: 8,
+                transformed_groups: 11,
+                transformed_groups_with_text: 6,
+                transformed_text_groups_scaled: 0,
+                rotated_groups: 0,
+                rotated_groups_with_text: 0,
+                diagrams_with_rotated_groups: 0,
+            },
+            "D100/D102/D106 exposure census drifted — re-measure and re-word deviations"
+        );
     }
 }

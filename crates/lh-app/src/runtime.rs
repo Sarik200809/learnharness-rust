@@ -10,6 +10,7 @@ use std::thread;
 
 use lh_core::question::QuestionAnswer;
 use lh_core::settings::Settings;
+use lh_server::local_stt::LocalSttStatus;
 use lh_server::{
     App, AppConfig, AppError, AppEvent, Appearance, ChatSummary, ModelInfo, SessionView,
     SettingsSummary,
@@ -64,6 +65,14 @@ pub enum UiEvent {
     // `crate::graph_view::project_graph_view`; Err = `AppError` text).
     // parity: `fetch("/api/graph")` (`graph-view.tsx:1113-1124`).
     GraphLoaded(Result<serde_json::Value, String>),
+    // ─── STT4row ─── Parakeet model download/remove action finished
+    // (Ok = the immediate status echo; Err = the backend `SttError`
+    // message, or the oracle action-failure line while the backend is
+    // still starting). Status polls are synchronous reads instead
+    // (`parakeet_model_status` below), so they never travel this event.
+    // parity: `fetch("/api/stt/local/model")`
+    // (`components/settings/dictation-settings.tsx:116-132`).
+    ParakeetModelLoaded(Result<LocalSttStatus, String>),
 }
 
 /// Thread-safe handle to the background Tokio runtime and in-process [`App`].
@@ -472,6 +481,68 @@ impl BackendBridge {
         self.handle.spawn(async move {
             let res = app.graph_view().map_err(|e| e.to_string());
             let _ = tx.send(UiEvent::GraphLoaded(res));
+        });
+    }
+
+    // ─── STT4row ─── Parakeet local-model status (sync read) and
+    // download/remove actions (async, on this bridge's Tokio handle:
+    // both `App` wrappers `tokio::spawn` internally, so neither may run
+    // on the GPUI thread). The status read mirrors the oracle's 1 s
+    // `GET /api/stt/local` poll (`dictation-settings.tsx:97-115`) over
+    // the in-process `App::parakeet_model_status()` — a lock plus four
+    // `lstat`s, the same read `dictation_snapshot` already makes
+    // synchronously at record-start. `None` while the backend is still
+    // starting; the settings poll maps that to the oracle poll-failure
+    // line ("Could not check speech model", `:110`).
+    // parity: learnharness/components/settings/dictation-settings.tsx:97-115 — spec spike parakeet §1.3
+    pub fn parakeet_model_status(&self) -> Option<LocalSttStatus> {
+        self.current_app().map(|a| a.parakeet_model_status())
+    }
+
+    /// Start the Parakeet model download fire-and-forget (oracle POST
+    /// `/api/stt/local/model`, `dictation-settings.tsx:136`): the
+    /// immediate status echo (or the `409` removal-in-progress message)
+    /// returns as [`UiEvent::ParakeetModelLoaded`]; download failures
+    /// themselves surface only in later status polls.
+    /// parity: learnharness/components/settings/dictation-settings.tsx:116-125 — spec spike parakeet §1.3
+    pub fn download_parakeet_model(&self) {
+        let tx = self.tx.clone();
+        let Some(app) = self.current_app() else {
+            let _ = tx.send(UiEvent::ParakeetModelLoaded(Err(
+                "Could not change speech model".into()
+            )));
+            return;
+        };
+        self.handle.spawn(async move {
+            let res = app
+                .parakeet_model_download()
+                .map_err(|e| e.message().to_string());
+            let _ = tx.send(UiEvent::ParakeetModelLoaded(res));
+        });
+    }
+
+    /// Remove the Parakeet model — and, while a download runs, cancel
+    /// it: the oracle's single button issues DELETE for both the
+    /// downloading ("Cancel") and ready ("Remove") states
+    /// (`dictation-settings.tsx:136-137`), and the backend removal
+    /// aborts the active download (no `lastError` recorded for a user
+    /// cancellation). Success echoes the missing status; filesystem
+    /// failure carries the TS `500` string.
+    /// parity: learnharness/components/settings/dictation-settings.tsx:136-137 — spec spike parakeet §1.3
+    pub fn remove_parakeet_model(&self) {
+        let tx = self.tx.clone();
+        let Some(app) = self.current_app() else {
+            let _ = tx.send(UiEvent::ParakeetModelLoaded(Err(
+                "Could not change speech model".into()
+            )));
+            return;
+        };
+        self.handle.spawn(async move {
+            let res = app
+                .parakeet_model_remove()
+                .await
+                .map_err(|e| e.message().to_string());
+            let _ = tx.send(UiEvent::ParakeetModelLoaded(res));
         });
     }
 
