@@ -703,6 +703,39 @@ impl LabelMeasure for GpuiLabelMeasure {
     }
 }
 
+// ─── Popup card sizing (definite-height contract) ────────────────────────────
+
+/// Popup card width in px (transcript.rs shell). The card's height
+/// must be **definite** (`PLAN_POPUP_CARD_H`), not merely capped:
+/// the body/viewport are `flex_1` chains whose only children are
+/// absolutely positioned, so inside an auto-height card they collapse
+/// to zero height — the measuring canvas then reports h=0,
+/// `StageViewport::on_resize` never fits, `settled` stays false and
+/// the settled-opacity gate hides the DAG forever (proven by VIS3
+/// pointer-injection capture, 2026-12-11: header-only ~80px card).
+pub const PLAN_POPUP_CARD_W: f32 = 640.0;
+/// Popup card height in px (the pre-existing `max-h 560` shell size,
+/// now also the definite height; capped by `max_h_full` against the
+/// backdrop on short windows).
+pub const PLAN_POPUP_CARD_H: f32 = 560.0;
+/// Popup header row height in px (transcript.rs shell).
+pub const PLAN_POPUP_HEADER_H: f32 = 52.0;
+/// Popup body padding in px on every side (`p_3` in transcript.rs).
+pub const PLAN_POPUP_BODY_PAD: f32 = 12.0;
+
+/// Nominal definite viewport size inside the fixed card: card minus
+/// header row and body padding on both axes. Borders (1px card +
+/// viewport) are absorbed by the flex chain; the measuring canvas
+/// remains the runtime source of truth for the fit — this budget
+/// only pins that the definite-size arithmetic is positive and
+/// consistent with the shell constants.
+pub fn popup_viewport_nominal_px() -> (f32, f32) {
+    (
+        PLAN_POPUP_CARD_W - 2.0 * PLAN_POPUP_BODY_PAD,
+        PLAN_POPUP_CARD_H - PLAN_POPUP_HEADER_H - 2.0 * PLAN_POPUP_BODY_PAD,
+    )
+}
+
 // ─── Popup stage state ────────────────────────────────────────────────────────
 
 /// Live popup pan/zoom state owned by app_view (oracle `PlanPopup`
@@ -1025,7 +1058,8 @@ mod tests {
     // glob (incl. GPUI's #[test] macro) into scope (stage.rs precedent).
     use super::{
         build_plan_paint, edge_dim, end_tangent_angle, node_tokens, parse_path_d,
-        plan_canvas_element, plan_node_status, Ink, PathSeg, PlanNodeInput,
+        plan_canvas_element, plan_node_status, popup_viewport_nominal_px, Ink, PathSeg,
+        PlanNodeInput, PlanStage, PLAN_POPUP_CARD_H, PLAN_POPUP_CARD_W, PLAN_POPUP_HEADER_H,
     };
     use lh_core::plan::{PlanEdge, PlanNodeStatus};
     use lh_core::plan_layout::{LayoutPoint, CHART_MEASURE, GRAPH_PAD};
@@ -1287,7 +1321,10 @@ mod tests {
         let cap = paint.inline_cap_px(16.0);
         let aspect = paint.aspect().unwrap();
         let h = paint.inline_holder_height_px(16.0);
-        assert!((h - cap / aspect).abs() < 1e-3, "h={h} cap={cap} aspect={aspect}");
+        assert!(
+            (h - cap / aspect).abs() < 1e-3,
+            "h={h} cap={cap} aspect={aspect}"
+        );
         // vb 112x336 at textCap 16 over fontSize 11: cap = 112*16/11,
         // height = 336*16/11.
         assert!((cap - 112.0 * 16.0 / 11.0).abs() < 1e-3, "cap={cap}");
@@ -1375,6 +1412,45 @@ mod tests {
         );
         assert_eq!(ghost.nodes.len(), 2);
         assert!(ghost.edges.is_empty());
+    }
+
+    // VIS3 regression (2026-12-11): the popup card must carry a
+    // definite height or the flex_1 body collapses to h=0, the
+    // measuring canvas reports zero height, no fit ever applies and
+    // the settled gate hides the DAG. Pin the size budget the shell
+    // constants promise (transcript.rs card/header/body padding).
+    #[test]
+    fn popup_card_definite_size_budget() {
+        assert_eq!(PLAN_POPUP_CARD_W, 640.0);
+        assert_eq!(PLAN_POPUP_CARD_H, 560.0);
+        assert_eq!(PLAN_POPUP_HEADER_H, 52.0);
+        let (w, h) = popup_viewport_nominal_px();
+        assert_eq!((w, h), (616.0, 484.0));
+        assert!(w > 0.0 && h > 0.0);
+    }
+
+    // VIS3 regression: PlanStage size delivery — a zero-height
+    // measure (collapsed shell) must NOT settle; the first definite
+    // measure fits and settles (stage.rs on_resize/apply_fit law).
+    #[test]
+    fn plan_stage_sync_delivers_fit_only_after_nonzero_measure() {
+        use lh_core::pan_zoom::Size;
+
+        let mut stage = PlanStage::new(Size { w: 800.0, h: 400.0 });
+        {
+            let mut guard = stage.bounds.lock().unwrap();
+            assert!(guard.record(10.0, 20.0, 616.0, 0.0));
+        }
+        assert!(!stage.sync_size());
+        assert!(!stage.viewport.settled());
+
+        {
+            let mut guard = stage.bounds.lock().unwrap();
+            assert!(guard.record(10.0, 20.0, 616.0, 484.0));
+        }
+        assert!(stage.sync_size());
+        assert!(stage.viewport.settled());
+        assert!(stage.viewport.at_floor());
     }
 
     // Canvas element construction is window-free (element only);

@@ -17,7 +17,9 @@
 // deviation expanding D10, owner ratification OD-1 outstanding): the
 // subscription dispatch substrate is sidecar-resident —
 // subscription-cycle.mjs / chatgpt-bridge.mjs / chatgpt-stream.mjs /
-// chatgpt-owner.mjs — because its load-bearing invariants (event
+// chatgpt-owner.mjs (S2a) + native-bridge.mjs / native-stream.mjs /
+// native-owner.mjs (S2b, the two native logical ids) — because its
+// load-bearing invariants (event
 // hold/release ordering, commit-before-fetch, foreground resume,
 // denial tables) are process-local in TS and cannot be re-derived
 // across this JSON seam without invention (spike §1.5 Option A).
@@ -44,8 +46,12 @@ import { ChatGPTBridge } from "./chatgpt-bridge.mjs";
 import { createFileChatGPTttOwner, chatGPTCredentialsPath } from "./chatgpt-owner.mjs";
 import { chatGPTStream } from "./chatgpt-stream.mjs";
 import { SubscriptionRequestCycle } from "./subscription-cycle.mjs";
+import { NativeSubscriptionBridge, nativeSubscriptionId } from "./native-bridge.mjs";
+import { createFileNativeOwner, nativeCredentialsPath } from "./native-owner.mjs";
+import { nativeSubscriptionStream } from "./native-stream.mjs";
 import { nativeInputCause } from "./native-cause.mjs";
 import { stampMessageEnd, stripUsageAnnotation, usageWasAdmitted } from "./subscription-usage.mjs";
+import { wireSubscriptionChanges } from "./subscription-change.mjs";
 
 const PROTOCOL_VERSION = 1;
 
@@ -173,6 +179,26 @@ const chatGPTBridge = new ChatGPTBridge({
 	supportedModels: () => piModels().getModels("openai").filter((m) => m.api === "openai-responses"),
 });
 
+// Native subscription bridge (S2b, same DD-1/DD-3 shape): one
+// process-wide bridge over the read-only file owner for BOTH native
+// providers; credential paths resolve from the sidecar env per call.
+// Providers resolve lazily through piModels() so the builtins
+// registered there are the dispatch targets (models.ts:273).
+const nativeBridge = new NativeSubscriptionBridge({
+	owner: createFileNativeOwner({
+		fileFor: (providerId) => nativeCredentialsPath(process.env, providerId),
+		providerFor: (providerId) => piModels().getProvider(providerId),
+	}),
+});
+
+// S3a: forward both bridges' change events to the host as
+// `subscription.change` notifications (TS onSubscriptionChange,
+// subscription-connections.ts:20-23). Empty params, no debounce —
+// the TS listener re-reads live state synchronously (jobs.ts:656-671).
+wireSubscriptionChanges([chatGPTBridge, nativeBridge], () =>
+	notify("subscription.change", {}),
+);
+
 /** parity: chat-handler.ts:618,680 — staged automatic input is the
  * steers appends (automatic-caused prompt messages against the prior
  * history); it becomes durable only at beforeDispatch commitStaged. */
@@ -192,7 +218,7 @@ function deriveStagedMessages(history, prompt) {
  * ForegroundOwedAccounting mirror). Durable/wake effects ride host
  * callbacks; the Rust consumers land in S2c (trait defaults in
  * lh-pi-client are no-ops until then). */
-function createRunCycle(p, purpose) {
+function createRunCycle(p, purpose, scopeCurrent) {
 	const initialMessages = [...(p.messages ?? []), ...(p.prompt ?? [])];
 	const staged = deriveStagedMessages(p.messages ?? [], p.prompt ?? []);
 	return new SubscriptionRequestCycle({
@@ -200,7 +226,7 @@ function createRunCycle(p, purpose) {
 		staged: staged.length ? staged : undefined,
 		foregroundOwed: !purpose.background, // chat-handler.ts:681
 		purpose,
-		scopeCurrent: (scope) => chatGPTBridge.scopeCurrent(scope),
+		scopeCurrent,
 		commitStaged: async () => {
 			await callHost("hook.commitStaged", { runId: p.runId, messages: initialMessages });
 		},
@@ -276,7 +302,7 @@ async function agentRun(p) {
 	const runAbort = new AbortController();
 	// Request purpose (S1 wire `background`; teacher-agent.ts:407-422
 	// shared object). Seeded here, flipped live by prepareRequest, and
-	// read per-request by the ChatGPT stream's purpose getter. Unused
+	// read per-request by the subscription streams' purpose getters. Unused
 	// (inert) for every non-subscription run — BYOK behavior unchanged.
 	const purpose = { background: !!p.background };
 	const teacherSeenInputs = new Set(); // TS teacher-agent seenInputs (:408-418)
@@ -294,8 +320,33 @@ async function agentRun(p) {
 		const level = p.model.thinkingLevel
 			? clampThinkingLevel(model, p.model.thinkingLevel)
 			: (["medium", "low", "high", "minimal", "xhigh", "max"].find((l) => supported.includes(l)) ?? supported[0] ?? "off");
-		cycle = createRunCycle(p, purpose);
+		cycle = createRunCycle(p, purpose, (scope) => chatGPTBridge.scopeCurrent(scope));
 		const stream = chatGPTStream(() => purpose.background, cycle, { bridge: chatGPTBridge });
+		engine = {
+			model,
+			level,
+			streamFn: (requestModel, context, options) =>
+				stream(requestModel, context, { ...options, reasoning: level === "off" ? undefined : level }),
+		};
+	} else if (nativeSubscriptionId(p.model.provider)) {
+		// TS piEngineForSpec native leg (models.ts:221,273): bridge
+		// catalog model (logical provider id) + nativeSubscriptionStream
+		// over the native pi provider. Refresh first (handler analogue);
+		// a miss throws the identical catalog error. A missing pi
+		// provider (TS `getProvider(nativeId)!`) surfaces as the same
+		// catalog error rather than a downstream TypeError.
+		const nativeId = nativeSubscriptionId(p.model.provider);
+		await nativeBridge.refreshModels();
+		const model = nativeBridge.model(p.model.provider, p.model.id);
+		if (!model) throw new Error(`${p.model.provider} catalog has no model ${p.model.id}`);
+		const provider = piModels().getProvider(nativeId);
+		if (!provider) throw new Error(`${p.model.provider} catalog has no model ${p.model.id}`);
+		const supported = getSupportedThinkingLevels(model);
+		const level = p.model.thinkingLevel
+			? clampThinkingLevel(model, p.model.thinkingLevel)
+			: (["medium", "low", "high", "minimal", "xhigh", "max"].find((l) => supported.includes(l)) ?? supported[0] ?? "off");
+		cycle = createRunCycle(p, purpose, (scope) => nativeBridge.admissionCurrent(nativeId, scope));
+		const stream = nativeSubscriptionStream(provider, () => purpose.background, cycle, { bridge: nativeBridge });
 		engine = {
 			model,
 			level,
@@ -540,6 +591,16 @@ const methods = {
 		const agent = runs.get(runId)?.agent;
 		if (!agent) return { ok: false };
 		agent.steer(message);
+		return { ok: true };
+	},
+	// S3a: drop every unconsumed steering message queued for the run
+	// (Pi clearSteeringQueue; TS jobs.ts:395,663). Steering queue only —
+	// follow-ups are untouched, exactly as TS. Already-injected steers
+	// are unaffected (they left the queue when Pi drained it).
+	async "agent.clearSteeringQueue"({ runId }) {
+		const agent = runs.get(runId)?.agent;
+		if (!agent) return { ok: false };
+		agent.clearSteeringQueue();
 		return { ok: true };
 	},
 };

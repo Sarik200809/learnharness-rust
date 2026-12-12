@@ -202,6 +202,10 @@ pub trait SideAnswerer: Send + Sync {
 struct SideAnswerHandler {
     on_text: Arc<dyn Fn(String) + Send + Sync>,
     last_text: Arc<StdMutex<String>>,
+    /// DD-2 unadmitted assistant ids captured at `message_end` (S2c):
+    /// the transcript carries no annotation, so the append gate reads
+    /// this set (TS `usageWasAdmitted`, side-chat.ts:213).
+    unadmitted_ids: Arc<StdMutex<HashSet<String>>>,
 }
 
 #[async_trait]
@@ -216,6 +220,17 @@ impl RunHandler for SideAnswerHandler {
     }
 
     fn on_event(&self, event: Value) {
+        if event.get("type").and_then(Value::as_str) == Some("message_end") {
+            if let Some(message) = event.get("message") {
+                if message.get("usage").is_some()
+                    && !crate::turn::message_usage_admitted(message)
+                {
+                    if let Some(id) = lh_messages::id(message) {
+                        self.unadmitted_ids.lock().unwrap().insert(id.to_string());
+                    }
+                }
+            }
+        }
         if event.get("type").and_then(Value::as_str) == Some("message_update") {
             let msg = &event["message"];
             if lh_messages::role(msg) == "assistant" {
@@ -298,9 +313,11 @@ impl SideAnswerer for PiSideAnswerer {
             })
             .collect();
         let last_text = Arc::new(StdMutex::new(String::new()));
+        let unadmitted_ids = Arc::new(StdMutex::new(HashSet::new()));
         let handler = Arc::new(SideAnswerHandler {
             on_text,
             last_text: last_text.clone(),
+            unadmitted_ids: unadmitted_ids.clone(),
         });
         let params = AgentRunParams {
             run_id: req.run_id.clone(),
@@ -355,7 +372,19 @@ impl SideAnswerer for PiSideAnswerer {
                     .iter()
                     .rev()
                     .find(|m| lh_messages::role(m) == "assistant");
-                let usage = last_assistant.and_then(|m| m.get("usage")).map(|u| {
+                // DD-2 gate (S2c): unadmitted subscription usage never
+                // reaches the append site (side-chat.ts:213 —
+                // `usageWasAdmitted` + `sideUsageAdmitted !== false`;
+                // the cycle stamp folds the lifecycle denial in).
+                let usage = last_assistant
+                    .filter(|m| {
+                        !unadmitted_ids
+                            .lock()
+                            .unwrap()
+                            .contains(lh_messages::id(m).unwrap_or_default())
+                    })
+                    .and_then(|m| m.get("usage"))
+                    .map(|u| {
                     let num = |key: &str| u.get(key).and_then(Value::as_f64);
                     CallUsage {
                         input_tokens: num("input"),
@@ -1409,6 +1438,41 @@ mod tests {
                       "totalTokens": 0, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}},
             "timestamp": 1
         })
+    }
+
+    // parity: learnharness/src/server/side-chat.ts:213 —
+    // spec/spikes/subscription-cycle.md §3.5 (S2c): a DD-2-unadmitted
+    // assistant message_end is captured by id so its usage never
+    // reaches the turn-usage append; admitted/absent (BYOK) capture
+    // nothing.
+    #[test]
+    fn side_handler_captures_unadmitted_ids() {
+        let unadmitted_ids = Arc::new(StdMutex::new(HashSet::new()));
+        let handler = SideAnswerHandler {
+            on_text: Arc::new(|_| {}),
+            last_text: Arc::new(StdMutex::new(String::new())),
+            unadmitted_ids: unadmitted_ids.clone(),
+        };
+        let usage = json!({"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0});
+        handler.on_event(json!({
+            "type": "message_end",
+            "message": {"id": "bad", "role": "assistant", "stopReason": "stop",
+                        "lhUsageAdmitted": false, "usage": usage.clone()}
+        }));
+        handler.on_event(json!({
+            "type": "message_end",
+            "message": {"id": "good", "role": "assistant", "stopReason": "stop",
+                        "lhUsageAdmitted": true, "usage": usage.clone()}
+        }));
+        handler.on_event(json!({
+            "type": "message_end",
+            "message": {"id": "byok", "role": "assistant", "stopReason": "stop",
+                        "usage": usage}
+        }));
+        let captured = unadmitted_ids.lock().unwrap();
+        assert!(captured.contains("bad"));
+        assert!(!captured.contains("good"));
+        assert!(!captured.contains("byok"));
     }
 
     fn report(id: &str) -> Value {

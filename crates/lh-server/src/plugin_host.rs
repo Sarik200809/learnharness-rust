@@ -914,6 +914,10 @@ pub(crate) fn append_plugin_usage(
 struct InferenceHandler {
     on_text: Option<Arc<dyn Fn(String) + Send + Sync>>,
     last_text: Arc<Mutex<String>>,
+    /// DD-2 unadmitted assistant ids captured at `message_end` (S2c);
+    /// captured even without `on_text` (TS `usageWasAdmitted`,
+    /// plugin-inference.ts:210).
+    unadmitted_ids: Arc<Mutex<HashSet<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -927,6 +931,17 @@ impl RunHandler for InferenceHandler {
     }
 
     fn on_event(&self, event: Value) {
+        if event.get("type").and_then(Value::as_str) == Some("message_end") {
+            if let Some(message) = event.get("message") {
+                if message.get("usage").is_some()
+                    && !crate::turn::message_usage_admitted(message)
+                {
+                    if let Some(id) = lh_core::messages::id(message) {
+                        self.unadmitted_ids.lock().unwrap().insert(id.to_string());
+                    }
+                }
+            }
+        }
         let Some(on_text) = &self.on_text else {
             return;
         };
@@ -1012,9 +1027,11 @@ impl InferenceFacade {
         let override_slot = self.engine_override.lock().unwrap().clone();
         let model = resolve_plugin_model(&app, &req.model, override_slot.as_ref()).await?;
         let _ = &override_slot;
+        let unadmitted_ids = Arc::new(Mutex::new(HashSet::new()));
         let handler: Arc<dyn RunHandler> = Arc::new(InferenceHandler {
             on_text,
             last_text: Arc::new(Mutex::new(String::new())),
+            unadmitted_ids: unadmitted_ids.clone(),
         });
         let params = AgentRunParams {
             run_id: new_id("run"),
@@ -1054,7 +1071,14 @@ impl InferenceFacade {
         let final_message = (*final_message).clone();
         // Usage accounting (plugin-inference.ts:208-212): billed,
         // non-aborted terminals append to the plugin's usage log.
-        if final_message.get("stopReason").and_then(Value::as_str) != Some("aborted") {
+        // DD-2 (S2c): unadmitted terminals never append (:210).
+        let final_unadmitted = unadmitted_ids
+            .lock()
+            .unwrap()
+            .contains(lh_core::messages::id(&final_message).unwrap_or_default());
+        if !final_unadmitted
+            && final_message.get("stopReason").and_then(Value::as_str) != Some("aborted")
+        {
             if let Some(usage) = final_message.get("usage") {
                 if usage.is_object() {
                     append_plugin_usage(&self.data_directory, &req.model, usage)?;
@@ -2621,7 +2645,12 @@ impl RunHandler for WorkerHandler {
                 }
             }
             "message_end" => {
-                let message = event.get("message").cloned().unwrap_or(Value::Null);
+                let mut message = event.get("message").cloned().unwrap_or(Value::Null);
+                // DD-2 (S2c): read admission, then strip before this
+                // message is committed into the persisted task record.
+                // parity: plugin-workers.ts:212 — spec DD-2 §5
+                let usage_admitted = crate::turn::message_usage_admitted(&message);
+                crate::turn::strip_usage_annotation_message(&mut message);
                 match lh_core::messages::role(&message) {
                     "assistant" => {
                         *task.partial.lock().unwrap() = None;
@@ -2662,6 +2691,7 @@ impl RunHandler for WorkerHandler {
                             .to_string();
                         let usage = message.get("usage").cloned();
                         let admitted = stop_reason != "aborted"
+                            && usage_admitted
                             && usage.as_ref().is_some_and(Value::is_object);
                         let mut map = task.record_map();
                         let mut messages = map
@@ -5581,6 +5611,41 @@ impl Sha256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // parity: learnharness/src/server/plugin-inference.ts:210 —
+    // spec/spikes/subscription-cycle.md §3.5 (S2c): the inference
+    // handler captures DD-2-unadmitted terminals by id even with no
+    // on_text sink, so `run_one` never appends their usage; admitted
+    // and absent (BYOK) capture nothing.
+    #[test]
+    fn inference_handler_captures_unadmitted_ids() {
+        let unadmitted_ids = Arc::new(Mutex::new(HashSet::new()));
+        let handler = InferenceHandler {
+            on_text: None,
+            last_text: Arc::new(Mutex::new(String::new())),
+            unadmitted_ids: unadmitted_ids.clone(),
+        };
+        let usage = json!({"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0});
+        handler.on_event(json!({
+            "type": "message_end",
+            "message": {"id": "bad", "role": "assistant", "stopReason": "stop",
+                        "lhUsageAdmitted": false, "usage": usage.clone()}
+        }));
+        handler.on_event(json!({
+            "type": "message_end",
+            "message": {"id": "good", "role": "assistant", "stopReason": "stop",
+                        "lhUsageAdmitted": true, "usage": usage.clone()}
+        }));
+        handler.on_event(json!({
+            "type": "message_end",
+            "message": {"id": "byok", "role": "assistant", "stopReason": "stop",
+                        "usage": usage}
+        }));
+        let captured = unadmitted_ids.lock().unwrap();
+        assert!(captured.contains("bad"));
+        assert!(!captured.contains("good"));
+        assert!(!captured.contains("byok"));
+    }
 
     // FIPS-known vectors pin the hand-rolled SHA-256 revision hash.
     #[test]

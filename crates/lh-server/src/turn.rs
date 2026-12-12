@@ -1570,6 +1570,12 @@ struct TurnHandler {
     /// Per-call usage collected from `message_end` events this run
     /// (TS `collectUsage`, chat-handler.ts:642-652).
     steps: Mutex<Vec<CallUsage>>,
+    /// Whether a subscription cycle has dispatched at least one request
+    /// this run (TS `requestCycle.dispatched`, cycle :57): set by a
+    /// `commitStaged` callback or an admitted (`lhUsageAdmitted: true`)
+    /// `message_end`. Gates the extraction trigger + settle kick for
+    /// subscription runs only (chat-handler.ts:904,942).
+    subscription_dispatched: Mutex<bool>,
     /// Side-delivery ledger for this run (TS `tentativeSideIds` /
     /// `admittedSideIds` / `pendingSideBudgetError`, chat-handler.ts:
     /// 344-347,691): entries returned by `context_updates` are
@@ -2022,7 +2028,56 @@ impl RunHandler for TurnHandler {
         Ok(())
     }
 
+    /// TS `commitStaged` (chat-handler.ts:684-688): durably save the
+    /// merged prefix + note steers durable before the sidecar's gated
+    /// fetch proceeds. `Err` refuses dispatch (cycle beforeDispatch
+    /// throws → noDispatch). A commit is also dispatch evidence for
+    /// the extraction/kick gates (cycle `dispatched`, :57).
+    /// parity: learnharness/src/server/chat-handler.ts:684-688 —
+    /// spec/spikes/subscription-cycle.md §1.2 step 5
+    async fn commit_staged(&self, params: CommitStagedParams) -> Result<(), String> {
+        *self.subscription_dispatched.lock().unwrap() = true;
+        commit_staged_durable(&self.app, &self.chat_id, &params.messages).await
+    }
+
+    /// TS `restoreAutomatic` (chat-handler.ts:689): automatic ids go
+    /// back to the wake registry (un-handed, run marked deferred,
+    /// steering queue cleared, only unconsumed learner input
+    /// re-steered) before the cycle's admission promise resolves —
+    /// the full `restoreUncommittedAutomatic` law (jobs.ts:389-399,
+    /// S3a clear wire).
+    /// parity: learnharness/src/server/jobs.ts:389-399 —
+    /// spec/spikes/subscription-cycle.md §1.2 step 7
+    async fn restore_automatic(&self, params: RestoreAutomaticParams) -> Result<(), String> {
+        crate::jobs::restore_uncommitted_automatic(
+            &self.app,
+            &self.chat_id,
+            &params.run_id,
+            &params.automatic_ids,
+            &params.retained_ids,
+        )
+        .await;
+        Ok(())
+    }
+
     fn on_event(&self, event: Value) {
+        let mut event = event;
+        // DD-2 collector seam (S2c): read admission + collect usage and
+        // note dispatch BEFORE stripping the transient annotation, so
+        // it never reaches the turn log or any persisted shape.
+        // parity: learnharness/src/agent/teacher-agent.ts:437 —
+        // spec/spikes/subscription-cycle.md §5 DD-2
+        if event.get("type").and_then(Value::as_str) == Some("message_end") {
+            if let Some(message) = event.get("message") {
+                if message.get(LH_USAGE_ADMITTED_ANNOTATION) == Some(&Value::Bool(true)) {
+                    *self.subscription_dispatched.lock().unwrap() = true;
+                }
+            }
+            if let Some(step) = call_usage_from_message_end(&event) {
+                self.steps.lock().unwrap().push(step);
+            }
+        }
+        strip_usage_annotation_event(&mut event);
         // FIRST: capture into the turn log (TS `send` before any
         // view-side filtering, ui-stream.ts:169-194). The slimming
         // of `message_update` happens in `TurnLog::record`.
@@ -2051,9 +2106,7 @@ impl RunHandler for TurnHandler {
                 }
             }
             Some("message_end") => {
-                if let Some(step) = call_usage_from_message_end(&event) {
-                    self.steps.lock().unwrap().push(step);
-                }
+                // Usage was collected at the DD-2 seam above.
                 self.app.emit(AppEvent::Updated {
                     chat_id: self.chat_id.clone(),
                 });
@@ -2309,14 +2362,42 @@ async fn execute_show_image(app: &App, chat_id: &str, args: &Value) -> ToolResul
     result
 }
 
+/// DD-2 usage-admission read (S2c): the sidecar stamps the transient
+/// `lhUsageAdmitted` annotation on `message_end` notification copies for
+/// subscription runs; TS's `usageWasAdmitted` admits unless positively
+/// marked, so absent (BYOK) or non-boolean reads admitted and only an
+/// explicit `false` refuses.
+/// parity: learnharness/src/agent/subscription-request-cycle.ts:7-12,
+/// learnharness/src/agent/teacher-agent.ts:437 —
+/// spec/spikes/subscription-cycle.md §5 DD-2
+pub(crate) fn message_usage_admitted(message: &Value) -> bool {
+    match message.get(LH_USAGE_ADMITTED_ANNOTATION) {
+        Some(Value::Bool(admitted)) => *admitted,
+        _ => true,
+    }
+}
+
+/// Strip the DD-2 annotation from one message copy at Rust ingestion so
+/// it can never persist (the `lhQuestions` strip pattern, DD-2). No-op
+/// when absent (the BYOK bytes are untouched).
+pub(crate) fn strip_usage_annotation_message(message: &mut Value) {
+    if let Some(obj) = message.as_object_mut() {
+        obj.shift_remove(LH_USAGE_ADMITTED_ANNOTATION);
+    }
+}
+
+/// Strip the DD-2 annotation from an event's `message`, if any.
+pub(crate) fn strip_usage_annotation_event(event: &mut Value) {
+    if let Some(message) = event.get_mut("message") {
+        strip_usage_annotation_message(message);
+    }
+}
+
 /// Map one Pi `message_end` event to a persisted usage step, or
 /// `None` when TS would not collect it: not an assistant end, no
-/// `usage`, or `stopReason == "aborted"` (a cancelled call is not a
-/// billed step). TS's collector additionally gates on
-/// `usageWasAdmitted` + the subscription request cycle
-/// (teacher-agent.ts:437) — there is no subscription cycle in Rust
-/// yet and usage-object identity cannot cross the JSON wire, so
-/// every usage the sidecar reports is admitted by construction.
+/// `usage`, `stopReason == "aborted"` (a cancelled call is not a
+/// billed step), or unadmitted subscription usage (DD-2 annotation
+/// `false`; absent ⇒ admitted, so BYOK paths never consult it).
 /// Field mapping mirrors the TS collector exactly
 /// (chat-handler.ts:642-652): `cacheWrite1h ?? 0` and
 /// `reasoning ?? 0` persist as explicit 0.
@@ -2334,6 +2415,9 @@ pub(crate) fn call_usage_from_message_end(event: &Value) -> Option<CallUsage> {
     if message.get("stopReason").and_then(Value::as_str) == Some("aborted") {
         return None;
     }
+    if !message_usage_admitted(message) {
+        return None;
+    }
     let num = |key: &str| usage.get(key).and_then(Value::as_f64);
     Some(CallUsage {
         input_tokens: num("input"),
@@ -2344,6 +2428,39 @@ pub(crate) fn call_usage_from_message_end(event: &Value) -> Option<CallUsage> {
         reasoning_tokens: Some(num("reasoning").unwrap_or(0.0)),
         extra: Default::default(),
     })
+}
+
+/// Durable half of the subscription cycle's `commitStaged` (S2c): the
+/// merged prefix (prior history + this run's prompt appends) becomes
+/// the record's messages and the steers are noted durable, all before
+/// the callback returns — the sidecar awaits this before the gated
+/// fetch dispatches, so durability precedes visibility and fetch.
+/// TS: `commitStaged` wired to `saveMessages` + `noteSteersDurable`
+/// (chat-handler.ts:684-688), invoked synchronously-before-visibility
+/// at `beforeDispatch` (subscription-request-cycle.ts:102-108).
+/// parity: learnharness/src/server/chat-handler.ts:684-688 —
+/// spec/spikes/subscription-cycle.md §1.2 step 5, §3.1
+pub(crate) async fn commit_staged_durable(
+    app: &App,
+    chat_id: &str,
+    messages: &[Value],
+) -> Result<(), String> {
+    let lock = app.chat_lock(chat_id);
+    let _g = lock.lock().await;
+    let mut record = app.load_chat(chat_id).map_err(|e| e.to_string())?;
+    let cleaned: Vec<Value> = messages
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            strip_usage_annotation_message(&mut m);
+            m
+        })
+        .collect();
+    *record.messages_mut() = cleaned;
+    record.touch(now_iso());
+    save(app, &record).map_err(|e| e.to_string())?;
+    crate::jobs::note_steers_durable(app, chat_id, record.messages());
+    Ok(())
 }
 
 /// The entry to append at settlement, or `None` when TS would not
@@ -2429,6 +2546,9 @@ pub(crate) fn spawn_turn(app: App, chat_id: String, input: TurnInput) {
                 run_error: Some(e.to_string()),
                 settle_failed: true,
                 pending_side_budget_error: false,
+                // Pre-run failure: no cycle was constructed; preserve
+                // the existing kick law (`dispatched` gate passes).
+                dispatched: true,
             },
         };
         // TS `onFinish` tail order (chat-handler.ts:921-965, spec 03
@@ -2469,8 +2589,10 @@ pub(crate) fn spawn_turn(app: App, chat_id: String, input: TurnInput) {
         // (record + settings re-read) inside the builder.
         // The kick is skipped on a local side-budget refusal (TS
         // `!pendingSideBudgetError`, chat-handler.ts:942) — Retry may
-        // cross only compaction its own preflight gate performs.
-        if !outcome.pending_side_budget_error {
+        // cross only compaction its own preflight gate performs. It is
+        // also gated on cycle dispatch for subscription runs (TS
+        // `!requestCycle || requestCycle.dispatched`, :942).
+        if !outcome.pending_side_budget_error && outcome.dispatched {
             app.kick_compaction(&chat_id, |app, chat_id| {
                 crate::compaction::build_compaction_deps(app, chat_id, None)
             });
@@ -2638,6 +2760,11 @@ struct RunOutcome {
     /// The run refused on the side-context budget (TS
     /// `pendingSideBudgetError`): settle-kick compaction is skipped.
     pending_side_budget_error: bool,
+    /// The dispatched gate passes for the settle kick (TS
+    /// `!requestCycle || requestCycle.dispatched`, chat-handler.ts:942):
+    /// always true for non-subscription runs; a subscription run that
+    /// never dispatched (denied/locally rejected before commit) skips.
+    dispatched: bool,
 }
 
 /// Stamp synthesized-question annotations onto one settled
@@ -2907,6 +3034,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         tentative_side: Mutex::new(initial_tentative),
         admitted_side: Mutex::new(HashSet::new()),
         pending_side_budget_error: Mutex::new(initial_pending),
+        subscription_dispatched: Mutex::new(false),
         initial_side_entries: initial_entries.clone(),
         retry: is_retry,
         turn_log,
@@ -3024,6 +3152,10 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
                 continue;
             }
         }
+        // DD-2 belt-and-braces: the transcript never carries the
+        // annotation (sidecar stamps copies only), but strip before
+        // the canonical save so it can never persist from this seam.
+        strip_usage_annotation_message(&mut m);
         stamp_id(&mut m);
         stamp_plugin_question_annotations(&mut m, &handler);
         if first_assistant_id.is_none() && messages::role(&m) == "assistant" {
@@ -3102,11 +3234,17 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
             }
         }
     }
+    // Dispatched gate (TS `!requestCycle || requestCycle.dispatched`,
+    // chat-handler.ts:904,942): non-subscription runs always pass;
+    // a subscription run that never dispatched skips both the
+    // extraction trigger here and the settle kick in `spawn_turn`.
+    let dispatched = !crate::jobs::is_subscription_provider(&handler.model.provider)
+        || *handler.subscription_dispatched.lock().unwrap();
     // THE EXTRACTION TRIGGER (chat-handler.ts:904-909, turn-service.ts:
     // 109-139): after the canonical save + usage append, fire-and-forget
-    // — never awaited here; every gate (switch, practice, threshold)
-    // lives inside `trigger_extraction`.
-    if save_ok && !usage_failed {
+    // — never awaited here; every other gate (switch, practice,
+    // threshold) lives inside `trigger_extraction`.
+    if save_ok && !usage_failed && dispatched {
         crate::extraction::trigger_extraction(app, chat_id);
     }
     let handoff = run_error.is_none() && !settle_failed && probe_done && kind == AgentKind::Prober;
@@ -3117,6 +3255,7 @@ async fn run_turn(app: &App, chat_id: &str, input: TurnInput) -> Result<RunOutco
         run_error,
         settle_failed,
         pending_side_budget_error,
+        dispatched,
     })
 }
 
@@ -3523,6 +3662,93 @@ mod tests {
         assert_eq!(call_usage_from_message_end(&no_usage), None);
         let other_type = json!({"type": "message_update", "message": {"role": "assistant", "usage": {"input": 1}}});
         assert_eq!(call_usage_from_message_end(&other_type), None);
+    }
+
+    // parity: learnharness/src/agent/teacher-agent.ts:437 —
+    // spec/spikes/subscription-cycle.md §5 DD-2 (S2c): the transient
+    // `lhUsageAdmitted` annotation gates collection — explicit false
+    // drops, explicit true admits, absent admits (BYOK never stamps).
+    #[test]
+    fn collector_gates_on_dd2_annotation() {
+        let usage = json!({"input": 10, "output": 3, "cacheRead": 0, "cacheWrite": 0});
+        let unadmitted = message_end(json!({
+            "role": "assistant", "stopReason": "stop",
+            "lhUsageAdmitted": false, "usage": usage.clone()
+        }));
+        assert_eq!(call_usage_from_message_end(&unadmitted), None);
+        let admitted = message_end(json!({
+            "role": "assistant", "stopReason": "stop",
+            "lhUsageAdmitted": true, "usage": usage.clone()
+        }));
+        assert!(call_usage_from_message_end(&admitted).is_some());
+        let absent = message_end(json!({
+            "role": "assistant", "stopReason": "stop", "usage": usage
+        }));
+        assert!(call_usage_from_message_end(&absent).is_some());
+        assert!(message_usage_admitted(&absent["message"]));
+        assert!(!message_usage_admitted(&unadmitted["message"]));
+        assert!(message_usage_admitted(&admitted["message"]));
+    }
+
+    // parity: learnharness/src/agent/subscription-request-cycle.ts:10 —
+    // spec/spikes/subscription-cycle.md §5 DD-2: the annotation is
+    // transient wire provenance, stripped at ingestion, never
+    // persisted; every other field (usage included) is untouched.
+    #[test]
+    fn dd2_annotation_strips_without_touching_other_fields() {
+        let mut event = message_end(json!({
+            "role": "assistant", "stopReason": "stop", "id": "m1",
+            "lhUsageAdmitted": false,
+            "usage": {"input": 10, "output": 3, "cacheRead": 0, "cacheWrite": 0}
+        }));
+        strip_usage_annotation_event(&mut event);
+        let message = &event["message"];
+        assert!(message.get(LH_USAGE_ADMITTED_ANNOTATION).is_none());
+        assert_eq!(message["usage"]["input"], 10);
+        assert_eq!(message["id"], "m1");
+        // Absent (BYOK) is a no-op byte-for-byte.
+        let mut byok = message_end(json!({"role": "assistant", "usage": {"input": 1}}));
+        let before = byok.clone();
+        strip_usage_annotation_event(&mut byok);
+        assert_eq!(byok, before);
+    }
+
+    // parity: learnharness/src/server/chat-handler.ts:684-688 —
+    // spec/spikes/subscription-cycle.md §1.2 step 5 (S2c): commitStaged
+    // durably saves the merged prefix before the callback returns;
+    // a fresh store load (restart-simulated) sees the staged entries
+    // and no annotation anywhere.
+    #[tokio::test]
+    async fn commit_staged_durable_persists_merged_prefix() {
+        let (app, dir) = app_with_custom_files("{}", "{}").await;
+        let chat_id = "chat_commit";
+        let mut record = ChatRecord::new(chat_id.into(), "T".into(), "2026-01-01T00:00:00.000Z".into());
+        record.messages_mut().push(json!({"id": "m_hist", "role": "user", "content": "hi"}));
+        app.inner.chats.save(&record).unwrap();
+
+        let merged = vec![
+            json!({"id": "m_hist", "role": "user", "content": "hi"}),
+            json!({"id": "steer_1", "role": "custom", "customType": "subagent-result",
+                   "lhUsageAdmitted": false, "content": "done"}),
+        ];
+        commit_staged_durable(&app, chat_id, &merged).await.unwrap();
+
+        let fresh = lh_store::ChatStore::new(&dir.path().join("data"))
+            .load(chat_id)
+            .expect("reload after commit")
+            .expect("chat exists");
+        let ids: Vec<&str> = fresh
+            .messages()
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, ["m_hist", "steer_1"]);
+        for m in fresh.messages() {
+            assert!(
+                m.get(LH_USAGE_ADMITTED_ANNOTATION).is_none(),
+                "annotation must never persist: {m}"
+            );
+        }
     }
 
     // parity: chat-handler.ts:889-898 append condition.

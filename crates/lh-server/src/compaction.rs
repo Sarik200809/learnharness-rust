@@ -25,7 +25,7 @@
 //! with no events, no marker, no spend) — the genuine no-summarizer
 //! shape, as in B2.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -100,13 +100,13 @@ const SUMMARIZER_SYSTEM_PROMPT: &str = "You are the session-compaction summarize
 /// blocks the turn-start gate exactly as in TS. Do not add a timeout
 /// here without recording a deviation.
 ///
-/// Subscription deviation (recorded centrally): TS pi-run admits
-/// usage through the subscription request cycle (`usageWasAdmitted`,
-/// pi-run.ts:136) and wraps subscription engines; Rust has no
-/// subscription cycle yet, so a subscription provider's summary runs
-/// as this plain tool-less run and its usage is taken as reported
-/// (the same stance as the turn usage collector, turn.rs). Identical
-/// for BYOK engines.
+/// Subscription usage (S2c): TS pi-run admits usage through
+/// `usageWasAdmitted` (pi-run.ts:136; the summarizer engine carries
+/// no cycle lifecycle, chat-handler.ts:357,948). The sidecar cycle
+/// stamps the DD-2 annotation on `message_end` notifications for
+/// subscription runs; `SummarizerHandler` captures unadmitted ids and
+/// `extract_summary` never takes usage from them. Identical for
+/// BYOK engines (absent annotation admits).
 pub struct PiSummarizer {
     pub pi: PiClient,
     /// The App's faux script queue in test configs (`None` in
@@ -164,13 +164,17 @@ impl PiSummarizer {
 /// trait default and the sidecar is told `finish_turn: false`, so no
 /// host round-trip happens per turn.
 ///
-/// `on_event` is a deliberate no-op: TS pi-run overwrites its usage
-/// capture on each admitted non-aborted `message_end` (pi-run.ts:127-
-/// 140, compaction.ts:85-87), but this run is single-turn and
-/// tool-less, so there is exactly one assistant completion — its
-/// usage is read back from the final transcript (last non-aborted
-/// assistant), which is the same value TS's overwrite chain ends on.
-struct SummarizerHandler;
+/// `on_event` records DD-2 admission per assistant message id: TS
+/// pi-run overwrites its usage capture on each admitted non-aborted
+/// `message_end` (pi-run.ts:127-140, compaction.ts:85-87) and breaks
+/// without a step on unadmitted usage (:136). This run is single-turn
+/// and tool-less, so usage is read back from the final transcript
+/// (last non-aborted assistant) — the annotation never rides the
+/// transcript, so the handler's captured unadmitted ids gate that
+/// read (S2c).
+struct SummarizerHandler {
+    unadmitted_ids: Arc<Mutex<HashSet<String>>>,
+}
 
 #[async_trait]
 impl RunHandler for SummarizerHandler {
@@ -184,7 +188,20 @@ impl RunHandler for SummarizerHandler {
         lh_agent::to_llm_messages(&messages)
     }
 
-    fn on_event(&self, _event: Value) {}
+    fn on_event(&self, event: Value) {
+        if event.get("type").and_then(Value::as_str) != Some("message_end") {
+            return;
+        }
+        if let Some(message) = event.get("message") {
+            if message.get("usage").is_some()
+                && !crate::turn::message_usage_admitted(message)
+            {
+                if let Some(id) = message.get("id").and_then(Value::as_str) {
+                    self.unadmitted_ids.lock().unwrap().insert(id.to_string());
+                }
+            }
+        }
+    }
 }
 
 /// Extract `(summary, usage)` from a finished summarizer run, in TS
@@ -207,7 +224,15 @@ impl RunHandler for SummarizerHandler {
 /// the last assistant's text blocks joined `""` (pi-run.ts:181-186),
 /// via `lh_core::messages::text_of`. Empty text is the caller's law
 /// (an empty summary writes no marker, compaction.ts:252-253).
-fn extract_summary(result: &AgentRunResult) -> Result<(String, CallUsage), String> {
+/// DD-2 gate (S2c): assistants whose
+/// `message_end` was stamped unadmitted never supply usage — TS
+/// pi-run's overwrite chain only ever lands on admitted completions
+/// (pi-run.ts:136-140, compaction.ts:85-87). Absent annotation (BYOK)
+/// admits, so the ungated wrapper above is the BYOK shape.
+fn extract_summary(
+    result: &AgentRunResult,
+    unadmitted_ids: &HashSet<String>,
+) -> Result<(String, CallUsage), String> {
     let assistants: Vec<&Value> = result
         .messages
         .iter()
@@ -238,7 +263,10 @@ fn extract_summary(result: &AgentRunResult) -> Result<(String, CallUsage), Strin
     let usage = assistants
         .iter()
         .rev()
-        .find(|m| stop_reason(m) != Some("aborted"))
+        .find(|m| {
+            stop_reason(m) != Some("aborted")
+                && !unadmitted_ids.contains(m.get("id").and_then(Value::as_str).unwrap_or_default())
+        })
         .and_then(|m| m.get("usage"))
         .map(|u| {
             let num = |key: &str| u.get(key).and_then(Value::as_f64);
@@ -298,12 +326,17 @@ impl Summarize for PiSummarizer {
             background: false,
         };
         // NO timeout: see the type doc (TS parity).
+        let unadmitted_ids = Arc::new(Mutex::new(HashSet::new()));
+        let handler = Arc::new(SummarizerHandler {
+            unadmitted_ids: unadmitted_ids.clone(),
+        });
         let result = self
             .pi
-            .run_agent(params, Arc::new(SummarizerHandler))
+            .run_agent(params, handler)
             .await
             .map_err(|e| e.to_string())?;
-        extract_summary(&result)
+        let unadmitted = unadmitted_ids.lock().unwrap().clone();
+        extract_summary(&result, &unadmitted)
     }
 }
 
@@ -995,7 +1028,7 @@ impl ToolCallScan for Value {
 
 #[cfg(test)]
 mod tests {
-    use super::can_start_compaction;
+    use super::*;
     use lh_core::subscription::{SubscriptionConnectionRegistry, SubscriptionConnectionStatus};
 
     fn status(connected: bool, allow_background_use: bool) -> SubscriptionConnectionStatus {
@@ -1003,6 +1036,40 @@ mod tests {
             connected,
             allow_background_use,
         }
+    }
+
+    // parity: learnharness/src/agent/subagents/pi-run.ts:136-140,
+    // learnharness/src/server/compaction.ts:85-87 —
+    // spec/spikes/subscription-cycle.md §3.2 (S2c): the summarizer's
+    // usage is the last ADMITTED non-aborted completion; an assistant
+    // whose message_end was DD-2-unadmitted never supplies it. With
+    // an empty unadmitted set (BYOK) the read is unchanged.
+    #[test]
+    fn extract_summary_skips_unadmitted_usage() {
+        let assistant = |id: &str, input: f64| {
+            json!({
+                "id": id, "role": "assistant", "stopReason": "stop",
+                "content": [{"type": "text", "text": "summary"}],
+                "usage": {"input": input, "output": 1, "cacheRead": 0, "cacheWrite": 0}
+            })
+        };
+        let result = AgentRunResult {
+            messages: vec![assistant("a1", 10.0), assistant("a2", 99.0)],
+            error_message: None,
+        };
+        let mut unadmitted = HashSet::new();
+        unadmitted.insert("a2".to_string());
+        let (_text, usage) = extract_summary(&result, &unadmitted).expect("summary");
+        assert_eq!(usage.input_tokens, Some(10.0), "falls back to admitted a1");
+
+        let (_text, usage) = extract_summary(&result, &HashSet::new()).expect("summary");
+        assert_eq!(usage.input_tokens, Some(99.0), "BYOK read unchanged");
+
+        let mut both = HashSet::new();
+        both.insert("a1".to_string());
+        both.insert("a2".to_string());
+        let (_text, usage) = extract_summary(&result, &both).expect("summary");
+        assert_eq!(usage.input_tokens, None, "all unadmitted reads zero usage");
     }
 
     // parity: learnharness/src/server/chat-handler.ts:407,946,955 +

@@ -984,6 +984,13 @@ impl RunHandler for JobHandler {
         if message.get("stopReason").and_then(Value::as_str) == Some("aborted") {
             return;
         }
+        // DD-2 (S2c): unadmitted subscription usage is not a billed
+        // step — TS pi-run breaks without step/onUsage (pi-run.ts:136).
+        // parity: learnharness/src/agent/subagents/pi-run.ts:136 —
+        // spec/spikes/subscription-cycle.md §1.3
+        if !crate::turn::message_usage_admitted(message) {
+            return;
+        }
         let Some(usage) = message.get("usage") else {
             return;
         };
@@ -3592,6 +3599,178 @@ pub(crate) fn unregister_live_agent(app: &App, chat_id: &str, run_id: &str) {
     wake.automatic_deferred.remove(run_id);
 }
 
+/// TS `restoreUncommittedAutomatic` (jobs.ts:389-399), driven by the
+/// sidecar cycle's `restoreAutomatic` callback (chat-handler.ts:689):
+/// the run is marked automatic-deferred and handed automatic entries
+/// return to pending (`handed_to` cleared) so the pump can re-deliver
+/// them once consent allows; then the live run's Pi steering queue is
+/// cleared (S3a `agent.clearSteeringQueue` wire) and only unconsumed
+/// learner input is re-steered — messages whose ids are not in
+/// `retained_ids` (already retained in the agent's messages) are never
+/// duplicated. The clear is awaited so its wire write precedes every
+/// re-steer. (TS also flips each re-steered entry's `handedTo`; Rust
+/// user steers carry no handed flag — the S2c shape, noted there.)
+/// parity: learnharness/src/server/jobs.ts:389-399 —
+/// spec/spikes/subscription-cycle.md §1.2 step 7, §3.1
+pub(crate) async fn restore_uncommitted_automatic(
+    app: &App,
+    chat_id: &str,
+    run_id: &str,
+    automatic_ids: &[String],
+    retained_ids: &[String],
+) {
+    {
+        let mut wake = app.inner.wake.lock().unwrap();
+        wake.automatic_deferred.insert(run_id.to_string());
+    }
+    let automatic: HashSet<&str> = automatic_ids.iter().map(String::as_str).collect();
+    for entry in queue_entries(app, chat_id) {
+        let mut flags = entry.flags.lock().unwrap();
+        if flags.handed_to.as_deref() == Some(run_id) && automatic.contains(entry.id()) {
+            flags.handed_to = None;
+        }
+    }
+    // TS `agent.clearSteeringQueue()` (jobs.ts:395): the run's queued
+    // automatic copies die here; the registry entries above are the
+    // only surviving record and re-deliver through the pump.
+    if let Err(e) = app.inner.pi.clear_steering_queue(run_id).await {
+        tracing::warn!(chat_id, run_id, "clearSteeringQueue failed: {e}");
+    }
+    let retained: HashSet<&str> = retained_ids.iter().map(String::as_str).collect();
+    let user_steers = app
+        .inner
+        .wake
+        .lock()
+        .unwrap()
+        .user_steers
+        .get(chat_id)
+        .cloned()
+        .unwrap_or_default();
+    for message in user_steers {
+        let id = message
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !retained.contains(id) {
+            let pi = app.inner.pi.clone();
+            let run_id = run_id.to_string();
+            tokio::spawn(async move {
+                let _ = pi.steer(&run_id, message).await;
+            });
+        }
+    }
+}
+
+/// Consent-change re-pump/un-hand: TS `onSubscriptionChange` listener
+/// (jobs.ts:656-671), invoked by the sidecar `subscription.change`
+/// notification wire (S3a; lh-pi-client listener registered in
+/// `App::start`). For each live subscription agent whose automatic
+/// follow-ups are no longer allowed, the run's Pi steering queue is
+/// cleared, unconsumed handed automatic entries pull back to pending,
+/// and unconsumed learner steers are re-handed; then every queued chat
+/// re-pumps if allowed. The clear is awaited so its wire write
+/// precedes every re-steer. Consent reads today's registry law (still
+/// the disabled registry until the S3 flip — see the flip audit), so
+/// pre-flip this fires exactly for the chats whose automatic work is
+/// already refused. Consumed ids come from the persisted record (the
+/// S2c shape; TS reads `agent.state.messages` in-process).
+/// parity: learnharness/src/server/jobs.ts:656-671 —
+/// spec/spikes/subscription-cycle.md §3.3
+pub(crate) async fn on_subscription_change(app: &App) {
+    let live: Vec<(String, String)> = app
+        .inner
+        .wake
+        .lock()
+        .unwrap()
+        .live_agents
+        .iter()
+        .map(|(chat_id, run_id)| (chat_id.clone(), run_id.clone()))
+        .collect();
+    for (chat_id, run_id) in &live {
+        let Ok(record) = app.load_chat(chat_id) else {
+            continue;
+        };
+        let Some(provider) = conversation_provider(app, &record) else {
+            continue;
+        };
+        if !is_subscription_provider(&provider)
+            || automatic_follow_up_allowed(app, chat_id, Some(run_id))
+        {
+            continue;
+        }
+        let consumed: HashSet<String> = record
+            .messages()
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let pending: Vec<Arc<QueuedSteer>> = queue_entries(app, chat_id)
+            .into_iter()
+            .filter(|entry| {
+                let flags = entry.flags.lock().unwrap();
+                flags.handed_to.as_deref() == Some(run_id.as_str())
+                    && !consumed.contains(entry.id())
+            })
+            .collect();
+        if pending.is_empty() {
+            continue;
+        }
+        for entry in &pending {
+            entry.flags.lock().unwrap().handed_to = None;
+        }
+        // TS `agent.clearSteeringQueue()` (jobs.ts:663): drop the run's
+        // queued copies before any re-steer, so unconsumed automatic
+        // work exists only as registry entries again. Awaited for wire
+        // order. (Rust user steers carry no handed flag to clear.)
+        if let Err(e) = app.inner.pi.clear_steering_queue(run_id).await {
+            tracing::warn!(chat_id, run_id, "clearSteeringQueue failed: {e}");
+        }
+        // Learner leg (TS `handOffEligible` after the un-hand): re-steer
+        // only unconsumed user input; automatic entries stay parked
+        // because this branch runs only when they are disallowed.
+        let user = app
+            .inner
+            .wake
+            .lock()
+            .unwrap()
+            .user_steers
+            .get(chat_id)
+            .cloned()
+            .unwrap_or_default();
+        for message in user {
+            let id = message.get("id").and_then(Value::as_str).unwrap_or_default();
+            if !consumed.contains(id) {
+                let pi = app.inner.pi.clone();
+                let run_id = run_id.clone();
+                tokio::spawn(async move {
+                    let _ = pi.steer(&run_id, message).await;
+                });
+            }
+        }
+    }
+    let chat_ids: Vec<String> = app
+        .inner
+        .wake
+        .lock()
+        .unwrap()
+        .queues
+        .keys()
+        .cloned()
+        .collect();
+    for chat_id in chat_ids {
+        let live_run = app
+            .inner
+            .wake
+            .lock()
+            .unwrap()
+            .live_agents
+            .get(&chat_id)
+            .cloned();
+        if automatic_follow_up_allowed(app, &chat_id, live_run.as_deref()) {
+            spawn_pump(app, &chat_id);
+        }
+    }
+}
+
 /// Settlement reconciliation (jobs.ts:414-438): delivered markers
 /// resolve; markers handed to THIS run but never injected return to
 /// pending; a failed settlement defers its handed/woken job markers.
@@ -5021,6 +5200,136 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("invalid URL"));
+    }
+
+    // parity: learnharness/src/agent/subagents/pi-run.ts:136 —
+    // spec/spikes/subscription-cycle.md §1.3 (S2c): unadmitted DD-2
+    // usage folds nothing into the job record; absent annotation
+    // (BYOK) folds as before. Assistant `data:`-shaped usage rides
+    // the same Pi usage object the TS subscriber sees.
+    #[tokio::test]
+    async fn job_usage_accumulate_gates_on_dd2_annotation() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        seed_chat(&app, "chat_money");
+        let usage_slot = Arc::new(Mutex::new(None));
+        let handler = JobHandler {
+            app: app.clone(),
+            job_id: "job_money".into(),
+            kind: "research".into(),
+            model_stamp: "chatgpt:gpt-5".into(),
+            cancel: CancellationToken::new(),
+            usage: usage_slot.clone(),
+            ctx: Mutex::new(lh_agent::ToolContext {
+                plan: None,
+                home: dirs_home(),
+                sensitive_extra: vec![],
+                question_posed: false,
+                probe_done: false,
+                plan_changed: false,
+                active_problem: false,
+            }),
+            fetched_urls: None,
+            pdf_dir: None,
+            driver_stub: false,
+            demo_state: None,
+        };
+        let usage_obj = json!({"input": 10, "output": 3, "cacheRead": 0, "cacheWrite": 0});
+        let unadmitted = json!({
+            "type": "message_end",
+            "message": {"role": "assistant", "stopReason": "stop",
+                        "lhUsageAdmitted": false, "usage": usage_obj.clone()}
+        });
+        <JobHandler as RunHandler>::on_event(&handler, unadmitted);
+        assert!(
+            usage_slot.lock().unwrap().is_none(),
+            "unadmitted usage must not accumulate"
+        );
+        let admitted = json!({
+            "type": "message_end",
+            "message": {"role": "assistant", "stopReason": "stop",
+                        "lhUsageAdmitted": true, "usage": usage_obj.clone()}
+        });
+        <JobHandler as RunHandler>::on_event(&handler, admitted);
+        assert!(usage_slot.lock().unwrap().is_some(), "admitted folds");
+        let byok = json!({
+            "type": "message_end",
+            "message": {"role": "assistant", "stopReason": "stop", "usage": usage_obj}
+        });
+        <JobHandler as RunHandler>::on_event(&handler, byok);
+        let folded = usage_slot.lock().unwrap().clone().expect("folded");
+        assert_eq!(folded.model, "chatgpt:gpt-5");
+        assert_eq!(folded.steps, 2, "admitted + BYOK folds, unadmitted skipped");
+    }
+
+    // parity: learnharness/src/server/jobs.ts:389-394 (registry half) —
+    // spec/spikes/subscription-cycle.md §1.2 step 7 (S2c): restore
+    // marks the run automatic-deferred and un-hands only the automatic
+    // entries handed to it; other entries keep their hand.
+    #[tokio::test]
+    async fn restore_uncommitted_automatic_unhands_automatic_only() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        seed_chat(&app, "chat_restore");
+        register_live_agent(&app, "chat_restore", "run_r", true, None);
+        let auto = queue_steer(
+            &app,
+            "chat_restore",
+            json!({"id": "auto_1", "role": "custom", "customType": "subagent-result"}),
+            false,
+        );
+        let keep = queue_steer(
+            &app,
+            "chat_restore",
+            json!({"id": "learner_1", "role": "user", "content": "hi"}),
+            false,
+        );
+        auto.flags.lock().unwrap().handed_to = Some("run_r".to_string());
+        keep.flags.lock().unwrap().handed_to = Some("run_r".to_string());
+
+        restore_uncommitted_automatic(&app, "chat_restore", "run_r", &["auto_1".to_string()], &[])
+            .await;
+
+        assert_eq!(auto.flags.lock().unwrap().handed_to, None);
+        assert_eq!(
+            keep.flags.lock().unwrap().handed_to.as_deref(),
+            Some("run_r"),
+            "non-automatic hand is untouched"
+        );
+        assert!(app
+            .inner
+            .wake
+            .lock()
+            .unwrap()
+            .automatic_deferred
+            .contains("run_r"));
+    }
+
+    // parity: learnharness/src/server/jobs.ts:656-667 (un-hand half) —
+    // spec/spikes/subscription-cycle.md §3.3 (S2c): on a consent change
+    // that leaves automatic follow-ups disallowed, unconsumed handed
+    // entries for a live subscription run pull back to pending. The
+    // disabled registry is the production consent read (S1 flip OFF),
+    // so a chatgpt conversation is exactly the disallowed case.
+    #[tokio::test]
+    async fn subscription_change_unhands_unconsumed_automatic() {
+        let (app, _dir) = test_app(vec![], vec![]).await;
+        app.set_model_slot("strong", "chatgpt", "gpt-5", None).unwrap();
+        seed_chat(&app, "chat_consent");
+        register_live_agent(&app, "chat_consent", "run_c", true, None);
+        let entry = queue_steer(
+            &app,
+            "chat_consent",
+            json!({"id": "auto_c", "role": "custom", "customType": "subagent-result"}),
+            false,
+        );
+        entry.flags.lock().unwrap().handed_to = Some("run_c".to_string());
+
+        on_subscription_change(&app).await;
+
+        assert_eq!(
+            entry.flags.lock().unwrap().handed_to,
+            None,
+            "unconsumed handed automatic work pulls back on consent-off"
+        );
     }
 
     // parity: jobs.ts settleSteers (414-438) — a marker handed to the

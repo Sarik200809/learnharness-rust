@@ -1435,7 +1435,12 @@ impl RunHandler for AgentRunHandler {
                 }
             }
             "message_end" => {
-                let message = event.get("message").cloned().unwrap_or(Value::Null);
+                let mut message = event.get("message").cloned().unwrap_or(Value::Null);
+                // DD-2 (S2c): read admission, then strip before this
+                // message is committed into the persisted session
+                // record. parity: plugin-agents.ts:221 — spec DD-2 §5
+                let dd2_admitted = crate::turn::message_usage_admitted(&message);
+                crate::turn::strip_usage_annotation_message(&mut message);
                 match message.get("role").and_then(Value::as_str) {
                     Some("assistant") => {
                         // New batch: stale input-call captures clear
@@ -1490,6 +1495,7 @@ impl RunHandler for AgentRunHandler {
                         // and continues, agent/plugin-agents.ts:221-227).
                         let usage_admitted = message.get("stopReason").and_then(Value::as_str)
                             != Some("aborted")
+                            && dd2_admitted
                             && message.get("usage").is_some_and(Value::is_object);
                         if usage_admitted {
                             if let Some(usage) = message.get("usage") {

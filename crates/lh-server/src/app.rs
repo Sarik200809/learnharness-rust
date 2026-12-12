@@ -383,6 +383,21 @@ impl App {
         let auth = lh_store::AuthStore::new(&config.auth_file);
         let mut sidecar = config.sidecar.clone();
         sidecar.env.extend(auth.env_for_providers());
+        // S2c (spike DD-3): the sidecar subscription owner resolves its
+        // credential file beside `LH_AUTH_FILE`; sync the resolved path
+        // (only a path string — lease material never crosses) so the
+        // lease works against pre-existing credential files even when
+        // the host process env did not carry the variable (the child
+        // would otherwise inherit nothing). Absent ⇒ sidecar owner is
+        // present-but-unavailable, the TS web-owner shape.
+        // parity: sidecar/pi-host/src/chatgpt-owner.mjs:79-83 —
+        // spec/spikes/subscription-cycle.md §5 DD-3
+        if !sidecar.env.iter().any(|(k, _)| k == "LH_AUTH_FILE") {
+            sidecar.env.push((
+                "LH_AUTH_FILE".to_string(),
+                config.auth_file.to_string_lossy().into_owned(),
+            ));
+        }
         let pi = PiClient::spawn(sidecar)
             .await
             .map_err(|e| AppError::Pi(e.to_string()))?;
@@ -436,9 +451,7 @@ impl App {
             }),
         ));
         // ─── STT4a (STT4A) ─── Parakeet model service over this data dir.
-        let local_stt = Arc::new(crate::local_stt::LocalSttService::new(
-            &config.data_dir,
-        ));
+        let local_stt = Arc::new(crate::local_stt::LocalSttService::new(&config.data_dir));
         let app = App {
             inner: Arc::new(Inner {
                 config,
@@ -474,6 +487,30 @@ impl App {
                 plugin_host: Mutex::new(None),
             }),
         };
+        // Subscription-change wire (S3a): the sidecar forwards bridge
+        // `onChange` events as `subscription.change` notifications;
+        // TS invokes its jobs listener synchronously on each
+        // (jobs.ts:656-671). The listener captures a WEAK `Inner` (a
+        // strong capture would cycle App → PiClient → listener → App
+        // and leak the sidecar child), upgrades per notification, and
+        // spawns the async re-pump/un-hand law off the reader task.
+        {
+            let weak_inner = Arc::downgrade(&app.inner);
+            app.inner
+                .pi
+                .add_subscription_change_listener(Arc::new(move || {
+                    let Some(inner) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    let app = App { inner };
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            crate::jobs::on_subscription_change(&app).await;
+                        });
+                    }
+                }))
+                .await;
+        }
         // Plugin host wiring (P1b): production roots beside the
         // executable + this data dir; no native plugins registered in
         // this build (core plugins land in P3). Lazy `plugin_host()`

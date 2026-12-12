@@ -15,6 +15,23 @@
 //! 70ch useful maximum enters a [`ColumnSpec`] as the caller's measured
 //! `ch_px` via [`column_bounds`] (TS measures a 70ch box in the probe,
 //! question-layout.ts:271,340-343,414,439).
+//!
+//! The hook layer above the solver is modelled by
+//! [`solve_question_layout_opt`]/[`solve_measured_opt`]: TS's
+//! `useQuestionLayout` returns `null` (stacked at the default width,
+//! no adaptive widening) when its request is `null` — adaptation off,
+//! a non-native/unknown card, or an unmeasured block
+//! (`components/use-question-layout.ts:77-78,92-93,113-117`;
+//! `components/chat.tsx:2695-2703`) — or when no live card is present
+//! yet (`use-question-layout.ts:116-117`). The caller folds both into
+//! the explicit `enabled` flag; this module reads no settings. The
+//! hook's not-yet-settled deferral (`use-question-layout.ts:133-143`,
+//! which retains the previous layout rather than deciding) is a
+//! caller/probe-readiness gate, not a solver decision, so it is not
+//! modelled here. [`question_content_fingerprint`] is likewise only
+//! the pure join of TS's fingerprint: the DOM counts and font epoch
+//! it joins (`components/question-layout.ts:601-610`) are read by the
+//! future GPUI probe and passed in as numbers.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -601,6 +618,85 @@ pub fn solve_measured(m: &QuestionMeasure, available: f64, base: f64) -> Questio
             columns,
         },
         WIDTH_STEP,
+    )
+}
+
+/// A solved layout's total card inner width (px): the stacked width,
+/// or question + answer for columns — TS sets `width:
+/// solved.question + solved.answer` on the columns branch
+/// (`components/question-layout.ts:164`). This is the value the dock
+/// law consumes as `solved_layout_width` (`crate::dock_state::dock_width_px`,
+/// TS `adaptedW` at `components/chat.tsx:2690-2707`).
+pub fn layout_width(layout: &QuestionLayout) -> f64 {
+    match layout {
+        QuestionLayout::Stacked { width, .. } => *width,
+        QuestionLayout::Columns { width, .. } => *width,
+    }
+}
+
+/// The hook-level solve: `None` when adaptation is not active for this
+/// card (the caller passes `enabled = request.is_some() &&
+/// live_card_present`, folding TS's null-request and no-live-card
+/// conditions — see the module docs), else the pure solver's decision.
+/// Knockout inside the solver (columns cannot fit) is NOT `None`: it
+/// falls back to stacked, exactly as TS `solveQuestionLayout` does
+/// (`components/question-layout.ts:161-169`).
+/// TS: `useQuestionLayout`'s null return
+/// (`components/use-question-layout.ts:92-93,113-117`).
+pub fn solve_question_layout_opt<Q: Fn(f64) -> f64, A: Fn(f64) -> f64>(
+    enabled: bool,
+    input: &LayoutInput<Q, A>,
+    step: f64,
+) -> Option<QuestionLayout> {
+    if enabled {
+        Some(solve_question_layout(input, step))
+    } else {
+        None
+    }
+}
+
+/// The measured-numbers form of [`solve_question_layout_opt`]: `None`
+/// when not enabled (see its docs), else [`solve_measured`]. TS: the
+/// DECIDE branch of `useQuestionLayout`
+/// (`components/use-question-layout.ts:129-132`) over the null/active
+/// gate at `:92-93,113-117`.
+pub fn solve_measured_opt(
+    enabled: bool,
+    m: &QuestionMeasure,
+    available: f64,
+    base: f64,
+) -> Option<QuestionLayout> {
+    if enabled {
+        Some(solve_measured(m, available, base))
+    } else {
+        None
+    }
+}
+
+/// The numeric inputs of TS's content fingerprint, as counted by the
+/// (GPUI-side) probe: descendant element count of the question part,
+/// rich elements (`.katex, svg, img, code, table`) in the options
+/// excluding draft fields, option text length excluding typing
+/// fields, and the loaded-fonts epoch.
+/// TS: `questionContentFingerprint`
+/// (`components/question-layout.ts:601-610`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentFingerprintInput {
+    pub question_elements: usize,
+    pub rich_elements: usize,
+    pub option_text_len: usize,
+    pub font_epoch: u64,
+}
+
+/// The content fingerprint string: the four counts joined exactly as
+/// TS joins them. Only the join is pure; counting elements/text and
+/// the font epoch are DOM/font-set reads the caller supplies.
+/// TS: `questionContentFingerprint`
+/// (`components/question-layout.ts:601-610`).
+pub fn question_content_fingerprint(input: &ContentFingerprintInput) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        input.question_elements, input.rich_elements, input.option_text_len, input.font_epoch
     )
 }
 
@@ -1242,6 +1338,183 @@ mod tests {
                 width: 702.0,
                 binding: true
             }
+        );
+    }
+
+    // parity: components/use-question-layout.ts:77-78,92-93,113-117 —
+    // null when the request is null (adaptation off / not near screen)
+    // or no live card; a solver knockout is stacked, never null.
+    #[test]
+    fn gated_null_conditions() {
+        let columns_input = || LayoutInput {
+            available: 1400.0,
+            base: 702.0,
+            stacked_need: 0.0,
+            columns: Some(ColumnsInput {
+                triggered: true,
+                question: text_column(600.0 * 24.0 * 20.0, 368.0, 368.0, 600.0),
+                answer: flat_column(120.0),
+            }),
+        };
+        // Enabled: the columns decision passes through (600 + 368).
+        let on = solve_question_layout_opt(true, &columns_input(), WIDTH_STEP).unwrap();
+        assert_eq!(layout_width(&on), 968.0);
+        match &on {
+            QuestionLayout::Columns {
+                question,
+                answer,
+                width,
+                ..
+            } => assert_eq!((*question, *answer, *width), (600.0, 368.0, 968.0)),
+            other => panic!("expected columns, got {other:?}"),
+        }
+        // Disabled: null, whatever the solver would have decided.
+        assert_eq!(
+            solve_question_layout_opt(false, &columns_input(), WIDTH_STEP),
+            None
+        );
+        // Stacked-only input: enabled decides, disabled is null.
+        let stacked_input = LayoutInput {
+            available: 1400.0,
+            base: 702.0,
+            stacked_need: 900.0,
+            columns: None::<ColumnsInput<Box<dyn Fn(f64) -> f64>, Box<dyn Fn(f64) -> f64>>>,
+        };
+        assert_eq!(
+            solve_question_layout_opt(true, &stacked_input, WIDTH_STEP),
+            Some(QuestionLayout::Stacked {
+                width: 900.0,
+                binding: false
+            })
+        );
+        assert_eq!(
+            solve_question_layout_opt(false, &stacked_input, WIDTH_STEP),
+            None
+        );
+        // The measured form gates identically.
+        let question = text_column(600.0 * 24.0 * 20.0, 368.0, 368.0, 600.0);
+        let answer = flat_column(120.0);
+        let (qc, _) = curve_of(&question);
+        let (ac, _) = curve_of(&answer);
+        let measure = QuestionMeasure {
+            stacked_need: 0.0,
+            columns: Some(MeasuredColumns {
+                triggered: true,
+                question: qc,
+                answer: ac,
+            }),
+        };
+        assert_eq!(solve_measured_opt(false, &measure, 1400.0, 702.0), None);
+        let decided = solve_measured_opt(true, &measure, 1400.0, 702.0).unwrap();
+        assert_eq!(layout_width(&decided), 968.0);
+    }
+
+    // parity: components/question-layout.ts:100,107,116 — hand-derived
+    // boundary: floors exactly fitting (and the +0.5px slack) solve;
+    // past the slack is the knockout (None).
+    #[test]
+    fn exact_fit_boundary_and_knockout() {
+        let q = flat_column(120.0);
+        let a = flat_column(120.0);
+        // 368 + 368 exactly: fits side by side at the floors.
+        let exact = solve_columns(&q, &a, 736.0, WIDTH_STEP).unwrap();
+        assert_eq!((exact.question, exact.answer), (368.0, 368.0));
+        // The 0.5px slack: 736 > 735.5 + 0.5 is false, so still fits.
+        assert!(solve_columns(&q, &a, 735.5, WIDTH_STEP).is_some());
+        // Past the slack (and plainly short): knockout to None.
+        assert_eq!(solve_columns(&q, &a, 735.4, WIDTH_STEP), None);
+        assert_eq!(solve_columns(&q, &a, 700.0, WIDTH_STEP), None);
+    }
+
+    // parity: components/chat.tsx:2690-2707 + components/question-layout.ts:202-205
+    // — the solved width feeds adaptedW only when it (plus chrome)
+    // exceeds the 46rem container; at exactly the container it does not.
+    #[test]
+    fn solved_width_plugs_into_dock_width() {
+        let dock_w = |layout: Option<&QuestionLayout>| {
+            crate::dock_state::dock_width_px(
+                true,
+                true,
+                false,
+                layout.map(layout_width),
+                1200.0,
+                16.0,
+            )
+        };
+        // Columns solved 600 + 368 = 968 -> dock 968 + 34 chrome = 1002.
+        let columns = solve_question_layout(
+            &LayoutInput {
+                available: 1400.0,
+                base: 702.0,
+                stacked_need: 0.0,
+                columns: Some(ColumnsInput {
+                    triggered: true,
+                    question: text_column(600.0 * 24.0 * 20.0, 368.0, 368.0, 600.0),
+                    answer: flat_column(120.0),
+                }),
+            },
+            WIDTH_STEP,
+        );
+        assert_eq!(dock_w(Some(&columns)), 1002.0);
+        // Stacked at the default base: 702 + 34 == 736 container — the
+        // strict `>` in adaptedW means no widening at the boundary.
+        let stacked_base = solve_question_layout(
+            &LayoutInput {
+                available: 1400.0,
+                base: 702.0,
+                stacked_need: 0.0,
+                columns: None::<ColumnsInput<Box<dyn Fn(f64) -> f64>, Box<dyn Fn(f64) -> f64>>>,
+            },
+            WIDTH_STEP,
+        );
+        assert_eq!(dock_w(Some(&stacked_base)), 736.0);
+        // Stacked widened for unbreakable content out to its need: 900 + 34.
+        let stacked_wide = solve_question_layout(
+            &LayoutInput {
+                available: 1800.0,
+                base: 702.0,
+                stacked_need: 900.0,
+                columns: None::<ColumnsInput<Box<dyn Fn(f64) -> f64>, Box<dyn Fn(f64) -> f64>>>,
+            },
+            WIDTH_STEP,
+        );
+        assert_eq!(dock_w(Some(&stacked_wide)), 934.0);
+        // Gated off (null layout) and folded: the fixed 46rem container.
+        assert_eq!(dock_w(None), 736.0);
+        assert_eq!(
+            crate::dock_state::dock_width_px(
+                true,
+                false,
+                false,
+                Some(layout_width(&columns)),
+                1200.0,
+                16.0
+            ),
+            736.0
+        );
+    }
+
+    // parity: components/question-layout.ts:601-610 — hand-derived:
+    // only the join is pure; the counts/epoch are probe-supplied.
+    #[test]
+    fn content_fingerprint_join() {
+        assert_eq!(
+            question_content_fingerprint(&ContentFingerprintInput {
+                question_elements: 12,
+                rich_elements: 3,
+                option_text_len: 45,
+                font_epoch: 2,
+            }),
+            "12|3|45|2"
+        );
+        assert_eq!(
+            question_content_fingerprint(&ContentFingerprintInput {
+                question_elements: 0,
+                rich_elements: 0,
+                option_text_len: 0,
+                font_epoch: 0,
+            }),
+            "0|0|0|0"
         );
     }
 }

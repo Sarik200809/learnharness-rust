@@ -5,7 +5,7 @@
 //! `components/model-picker-pill.tsx`, `components/setup-cta.tsx`, and `components/chat.tsx` `DockOverlay`.
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::{Icon, h_flex, input::Textarea, tooltip::Tooltip, v_flex};
+use gpui_kit::component::{h_flex, input::Textarea, tooltip::Tooltip, v_flex, Icon};
 use gpui_kit::{prelude::FluentBuilder as _, *};
 
 use std::sync::Arc;
@@ -13,35 +13,85 @@ use std::sync::Arc;
 use gpui_kit::component::scroll::ScrollableElement as _;
 
 use lh_core::dock_state::{
-    dock_height_budget, dock_width_px, marginalia_visible, min_content_height,
-    plan_flank_width, reveal_pending, DockHeightMeasurements,
+    dock_height_budget, dock_width_px, marginalia_visible, min_content_height, plan_flank_width,
+    reveal_pending, DockHeightMeasurements,
 };
 
 use crate::app_view::{BackendStatus, LearnHarnessApp};
 use crate::format::{format_tokens, format_usd, pretty_model, question_card_label};
 use crate::plan_view::{plan_canvas_element, popup_paint, GpuiLabelMeasure};
 use crate::question_card::render_active_question_dock;
+use crate::question_layout_gpui::{
+    solve_active_question_layout, solved_dock_width_input, QGW_ADAPTIVE_DEFAULT_ON,
+};
 use crate::stage::bounds_snapshot;
 use crate::theme::{LhTheme, RADIUS_SM, RADIUS_XL, TEXT_SM, TEXT_XS};
 use crate::transcript::latest_unanswered_question;
+use lh_core::question_layout::QuestionLayout;
 
-/// ─── dockG11 ─── the dock container width, oracle no-solver branch.
+/// ─── dockG11 ─── the dock container width, oracle adaptedW law.
 // parity: learnharness/components/chat.tsx:2704-2708 — `adaptedW` is
 // set only when a solved `questionLayout` exists (width + chrome >
 // 46rem container); otherwise `dockW = min(DOCK_W, blockW)`, where
 // DOCK_W is the 46rem container (`questionCardGeometry`,
 // question-layout.ts:202-205; the DOCK class `max-w-[46rem] px-4`,
 // chat.tsx:143, whose `maxWidth` adaptedW overrides at chat.tsx:2937).
-// Rust has no question-layout solver yet (`question_card` renders
-// stacked only), so `questionLayout` is always absent here and the
-// faithful branch is `min(46rem, blockW)` — two-column (and
-// stacked-unbreakable) adaptive widening is a recorded gap, NOT
-// faked with `dockContainerMax` (which as a proxy made dockW =
-// blockW − 16 under Full width, collapsing the plan flank to −24px
-// and permanently hiding the marginalia). Rem is the GPUI default
-// 16 (oracle `rootRem` default, question-layout.ts:193-196).
-fn dock_g11_width(block_w: f64) -> f64 {
-    dock_width_px(false, true, false, None, block_w, 16.0)
+// ─── QGW ─── the solved input now comes from the lh-core solver over
+// the GPUI stand-in measure (`solve_active_question_layout`); when no
+// layout solves (gated off / unmeasured) `solved_layout_width` stays
+// `None` and the faithful branch is `min(46rem, blockW)` — honest
+// `None`, never `dockContainerMax` faked as a proxy (the defect that
+// collapsed the plan flank, fixed in the VIS wave-10 dock fix below).
+// Rem is the GPUI default 16 (oracle `rootRem` default,
+// question-layout.ts:193-196).
+fn dock_g11_width(
+    block_w: f64,
+    adaptive: bool,
+    expanded: bool,
+    reveal_pending: bool,
+    solved_layout_width: Option<f64>,
+) -> f64 {
+    dock_width_px(
+        adaptive,
+        expanded,
+        reveal_pending,
+        solved_layout_width,
+        block_w,
+        16.0,
+    )
+}
+
+/// ─── QGW ─── the active question's solved layout for this frame, or
+/// `None` (adaptation off / folded / reveal-pending / unmeasured block /
+/// no matching draft). Oracle: the hook's null-vs-decided split
+/// (`use-question-layout.ts:92-93,113-117,129-132`) feeding `adaptedW`
+/// (`chat.tsx:2704-2707`). The one solved value drives both the dock
+/// width (here) and the card's columns-vs-stacked render
+/// (`render_active_question_dock`), exactly as the oracle's single
+/// `questionLayout` state does.
+fn qgw_solved_for(
+    app: &LearnHarnessApp,
+    block_w: f64,
+    cx: &Context<LearnHarnessApp>,
+) -> Option<QuestionLayout> {
+    let lh = LhTheme::global(cx);
+    let view = app.session_view.as_ref()?;
+    let q = latest_unanswered_question(view)?;
+    let draft = app
+        .question_draft
+        .as_ref()
+        .filter(|d| d.tool_call_id == q.tool_call_id)?;
+    solve_active_question_layout(
+        &app.question_layout_cache,
+        cx,
+        lh,
+        &view.chat_id,
+        q,
+        QGW_ADAPTIVE_DEFAULT_ON,
+        !app.dock_folded,
+        reveal_pending(draft.requires_reveal, draft.revealed),
+        block_w,
+    )
 }
 
 /// Render the centered dock (`max-w 46rem` = 736px) used across Home, New Session, and Session views.
@@ -62,8 +112,8 @@ pub fn render_dock_shell_and_stats(
     let practice_pause = session_view.map(|v| v.practice_pause).unwrap_or(false);
     let phase = session_view.map(|v| v.phase).unwrap_or("probe");
 
-    let active_question = session_view
-        .and_then(|v| latest_unanswered_question(v).map(|q| (v.chat_id.clone(), q)));
+    let active_question =
+        session_view.and_then(|v| latest_unanswered_question(v).map(|q| (v.chat_id.clone(), q)));
     let has_pending_question = active_question.is_some();
 
     // ─── dockG11 ─── fold/width/budget inputs (pure law lh-core
@@ -86,10 +136,23 @@ pub fn render_dock_shell_and_stats(
     } else {
         f64::from(app.transcript_scroll.bounds().size.width)
     };
-    let dock_max_w = dock_g11_width(dock_block_w);
+    // ─── QGW ─── solved layout for the active question (same value the
+    // card renders columns from); `None` keeps the fixed 46rem branch.
+    let qgw_solved = qgw_solved_for(app, dock_block_w, cx);
+    let dock_max_w = dock_g11_width(
+        dock_block_w,
+        QGW_ADAPTIVE_DEFAULT_ON,
+        !app.dock_folded,
+        dock_reveal_pending,
+        solved_dock_width_input(qgw_solved.as_ref()),
+    );
     let dock_column_h = {
         let h = f64::from(app.transcript_scroll.bounds().size.height);
-        if h > 0.0 { h } else { dock_column_slot.h }
+        if h > 0.0 {
+            h
+        } else {
+            dock_column_slot.h
+        }
     };
     // Height budget (dock-height.ts:33-52). Estimates are the GPUI
     // structure's: outside = stats row + pb-5 (56px); question region
@@ -113,10 +176,7 @@ pub fn render_dock_shell_and_stats(
             content_height: (dock_block_slot.h - 56.0).max(0.0),
             question_height: Some(460.0),
             question_padding_height: 20.0,
-            question_min_content_height: Some(min_content_height(
-                0.0,
-                f64::from(lh.prose_size),
-            )),
+            question_min_content_height: Some(min_content_height(0.0, f64::from(lh.prose_size))),
             question_natural_height: None,
         }))
     } else {
@@ -131,9 +191,9 @@ pub fn render_dock_shell_and_stats(
     let dock_bar_chip = active_question
         .as_ref()
         .map(|(_, q)| question_card_label(&q.tool, q.question_type.as_deref()).to_string());
-    let dock_bar_preview = active_question.as_ref().map(|(_, q)| {
-        q.question.split_whitespace().collect::<Vec<_>>().join(" ")
-    });
+    let dock_bar_preview = active_question
+        .as_ref()
+        .map(|(_, q)| q.question.split_whitespace().collect::<Vec<_>>().join(" "));
     // ─── /dockG11 ───
 
     let backend_ready = matches!(app.backend_status, BackendStatus::Ready);
@@ -182,8 +242,8 @@ pub fn render_dock_shell_and_stats(
 
     v_flex()
         .w_full()
-        // ─── dockG11 ─── fixed 46rem container (no-solver branch;
-        // adaptive widening awaits a Rust question-layout solver).
+        // ─── dockG11 ─── container width from the adaptedW law
+        // (─── QGW ─── solved input when a layout solved; else 46rem).
         .max_w(px(dock_max_w as f32))
         .mx_auto()
         .px_4()
@@ -348,9 +408,15 @@ pub fn render_dock_shell_and_stats(
                         .as_ref()
                         .filter(|d| d.tool_call_id == q.tool_call_id)
                     {
-                        let dock_el =
-                            render_active_question_dock(&chat_id, q, draft, phase, cx)
-                                .into_any_element();
+                        let dock_el = render_active_question_dock(
+                            &chat_id,
+                            q,
+                            draft,
+                            phase,
+                            qgw_solved.as_ref(),
+                            cx,
+                        )
+                        .into_any_element();
                         if dock_scroll_whole {
                             // ─── dockG11 ─── whole-content scrolls
                             // (dock-height.ts:141,144): the viewport
@@ -545,12 +611,7 @@ pub fn render_dock_shell_and_stats(
                 })
                 // Left slot on Session: `{context} · {cost}`
                 .when_some(stats_left, |el, summary| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(muted)
-                            .child(summary),
-                    )
+                    el.child(div().flex_shrink_0().text_color(muted).child(summary))
                 })
                 // Middle slot: DictationBar (STT3c). Idle: quiet pill whose
                 // label is the error when one is showing; a keyless/setup
@@ -564,8 +625,7 @@ pub fn render_dock_shell_and_stats(
                     let error = app.dictation.error().map(str::to_string);
                     if phase == lh_core::dictation::RecorderPhase::Idle {
                         let deep_link = app.dictation.error_is_setup()
-                            || error.as_deref()
-                                == Some(crate::dictation::ERR_KEYLESS_DEEPGRAM);
+                            || error.as_deref() == Some(crate::dictation::ERR_KEYLESS_DEEPGRAM);
                         let label = error.clone().unwrap_or_else(|| "Dictate".into());
                         let tooltip = label.clone();
                         h_flex()
@@ -602,8 +662,7 @@ pub fn render_dock_shell_and_stats(
                             .child(label)
                             .into_any_element()
                     } else {
-                        let stopping =
-                            phase == lh_core::dictation::RecorderPhase::Stopping;
+                        let stopping = phase == lh_core::dictation::RecorderPhase::Stopping;
                         let stop_hover = lh.lh_error.opacity(0.2);
                         let levels: Vec<f32> = app.dictation.meter_levels().to_vec();
                         h_flex()
@@ -635,11 +694,14 @@ pub fn render_dock_shell_and_stats(
                                     .tooltip(|window, cx| {
                                         Tooltip::new("Stop dictation (Esc)").build(window, cx)
                                     })
-                                    .child(Icon::new(if stopping {
-                                        LucideIcon::LoaderCircle
-                                    } else {
-                                        LucideIcon::Mic
-                                    }).size(px(13.0)))
+                                    .child(
+                                        Icon::new(if stopping {
+                                            LucideIcon::LoaderCircle
+                                        } else {
+                                            LucideIcon::Mic
+                                        })
+                                        .size(px(13.0)),
+                                    )
                                     .child("Stop"),
                             )
                             .child(
@@ -728,7 +790,11 @@ pub fn render_session_dock_overlay(
     cx: &Context<LearnHarnessApp>,
 ) -> impl IntoElement {
     let lh = LhTheme::global(cx).clone();
-    let practice = app.session_view.as_ref().map(|v| v.practice).unwrap_or(false);
+    let practice = app
+        .session_view
+        .as_ref()
+        .map(|v| v.practice)
+        .unwrap_or(false);
 
     // ─── dockG11 ─── plan marginalia inputs: bare live diagram
     // (plan_view popup paint over plan_nodes/edges) in the dock
@@ -752,7 +818,25 @@ pub fn render_session_dock_overlay(
     } else {
         f64::from(app.transcript_scroll.bounds().size.width)
     };
-    let dock_w = dock_g11_width(dock_block_w);
+    // ─── QGW ─── same solved input as the shell (cache hit after the
+    // shell's solve in the same frame; the flank follows adaptedW).
+    let dock_overlay_reveal_pending = app
+        .session_view
+        .as_ref()
+        .and_then(latest_unanswered_question)
+        .and_then(|q| {
+            app.question_draft
+                .as_ref()
+                .filter(|d| d.tool_call_id == q.tool_call_id)
+        })
+        .is_some_and(|d| reveal_pending(d.requires_reveal, d.revealed));
+    let dock_w = dock_g11_width(
+        dock_block_w,
+        QGW_ADAPTIVE_DEFAULT_ON,
+        !app.dock_folded,
+        dock_overlay_reveal_pending,
+        solved_dock_width_input(qgw_solved_for(app, dock_block_w, cx).as_ref()),
+    );
     let dock_flank = plan_flank_width(dock_block_w, dock_w);
     let dock_marginalia_on = marginalia_visible(!app.dock_folded, dock_flank);
     let dock_marginalia_paint = if dock_has_question && dock_has_plan && dock_block_w > 0.0 {
@@ -780,8 +864,7 @@ pub fn render_session_dock_overlay(
             canvas(
                 move |bounds, window, _cx| {
                     let changed = {
-                        let mut guard =
-                            dock_measure_slot.lock().unwrap_or_else(|p| p.into_inner());
+                        let mut guard = dock_measure_slot.lock().unwrap_or_else(|p| p.into_inner());
                         guard.record(
                             f32::from(bounds.origin.x) as f64,
                             f32::from(bounds.origin.y) as f64,
@@ -823,11 +906,9 @@ pub fn render_session_dock_overlay(
                 .bg(lh.background)
                 .pb_5()
                 .child(render_dock_shell_and_stats(
-                    app,
-                    false, // is_home
+                    app, false, // is_home
                     true,  // is_session
-                    practice,
-                    cx,
+                    practice, cx,
                 ))
                 // ─── dockG11 ─── passive block measure + plan
                 // marginalia flank (left 50% + dockW/2 + 16,

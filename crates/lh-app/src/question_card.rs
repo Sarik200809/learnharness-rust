@@ -17,6 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::{prelude::FluentBuilder as _, *};
 use lh_core::dock_state::{question_needs_reveal, reveal_arrival, reveal_pending};
 use lh_core::question::QuestionAnswer;
+use lh_core::question_layout::QuestionLayout;
 use lh_server::QuestionView;
 
 use crate::app_view::LearnHarnessApp;
@@ -613,10 +614,16 @@ pub fn render_answered_question(
     let exp_md_id = ElementId::Name(format!("ans-exp-{chat_id}-{}", q.tool_call_id).into());
     let comm_md_id = ElementId::Name(format!("ans-comm-{chat_id}-{}", q.tool_call_id).into());
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
-    let mermaid =
-        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
-            .with_retry(LearnHarnessApp::mermaid_retry_callback(cx), LearnHarnessApp::mermaid_retry_attempts_snapshot(cx)) // polishD105
-            .with_source_toggle(LearnHarnessApp::mermaid_source_toggle_callback(cx), LearnHarnessApp::mermaid_expanded_sources_snapshot(cx)); // polishD105
+    let mermaid = mermaid_plugin_for_theme(&lh)
+        .with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
+        .with_retry(
+            LearnHarnessApp::mermaid_retry_callback(cx),
+            LearnHarnessApp::mermaid_retry_attempts_snapshot(cx),
+        ) // polishD105
+        .with_source_toggle(
+            LearnHarnessApp::mermaid_source_toggle_callback(cx),
+            LearnHarnessApp::mermaid_expanded_sources_snapshot(cx),
+        ); // polishD105
 
     let why_key = format!("{chat_id}/{}", q.tool_call_id);
     let why_open = app.open_why.contains(&why_key);
@@ -1142,9 +1149,7 @@ fn preview_prefix_scan(chars: &[char]) -> (String, bool) {
                 while j < chars.len() && chars[j].is_ascii_digit() {
                     j += 1;
                 }
-                if matches!(chars.get(j), Some('.') | Some(')'))
-                    && chars.get(j + 1) == Some(&' ')
-                {
+                if matches!(chars.get(j), Some('.') | Some(')')) && chars.get(j + 1) == Some(&' ') {
                     i = j + 1;
                     bol = false;
                     continue;
@@ -1356,14 +1361,15 @@ fn preview_prefix_scan(chars: &[char]) -> (String, bool) {
                         i = j + 1;
                     } else if j < chars.len()
                         && chars[j] == '>'
-                        && chars
-                            .get(i + 1)
-                            .is_some_and(|n| n.is_alphabetic() || *n == '/' || *n == '!' || *n == '?')
+                        && chars.get(i + 1).is_some_and(|n| {
+                            n.is_alphabetic() || *n == '/' || *n == '!' || *n == '?'
+                        })
                     {
                         i = j + 1;
-                    } else if chars.get(i + 1).is_some_and(|n| {
-                        n.is_alphabetic() || *n == '/' || *n == '!' || *n == '?'
-                    }) {
+                    } else if chars
+                        .get(i + 1)
+                        .is_some_and(|n| n.is_alphabetic() || *n == '/' || *n == '!' || *n == '?')
+                    {
                         // Tag with attributes: drop through '>' (:68-70).
                         let mut k = i + 1;
                         while k < chars.len() && chars[k] != '>' {
@@ -1385,10 +1391,8 @@ fn preview_prefix_scan(chars: &[char]) -> (String, bool) {
                 if n >= min_len && boundary_ok {
                     let need = if c == '*' { n.min(2) } else { min_len };
                     if let Some((cs, cn)) = find_closing_run(chars, i + n, c, need) {
-                        let after_ok = c != '_'
-                            || chars
-                                .get(cs + cn)
-                                .is_none_or(|nc| !nc.is_alphanumeric());
+                        let after_ok =
+                            c != '_' || chars.get(cs + cn).is_none_or(|nc| !nc.is_alphanumeric());
                         if after_ok {
                             let (inner, _) = preview_prefix_scan(&chars[i + n..cs]);
                             out.push_str(inner.trim_end());
@@ -1512,6 +1516,12 @@ pub fn render_active_question_dock(
     q: &QuestionView,
     draft: &QuestionDraft,
     phase: &str,
+    // ─── QGW ─── the composer's solved layout for this question
+    // (`None` = adaptation gated off → stacked). `Columns` renders the
+    // oracle two-column arrangement; `Stacked`/`None` render the stacked
+    // form byte-identically to before.
+    // parity: learnharness/components/question-dock.tsx:777,1095-1112 — spec 06 §adaptive layout
+    layout: Option<&QuestionLayout>,
     cx: &Context<LearnHarnessApp>,
 ) -> impl IntoElement {
     let lh = LhTheme::global(cx).clone();
@@ -1533,10 +1543,16 @@ pub fn render_active_question_dock(
     let q_md_id = ElementId::Name(format!("active-q-{chat_id}-{}", q.tool_call_id).into());
     let det_md_id = ElementId::Name(format!("active-q-det-{chat_id}-{}", q.tool_call_id).into());
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
-    let mermaid =
-        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
-            .with_retry(LearnHarnessApp::mermaid_retry_callback(cx), LearnHarnessApp::mermaid_retry_attempts_snapshot(cx)) // polishD105
-            .with_source_toggle(LearnHarnessApp::mermaid_source_toggle_callback(cx), LearnHarnessApp::mermaid_expanded_sources_snapshot(cx)); // polishD105
+    let mermaid = mermaid_plugin_for_theme(&lh)
+        .with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
+        .with_retry(
+            LearnHarnessApp::mermaid_retry_callback(cx),
+            LearnHarnessApp::mermaid_retry_attempts_snapshot(cx),
+        ) // polishD105
+        .with_source_toggle(
+            LearnHarnessApp::mermaid_source_toggle_callback(cx),
+            LearnHarnessApp::mermaid_expanded_sources_snapshot(cx),
+        ); // polishD105
 
     let hover_bg = lh.hover_surface;
     let fg = lh.text;
@@ -1761,203 +1777,275 @@ pub fn render_active_question_dock(
     // selection survives (question-dock.tsx:170-171,288); here the
     // answers live in the draft, so unmounting the form view loses
     // nothing (deviation candidate, fold morphs are separate).
-    let dock_body = v_flex()
+    //
+    // ─── QGW ─── two-column arrangement (oracle
+    // question-dock.tsx:1090-1113): question column left
+    // (`QUESTION_COLUMN_PAD` pl-4 pr-3 pt-3 pb-2, own scroller),
+    // answer column right at the solved answer width
+    // (`ANSWER_COLUMN_FRAME` flex-col justify-center wrapping
+    // `ANSWER_OPTIONS_PAD` pl-3 pr-4 pt-3 with options + confidence),
+    // thinking field full width below, no divider. The question track
+    // is flexible (oracle `minmax(0, 1fr)` → flex_1/min_w_0); the
+    // answer track is the solved px width. Column caps keep the
+    // render's existing 460px stand-in for the measured --dock-max-h
+    // (composer budget seam, dockG11). Stacked (or no solved layout)
+    // keeps today's single scroll area exactly.
+    // parity: learnharness/components/question-dock.tsx:1095-1112 — spec 06 §adaptive layout
+    let columns_answer_w = match layout {
+        Some(QuestionLayout::Columns { answer, .. }) => Some(*answer),
+        _ => None,
+    };
+
+    // Kind label
+    let kind_label_el = div()
+        .mb_1()
+        .font_family(lh.mono_font.clone())
+        .text_size(px(TEXT_XS))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(muted)
+        .child(kind_label);
+
+    // Question prompt
+    let question_el = div()
+        .mb_2p5()
+        .font_family(lh.prose_font.clone())
+        .text_size(px(lh.prose_size))
+        .font_weight(FontWeight::MEDIUM)
+        .line_height(relative(1.45))
+        .text_color(fg)
+        .child(
+            TextView::markdown(q_md_id, q.question.clone())
+                .selectable(true)
+                .w_full()
+                .plugin(math_inline.clone())
+                .plugin(math_block.clone())
+                .plugin(mermaid.clone()),
+        );
+
+    // Details / instructions line
+    let details_el = q
+        .details
+        .as_ref()
+        .filter(|d| !d.trim().is_empty())
+        .map(|details| {
+            div()
+                .mb_3()
+                .font_family(lh.prose_font.clone())
+                .text_size(px(TEXT_BASE))
+                .line_height(relative(1.45))
+                .text_color(muted)
+                .child(
+                    TextView::markdown(det_md_id, details.clone())
+                        .selectable(true)
+                        .w_full()
+                        .plugin(math_inline.clone())
+                        .plugin(math_block.clone())
+                        .plugin(mermaid.clone()),
+                )
+        });
+
+    // Confidence slider row (quiz only); bottom pad follows the
+    // arrangement (`CONFIDENCE_ROW_PAD` pb-3.5 in columns,
+    // question-layout.ts:182; the stacked row keeps pb-2).
+    let confidence_el = {
+        let row = h_flex()
+            .w_full()
+            .items_center()
+            .gap_3()
+            .pt_1p5()
+            .when(draft.dont_know, |el| el.opacity(0.40))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(lh.mono_font.clone())
+                    .text_size(px(TEXT_XS))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(muted)
+                    .child("CONFIDENCE"),
+            )
+            .child(render_interactive_confidence_slider(draft, &lh, cx))
+            .child(
+                div()
+                    .w(px(36.0))
+                    .flex_shrink_0()
+                    .text_center()
+                    .font_family(lh.mono_font.clone())
+                    .text_size(px(TEXT_SM))
+                    .text_color(if draft.dont_know {
+                        muted.opacity(0.5)
+                    } else {
+                        fg
+                    })
+                    .child(conf_text),
+            );
+        if columns_answer_w.is_some() {
+            row.pb_3p5()
+        } else {
+            row.pb_2()
+        }
+    };
+
+    // Bottom composer-twin field ("YOUR THINKING" or "YOUR ANSWER") + Submit answer
+    let thinking_field = div()
         .w_full()
-        // Scrollable top question + options + confidence body
+        .border_t_1()
+        .border_color(lh.border.opacity(0.6))
+        .p_1p5()
         .child(
             v_flex()
                 .w_full()
-                .max_h(px(460.0))
-                .overflow_y_scrollbar()
-                .px_4()
-                .pt_3()
-                .pb_2()
-                // Kind label
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(lh.border.opacity(0.7))
+                .bg(lh.background.opacity(0.6))
                 .child(
                     div()
-                        .mb_1()
+                        .px_2p5()
+                        .pt_2()
                         .font_family(lh.mono_font.clone())
                         .text_size(px(TEXT_XS))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(muted)
-                        .child(kind_label),
+                        .child(if q.free_text {
+                            "YOUR ANSWER"
+                        } else {
+                            "YOUR THINKING"
+                        }),
                 )
-                // Question prompt
                 .child(
                     div()
-                        .mb_2p5()
+                        .w_full()
+                        .min_h(px(thinking_min_h))
+                        .px_1p5()
+                        .py_1()
                         .font_family(lh.prose_font.clone())
                         .text_size(px(lh.prose_size))
-                        .font_weight(FontWeight::MEDIUM)
-                        .line_height(relative(1.45))
-                        .text_color(fg)
-                        .child(
-                            TextView::markdown(q_md_id, q.question.clone())
-                                .selectable(true)
-                                .w_full()
-                                .plugin(math_inline.clone())
-                                .plugin(math_block.clone())
-                                .plugin(mermaid.clone()),
-                        ),
+                        .child(if q.free_text {
+                            Textarea::new(&draft.free_text_input)
+                                .appearance(false)
+                                .h(px(64.0))
+                                .into_any_element()
+                        } else {
+                            Textarea::new(&draft.thinking_input)
+                                .appearance(false)
+                                .h(px(thinking_min_h))
+                                .into_any_element()
+                        }),
                 )
-                // Details / instructions line
-                .when_some(
-                    q.details.as_ref().filter(|d| !d.trim().is_empty()),
-                    |el, details| {
-                        el.child(
-                            div()
-                                .mb_3()
-                                .font_family(lh.prose_font.clone())
-                                .text_size(px(TEXT_BASE))
-                                .line_height(relative(1.45))
-                                .text_color(muted)
-                                .child(
-                                    TextView::markdown(det_md_id, details.clone())
-                                        .selectable(true)
-                                        .w_full()
-                                        .plugin(math_inline.clone())
-                                        .plugin(math_block.clone())
-                                        .plugin(mermaid.clone()),
-                                ),
-                        )
-                    },
-                )
-                // Options + trailing row
-                .when(!q.free_text && !q.options.is_empty(), |el| {
-                    el.child(options_col)
-                })
-                // Confidence slider row (quiz only)
-                .when(is_quiz, |el| {
-                    el.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_3()
-                            .pt_1p5()
-                            .pb_2()
-                            .when(draft.dont_know, |el| el.opacity(0.40))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(lh.mono_font.clone())
-                                    .text_size(px(TEXT_XS))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(muted)
-                                    .child("CONFIDENCE"),
-                            )
-                            .child(render_interactive_confidence_slider(draft, &lh, cx))
-                            .child(
-                                div()
-                                    .w(px(36.0))
-                                    .flex_shrink_0()
-                                    .text_center()
-                                    .font_family(lh.mono_font.clone())
-                                    .text_size(px(TEXT_SM))
-                                    .text_color(if draft.dont_know {
-                                        muted.opacity(0.5)
-                                    } else {
-                                        fg
-                                    })
-                                    .child(conf_text),
-                            ),
-                    )
-                }),
-        )
-        // Bottom composer-twin field ("YOUR THINKING" or "YOUR ANSWER") + Submit answer
-        .child(
-            div()
-                .w_full()
-                .border_t_1()
-                .border_color(lh.border.opacity(0.6))
-                .p_1p5()
                 .child(
-                    v_flex()
+                    h_flex()
                         .w_full()
-                        .rounded(px(10.0))
-                        .border_1()
-                        .border_color(lh.border.opacity(0.7))
-                        .bg(lh.background.opacity(0.6))
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .p_1()
                         .child(
                             div()
-                                .px_2p5()
-                                .pt_2()
+                                .pl_1p5()
                                 .font_family(lh.mono_font.clone())
                                 .text_size(px(TEXT_XS))
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(muted)
-                                .child(if q.free_text {
-                                    "YOUR ANSWER"
-                                } else {
-                                    "YOUR THINKING"
-                                }),
+                                .child("↵ submits · ⇧↵ newline"),
                         )
                         .child(
                             div()
-                                .w_full()
-                                .min_h(px(thinking_min_h))
-                                .px_1p5()
-                                .py_1()
-                                .font_family(lh.prose_font.clone())
-                                .text_size(px(lh.prose_size))
-                                .child(if q.free_text {
-                                    Textarea::new(&draft.free_text_input)
-                                        .appearance(false)
-                                        .h(px(64.0))
-                                        .into_any_element()
-                                } else {
-                                    Textarea::new(&draft.thinking_input)
-                                        .appearance(false)
-                                        .h(px(thinking_min_h))
-                                        .into_any_element()
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
+                                .id("q-submit-btn")
+                                .flex()
+                                .h(px(36.0))
                                 .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .p_1()
-                                .child(
-                                    div()
-                                        .pl_1p5()
-                                        .font_family(lh.mono_font.clone())
-                                        .text_size(px(TEXT_XS))
-                                        .text_color(muted)
-                                        .child("↵ submits · ⇧↵ newline"),
-                                )
-                                .child(
-                                    div()
-                                        .id("q-submit-btn")
-                                        .flex()
-                                        .h(px(36.0))
-                                        .items_center()
-                                        .justify_center()
-                                        .px_3p5()
-                                        .rounded(px(6.0))
-                                        .bg(lh.text)
-                                        .text_color(lh.background)
-                                        .font_family(lh.mono_font.clone())
-                                        .text_size(px(TEXT_SM))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .when(!can_submit, |el| el.opacity(0.45))
-                                        .when(can_submit, |el| {
-                                            el.cursor_pointer().hover(|s| s.opacity(0.9))
-                                        })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if can_submit {
-                                                this.submit_active_question(window, cx);
-                                            }
-                                        }))
-                                        .child(if draft.submitting {
-                                            "Submitting…"
-                                        } else {
-                                            "Submit answer"
-                                        }),
-                                ),
+                                .justify_center()
+                                .px_3p5()
+                                .rounded(px(6.0))
+                                .bg(lh.text)
+                                .text_color(lh.background)
+                                .font_family(lh.mono_font.clone())
+                                .text_size(px(TEXT_SM))
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(!can_submit, |el| el.opacity(0.45))
+                                .when(can_submit, |el| {
+                                    el.cursor_pointer().hover(|s| s.opacity(0.9))
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if can_submit {
+                                        this.submit_active_question(window, cx);
+                                    }
+                                }))
+                                .child(if draft.submitting {
+                                    "Submitting…"
+                                } else {
+                                    "Submit answer"
+                                }),
                         ),
                 ),
         );
+
+    let dock_body = if let Some(answer_w) = columns_answer_w {
+        v_flex()
+            .w_full()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .max_h(px(460.0))
+                            .overflow_y_scrollbar()
+                            .pl_4()
+                            .pr_3()
+                            .pt_3()
+                            .pb_2()
+                            .child(kind_label_el)
+                            .child(question_el)
+                            .when_some(details_el, |el, d| el.child(d)),
+                    )
+                    .child(
+                        v_flex()
+                            .w(px(answer_w as f32))
+                            .flex_shrink_0()
+                            .min_w_0()
+                            .max_h(px(460.0))
+                            .justify_center()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_h_0()
+                                    .max_h(px(460.0))
+                                    .overflow_y_scrollbar()
+                                    .pl_3()
+                                    .pr_4()
+                                    .pt_3()
+                                    .child(options_col)
+                                    .when(is_quiz, |el| el.child(confidence_el)),
+                            ),
+                    ),
+            )
+            .child(thinking_field)
+    } else {
+        v_flex()
+            .w_full()
+            // Scrollable top question + options + confidence body
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_h(px(460.0))
+                    .overflow_y_scrollbar()
+                    .px_4()
+                    .pt_3()
+                    .pb_2()
+                    .child(kind_label_el)
+                    .child(question_el)
+                    .when_some(details_el, |el, d| el.child(d))
+                    // Options + trailing row
+                    .when(!q.free_text && !q.options.is_empty(), |el| {
+                        el.child(options_col)
+                    })
+                    // Confidence slider row (quiz only)
+                    .when(is_quiz, |el| el.child(confidence_el)),
+            )
+            .child(thinking_field)
+    };
 
     // ─── C5R assembly ─── reading field above the dock while
     // `requiresReveal` (chat.tsx:2951 — mounted even after reveal;
@@ -2144,7 +2232,10 @@ mod tests {
             question_preview_text("What is **bold** and *ital* and ~~gone~~?"),
             "What is bold and ital and gone?"
         );
-        assert_eq!(question_preview_text("snake_case stays"), "snake_case stays");
+        assert_eq!(
+            question_preview_text("snake_case stays"),
+            "snake_case stays"
+        );
         assert_eq!(
             question_preview_text("see [the docs](https://x.test/p) now"),
             "see the docs now"
@@ -2191,6 +2282,9 @@ mod tests {
             question_preview_text("If \\(p_1 = 0.70\\) holds, pick"),
             "If \\(p_1 = 0.70\\) holds, pick"
         );
-        assert_eq!(question_preview_text("cost is $5 today"), "cost is $5 today");
+        assert_eq!(
+            question_preview_text("cost is $5 today"),
+            "cost is $5 today"
+        );
     }
 }

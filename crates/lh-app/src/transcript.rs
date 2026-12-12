@@ -20,12 +20,13 @@ use crate::mermaid_plugin::mermaid_plugin_for_theme;
 // ─── planDAG ─── plan DAG paint plan + popup stage wiring (stage.rs helpers).
 use crate::plan_view::{
     inline_paint, plan_canvas_element, popup_paint, popup_plan_inputs, GpuiLabelMeasure,
+    PLAN_POPUP_CARD_H, PLAN_POPUP_CARD_W, PLAN_POPUP_HEADER_H,
 };
 use crate::question_card::{render_answered_question, render_status_badge, render_thinking_block};
-use crate::stage::{
-    bounds_snapshot, scroll_delta_y_line, viewport_focus, StageViewport, STEP_FACTOR, STAGE_HINT,
-};
 use crate::sidebar::render_sidebar_reopen_button;
+use crate::stage::{
+    bounds_snapshot, scroll_delta_y_line, viewport_focus, StageViewport, STAGE_HINT, STEP_FACTOR,
+};
 use crate::theme::{
     LhTheme, RADIUS_LG, RADIUS_MD, RADIUS_SM, TEXT_BASE, TEXT_SM, TEXT_XL, TEXT_XS,
 };
@@ -323,9 +324,8 @@ pub fn render_plan_popup(
                     canvas(
                         move |bounds, window, cx| {
                             let changed = {
-                                let mut guard = slot
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let mut guard =
+                                    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                                 guard.record(
                                     f32::from(bounds.origin.x) as f64,
                                     f32::from(bounds.origin.y) as f64,
@@ -394,9 +394,7 @@ pub fn render_plan_popup(
                         );
                     })
                     .on_mouse_up(MouseButton::Left, move |_, _, cx| on_drag_end(cx))
-                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                        on_drag_end_out(cx)
-                    })
+                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| on_drag_end_out(cx))
                     .when_some(measure_el, |el, m| el.child(m))
                     // The diagram at view.x/y sized box × zoom (oracle
                     // transform :760; hidden until first fit :766).
@@ -477,9 +475,20 @@ pub fn render_plan_popup(
         .child(
             v_flex()
                 .id("plan-popup-card")
-                .w(px(640.0))
+                .w(px(PLAN_POPUP_CARD_W))
                 .max_w_full()
-                .max_h(px(560.0))
+                // ─── planDAG (VIS3 fix) ─── DEFINITE height, not just a
+                // cap: the flex_1 body/viewport below have only
+                // absolutely-positioned children, so inside an
+                // auto-height card they collapse to h=0 — the
+                // measuring canvas then reports zero height, the
+                // stage never fits, `settled` stays false and the
+                // opacity gate hides the DAG forever (proven by the
+                // VIS3 pointer-injection capture: header-only card).
+                // `max_h_full` still caps against the backdrop on
+                // short windows; flex then shrinks the viewport.
+                .h(px(PLAN_POPUP_CARD_H))
+                .max_h_full()
                 .rounded(px(RADIUS_LG))
                 .border_1()
                 .border_color(lh.border)
@@ -490,7 +499,7 @@ pub fn render_plan_popup(
                 .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                 .child(
                     h_flex()
-                        .h(px(52.0))
+                        .h(px(PLAN_POPUP_HEADER_H))
                         .px_4()
                         .items_center()
                         .justify_between()
@@ -696,8 +705,14 @@ pub fn render_transcript(
             let (math_inline, math_block) = math_plugins_for_theme(&lh);
             let mermaid = mermaid_plugin_for_theme(&lh)
                 .with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
-                .with_retry(LearnHarnessApp::mermaid_retry_callback(cx), LearnHarnessApp::mermaid_retry_attempts_snapshot(cx)) // polishD105
-                .with_source_toggle(LearnHarnessApp::mermaid_source_toggle_callback(cx), LearnHarnessApp::mermaid_expanded_sources_snapshot(cx)); // polishD105
+                .with_retry(
+                    LearnHarnessApp::mermaid_retry_callback(cx),
+                    LearnHarnessApp::mermaid_retry_attempts_snapshot(cx),
+                ) // polishD105
+                .with_source_toggle(
+                    LearnHarnessApp::mermaid_source_toggle_callback(cx),
+                    LearnHarnessApp::mermaid_expanded_sources_snapshot(cx),
+                ); // polishD105
             content = content.child(
                 div()
                     .w_full()
@@ -803,10 +818,16 @@ fn render_assistant_message(
     let fg = lh.text;
     let muted = lh.text_muted;
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
-    let mermaid =
-        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
-            .with_retry(LearnHarnessApp::mermaid_retry_callback(cx), LearnHarnessApp::mermaid_retry_attempts_snapshot(cx)) // polishD105
-            .with_source_toggle(LearnHarnessApp::mermaid_source_toggle_callback(cx), LearnHarnessApp::mermaid_expanded_sources_snapshot(cx)); // polishD105
+    let mermaid = mermaid_plugin_for_theme(&lh)
+        .with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
+        .with_retry(
+            LearnHarnessApp::mermaid_retry_callback(cx),
+            LearnHarnessApp::mermaid_retry_attempts_snapshot(cx),
+        ) // polishD105
+        .with_source_toggle(
+            LearnHarnessApp::mermaid_source_toggle_callback(cx),
+            LearnHarnessApp::mermaid_expanded_sources_snapshot(cx),
+        ); // polishD105
 
     v_flex()
         .w_full()
@@ -887,10 +908,16 @@ fn render_problem_card(
     let lh = LhTheme::global(cx);
     let md_id = ElementId::Name(format!("problem-{chat_id}-{idx}").into());
     let (math_inline, math_block) = math_plugins_for_theme(lh);
-    let mermaid =
-        mermaid_plugin_for_theme(lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
-            .with_retry(LearnHarnessApp::mermaid_retry_callback(cx), LearnHarnessApp::mermaid_retry_attempts_snapshot(cx)) // polishD105
-            .with_source_toggle(LearnHarnessApp::mermaid_source_toggle_callback(cx), LearnHarnessApp::mermaid_expanded_sources_snapshot(cx)); // polishD105
+    let mermaid = mermaid_plugin_for_theme(lh)
+        .with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
+        .with_retry(
+            LearnHarnessApp::mermaid_retry_callback(cx),
+            LearnHarnessApp::mermaid_retry_attempts_snapshot(cx),
+        ) // polishD105
+        .with_source_toggle(
+            LearnHarnessApp::mermaid_source_toggle_callback(cx),
+            LearnHarnessApp::mermaid_expanded_sources_snapshot(cx),
+        ); // polishD105
     v_flex()
         .w_full()
         .my_1()
@@ -957,10 +984,16 @@ fn render_conclude_card(
     let verdict_id = ElementId::Name(format!("conc-verd-{chat_id}-{idx}").into());
     let sol_id = ElementId::Name(format!("conc-sol-{chat_id}-{idx}").into());
     let (math_inline, math_block) = math_plugins_for_theme(&lh);
-    let mermaid =
-        mermaid_plugin_for_theme(&lh).with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
-            .with_retry(LearnHarnessApp::mermaid_retry_callback(cx), LearnHarnessApp::mermaid_retry_attempts_snapshot(cx)) // polishD105
-            .with_source_toggle(LearnHarnessApp::mermaid_source_toggle_callback(cx), LearnHarnessApp::mermaid_expanded_sources_snapshot(cx)); // polishD105
+    let mermaid = mermaid_plugin_for_theme(&lh)
+        .with_stage_open(LearnHarnessApp::stage_open_callback(cx)) // PZWIRE
+        .with_retry(
+            LearnHarnessApp::mermaid_retry_callback(cx),
+            LearnHarnessApp::mermaid_retry_attempts_snapshot(cx),
+        ) // polishD105
+        .with_source_toggle(
+            LearnHarnessApp::mermaid_source_toggle_callback(cx),
+            LearnHarnessApp::mermaid_expanded_sources_snapshot(cx),
+        ); // polishD105
 
     v_flex()
         .w_full()

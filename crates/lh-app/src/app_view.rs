@@ -13,8 +13,8 @@ use crate::mermaid_plugin::{
     MermaidRetrySlot, MermaidSourceToggleCallback,
 };
 use crate::stage::{
-    bounds_snapshot, new_bounds_slot, stage_element, StageBoundsSlot, StageCallbacks,
-    StageContent, StageKind, StageOpen, StageOpenCallback, StageOpenRequest,
+    bounds_snapshot, new_bounds_slot, stage_element, StageBoundsSlot, StageCallbacks, StageContent,
+    StageKind, StageOpen, StageOpenCallback, StageOpenRequest,
 };
 
 // ─── planDAG ─── popup plan stage state + measure helpers.
@@ -174,6 +174,13 @@ pub struct LearnHarnessApp {
     pub dock_column_bounds: StageBoundsSlot,
     pub dock_block_bounds: StageBoundsSlot,
     // ─── /dockG11 ───
+    // ─── QGW ─── adaptive question-layout measure cache (oracle
+    // `measured` map, use-question-layout.ts:54-61): per-question
+    // content measures reused only for the same content fingerprint;
+    // the layout decision itself is recomputed arithmetically per frame
+    // from the cached numbers. Interior mutex (stage-slot idiom) so the
+    // render-time solve in composer can store on a miss.
+    pub question_layout_cache: Arc<Mutex<crate::question_layout_gpui::QgwCache>>,
     /// Per-message agent thinking toggles (XORed with `LhTheme::expand_agent_thinking`).
     pub toggled_agent_thinking: HashSet<String>,
     /// Per-block user thinking toggles (XORed with `LhTheme::expand_user_thinking`).
@@ -315,8 +322,8 @@ impl LearnHarnessApp {
             models_loading: false,
             settings_view: None,
             plan_popup_open: false,
-            plan_stage: None, // ─── planDAG ───
-            stage_open: None, // ─── pan/zoom stage (PZWIRE) ───
+            plan_stage: None,                      // ─── planDAG ───
+            stage_open: None,                      // ─── pan/zoom stage (PZWIRE) ───
             mermaid_retry_state: new_retry_slot(), // ─── polishD105 ───
             // ─── graph UI (GUI2) ───
             graph_scene: None,
@@ -347,6 +354,9 @@ impl LearnHarnessApp {
             dock_column_bounds: new_bounds_slot(),
             dock_block_bounds: new_bounds_slot(),
             // ─── /dockG11 ───
+            question_layout_cache: Arc::new(Mutex::new(
+                crate::question_layout_gpui::QgwCache::new(),
+            )), // ─── QGW ───
             toggled_agent_thinking: HashSet::new(),
             toggled_user_thinking: HashSet::new(),
             open_why: HashSet::new(),
@@ -1722,8 +1732,7 @@ impl LearnHarnessApp {
             self.dock_prev_content_max = max_off;
         }
         let pending = self.session_view.as_ref().and_then(|view| {
-            latest_unanswered_question(view)
-                .map(|q| format!("{}:{}", view.chat_id, q.tool_call_id))
+            latest_unanswered_question(view).map(|q| format!("{}:{}", view.chat_id, q.tool_call_id))
         });
         let owns_dock = pending.is_some();
         // Reserve offer from the measured solid block (chat.tsx:2718).
@@ -1747,10 +1756,10 @@ impl LearnHarnessApp {
         // this render — no stale-open frame. A teach check stays
         // behind its reveal (draft.revealed carries C5 arrival).
         if self.dock_prev_question_key.as_deref() != Some(key.as_str()) {
-            let was_question = self
-                .dock_prev_question_key
-                .as_ref()
-                .is_some_and(|prev| prev.rsplit(':').next() != key.rsplit(':').next() && prev.starts_with(key.split(':').next().unwrap_or("")));
+            let was_question = self.dock_prev_question_key.as_ref().is_some_and(|prev| {
+                prev.rsplit(':').next() != key.rsplit(':').next()
+                    && prev.starts_with(key.split(':').next().unwrap_or(""))
+            });
             let requires_reveal = self
                 .question_draft
                 .as_ref()
@@ -1767,8 +1776,8 @@ impl LearnHarnessApp {
             Some(d) => (d.requires_reveal, d.revealed),
             None => (false, true),
         };
-        let muted = mute_active(now, self.dock_geometry_at_ms)
-            || mute_active(now, self.dock_growth_at_ms);
+        let muted =
+            mute_active(now, self.dock_geometry_at_ms) || mute_active(now, self.dock_growth_at_ms);
         let prev_folded = self.dock_folded;
         self.dock_folded = fold_after_scroll(&FoldInput {
             expanded: !prev_folded,
@@ -2130,14 +2139,28 @@ mod graph_ui_tests {
         // (is_escape, dictation, stage, settings, home, selection)
         // The one closing case: Esc on Home with a card open and no
         // stronger Esc owner.
-        assert!(graph_detail_esc_closes(true, false, false, false, true, true));
+        assert!(graph_detail_esc_closes(
+            true, false, false, false, true, true
+        ));
         // Every stronger claim / absence vetoes it.
-        assert!(!graph_detail_esc_closes(false, false, false, false, true, true));
-        assert!(!graph_detail_esc_closes(true, true, false, false, true, true));
-        assert!(!graph_detail_esc_closes(true, false, true, false, true, true));
-        assert!(!graph_detail_esc_closes(true, false, false, true, true, true));
-        assert!(!graph_detail_esc_closes(true, false, false, false, false, true));
-        assert!(!graph_detail_esc_closes(true, false, false, false, true, false));
+        assert!(!graph_detail_esc_closes(
+            false, false, false, false, true, true
+        ));
+        assert!(!graph_detail_esc_closes(
+            true, true, false, false, true, true
+        ));
+        assert!(!graph_detail_esc_closes(
+            true, false, true, false, true, true
+        ));
+        assert!(!graph_detail_esc_closes(
+            true, false, false, true, true, true
+        ));
+        assert!(!graph_detail_esc_closes(
+            true, false, false, false, false, true
+        ));
+        assert!(!graph_detail_esc_closes(
+            true, false, false, false, true, false
+        ));
     }
 
     // ─── graph detail (GUI3) ───

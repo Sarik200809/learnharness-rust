@@ -11,7 +11,13 @@
 // missing/unrecognized id never grants foreground",
 // teacher-agent.ts:418) and is listed here, not hidden:
 //
-// DEFERRED plugin-authority branches (S2c decision point, see report):
+// DEFERRED plugin-authority branches (S2b decision, 09 Dec 2026:
+// injectable seams preserved — spike §4 S2 leaves this subset to the
+// S2c consumer batch and §5 assigns no JS completion here, so the
+// smaller route wins: subscription-cycle.mjs already exposes
+// `classify` / `needsContinuation` seams for lh-core substitution,
+// and no TypeBox dependency is invented in the sidecar. Completing
+// the JS snapshot/schema port is an S2c decision point, not S2b.):
 // TS resolves plugin-question answers/cancellations against saved
 // `lhQuestions` snapshots with full JSON-Schema validation
 // (core/plugin-questions.ts, typebox `checkPluginSchema`). That

@@ -125,6 +125,12 @@ impl SidecarConfig {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, PiError>>>>>;
 type Runs = Arc<Mutex<HashMap<String, Arc<dyn RunHandler>>>>;
+/// Sidecar → host `subscription.change` listeners (S3a): synchronous
+/// callbacks fired on the reader task when a bridge change notification
+/// arrives. TS's listener is synchronous in-process
+/// (subscription-connections.ts:20-23), so listeners must stay quick
+/// and hand async work to `tokio::spawn` themselves.
+type SubscriptionChangeListeners = Arc<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>>;
 
 /// A running sidecar. Cheap to clone.
 #[derive(Clone)]
@@ -137,6 +143,7 @@ struct Inner {
     next_id: AtomicU64,
     pending: Pending,
     runs: Runs,
+    subscription_change_listeners: SubscriptionChangeListeners,
     _child: Mutex<Child>,
 }
 
@@ -160,12 +167,14 @@ impl PiClient {
             next_id: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             runs: Arc::new(Mutex::new(HashMap::new())),
+            subscription_change_listeners: Arc::new(Mutex::new(Vec::new())),
             _child: Mutex::new(child),
         });
 
         let reader_inner = Arc::downgrade(&inner);
         let pending = inner.pending.clone();
         let runs = inner.runs.clone();
+        let subscription_change_listeners = inner.subscription_change_listeners.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -212,6 +221,14 @@ impl PiClient {
                                 if let Some(h) = runs.lock().await.get(&p.run_id).cloned() {
                                     h.on_event(p.event);
                                 }
+                            }
+                        } else if method == method::SUBSCRIPTION_CHANGE {
+                            // S3a (TS onSubscriptionChange, jobs.ts:656):
+                            // fire synchronously in arrival order, no
+                            // debounce — the listener re-reads live state.
+                            let listeners = subscription_change_listeners.lock().await.clone();
+                            for listener in listeners {
+                                listener();
                             }
                         }
                     }
@@ -296,6 +313,39 @@ impl PiClient {
             )
             .await?;
         Ok(v.get("ok").and_then(Value::as_bool).unwrap_or(false))
+    }
+
+    /// Drop every unconsumed steering message queued for one live run
+    /// (TS `agent.clearSteeringQueue()`, jobs.ts:395,663). Returns
+    /// `false` when the sidecar has no live run with that id. This is
+    /// a host → sidecar request like `steer`/`abort`, not a
+    /// [`RunHandler`] callback: the caller awaits it before re-steering
+    /// learner input so the wire order is clear-then-steer.
+    pub async fn clear_steering_queue(&self, run_id: &str) -> Result<bool, PiError> {
+        let result: ClearSteeringQueueResult = self
+            .call(
+                method::AGENT_CLEAR_STEERING_QUEUE,
+                &ClearSteeringQueueParams {
+                    run_id: run_id.to_string(),
+                },
+            )
+            .await?;
+        Ok(result.ok)
+    }
+
+    /// Register a synchronous listener for sidecar
+    /// `subscription.change` notifications (S3a; TS `onSubscriptionChange`,
+    /// subscription-connections.ts:20-23, jobs.ts:656-671). Listeners
+    /// fire on the reader task in arrival order with no debounce; keep
+    /// them quick and spawn async work instead of blocking. Multiple
+    /// listeners may be registered; notifications with none registered
+    /// are dropped.
+    pub async fn add_subscription_change_listener(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.inner
+            .subscription_change_listeners
+            .lock()
+            .await
+            .push(listener);
     }
 
     pub async fn set_env(&self, vars: &[(String, Option<String>)]) -> Result<(), PiError> {

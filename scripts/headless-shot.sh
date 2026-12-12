@@ -35,6 +35,28 @@
 #               first and aborts the capture if it fails (default on;
 #               --no-smoke disables)
 #
+# Pointer/wheel injection (additive, VIS3): by default nothing is
+# injected and behavior is unchanged. With any --inject-* flag, after
+# the settle wait and before grim, a small zwlr_virtual_pointer client
+# (scripts/vp-inject.c, compiled on the fly into the scratch runtime;
+# needs cc, wayland-scanner, pkg-config wayland-client) delivers, in
+# flag order:
+#   --inject-move X,Y        absolute pointer move (output pixels)
+#   --inject-click X,Y       move + press/release (BTN_LEFT)
+#   --inject-pos X,Y         move, then following wheel acts here
+#   --inject-wheel-up N      N discrete wheel-up notches (axis_discrete)
+#   --inject-wheel-down N    N discrete wheel-down notches
+#   --inject-cmds FILE       raw vp-inject command lines (see vp-inject.c)
+#   --inject-settle SECONDS  render settle after injecting (default 3)
+# Wheel events go to wherever the pointer currently is; with no prior
+# --inject-move/--inject-pos/--inject-click the output center is used.
+# Plain (non-discrete) axis events are ignored by GPUI, hence discrete.
+# NOTE: swaymsg `seat ... cursor` commands report success on a headless
+# seat with no devices but deliver nothing to clients (measured AE=0);
+# do not substitute them. Nested sway occasionally dies during/just
+# after injection on the Home graph surface — retry the capture.
+# Injection compile/run failure exits 4 (capture-stage failure).
+#
 # Exit codes: 0 capture ok; 2 sway socket/preflight failure; 3 smoke
 # failure; 4 app died early or grim failed.
 #
@@ -57,9 +79,32 @@ SETTINGS=0
 SETTINGS_TAB=""
 # wave-9 (additive): --home launches with no --open (Home/graph surface);
 # --settings/--settings-tab pass through to the app's launch flags.
+# VIS3 (additive): pointer/wheel injection before grim (see header).
+INJECT_REQUESTED=0
+INJECT_SETTLE=3
+INJECT_TEXT=""
+INJECT_HAVE_POS=0
 
 usage() {
-  sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,63p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# VIS3 injection cmdfile assembly (flag order preserved). "__CENTER__"
+# is substituted after parsing, when --out-res is final.
+inject_append_move() { # "X,Y"
+  INJECT_TEXT="${INJECT_TEXT}move ${1%,*} ${1#*,}
+sleep 300
+"
+  INJECT_HAVE_POS=1; INJECT_REQUESTED=1
+}
+inject_ensure_pos() {
+  if [ "$INJECT_HAVE_POS" != 1 ]; then
+    INJECT_TEXT="${INJECT_TEXT}__CENTER__
+sleep 300
+"
+    INJECT_HAVE_POS=1
+  fi
+  INJECT_REQUESTED=1
 }
 
 while [ $# -gt 0 ]; do
@@ -78,6 +123,29 @@ while [ $# -gt 0 ]; do
     --settings) SETTINGS=1; shift ;;
     --settings-tab) SETTINGS_TAB="$2"; shift 2 ;;
     --keep-runtime) KEEP_RUNTIME=1; shift ;;
+    --inject-move) inject_append_move "$2"; shift 2 ;;
+    --inject-pos) inject_append_move "$2"; shift 2 ;;
+    --inject-click)
+      INJECT_TEXT="${INJECT_TEXT}click ${2%,*} ${2#*,}
+sleep 300
+"
+      INJECT_HAVE_POS=1; INJECT_REQUESTED=1; shift 2 ;;
+    --inject-wheel-up)
+      inject_ensure_pos
+      INJECT_TEXT="${INJECT_TEXT}wheelupdiscrete $2
+sleep 300
+"; shift 2 ;;
+    --inject-wheel-down)
+      inject_ensure_pos
+      INJECT_TEXT="${INJECT_TEXT}wheeldowndiscrete $2
+sleep 300
+"; shift 2 ;;
+    --inject-cmds)
+      [ -f "$2" ] || { echo "inject cmds file not found: $2" >&2; exit 2; }
+      INJECT_TEXT="${INJECT_TEXT}$(cat "$2")
+"
+      INJECT_REQUESTED=1; shift 2 ;;
+    --inject-settle) INJECT_SETTLE="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown arg: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -171,6 +239,37 @@ if ! kill -0 "$APP_PID" 2>/dev/null; then
   echo "APP EXITED EARLY" >&2
   tail -25 "$RUNTIME/app.log" >&2
   exit 4
+fi
+
+# --- VIS3 pointer/wheel injection (only with --inject-* flags) ----------
+if [ "$INJECT_REQUESTED" = 1 ]; then
+  echo "== inject (settle ${INJECT_SETTLE}s after) =="
+  for tool in cc wayland-scanner pkg-config; do
+    command -v "$tool" >/dev/null 2>&1 || {
+      echo "inject: missing prerequisite: $tool (needed only for --inject-*)" >&2; exit 4; }
+  done
+  mkdir -p "$RUNTIME/vp"
+  wayland-scanner client-header "$SCRIPT_DIR/wlr-virtual-pointer-unstable-v1.xml" \
+      "$RUNTIME/vp/wlr-virtual-pointer-unstable-v1-client-protocol.h" || {
+      echo "inject: wayland-scanner client-header FAILED" >&2; exit 4; }
+  wayland-scanner private-code "$SCRIPT_DIR/wlr-virtual-pointer-unstable-v1.xml" \
+      "$RUNTIME/vp/wlr-virtual-pointer-unstable-v1-protocol.c" || {
+      echo "inject: wayland-scanner private-code FAILED" >&2; exit 4; }
+  # shellcheck disable=SC2046
+  cc -O2 -I"$RUNTIME/vp" -o "$RUNTIME/vp/vp-inject" "$SCRIPT_DIR/vp-inject.c" \
+      "$RUNTIME/vp/wlr-virtual-pointer-unstable-v1-protocol.c" \
+      $(pkg-config --cflags --libs wayland-client) || {
+      echo "inject: vp-inject compile FAILED (wayland-client dev files?)" >&2; exit 4; }
+  VP_W="${OUT_RES%x*}"; VP_H="${OUT_RES#*x}"
+  printf '%s' "$INJECT_TEXT" | \
+    sed "s/^__CENTER__\$/move $((VP_W / 2)) $((VP_H / 2))/" > "$RUNTIME/vp/cmds.txt"
+  echo "inject: cmds (out-res ${VP_W}x${VP_H}):"
+  sed 's/^/  /' "$RUNTIME/vp/cmds.txt"
+  "$RUNTIME/vp/vp-inject" "$RUNTIME/vp/cmds.txt" "$VP_W" "$VP_H" || {
+      echo "inject: vp-inject FAILED" >&2; exit 4; }
+  sleep "$INJECT_SETTLE"
+  kill -0 "$APP_PID" 2>/dev/null || {
+      echo "inject: APP DIED during injection" >&2; tail -25 "$RUNTIME/app.log" >&2; exit 4; }
 fi
 
 grim "$OUT_ABS" || {

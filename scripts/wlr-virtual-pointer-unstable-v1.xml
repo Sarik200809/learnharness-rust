@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="wlr_virtual_pointer_unstable_v1">
+  <!-- Hand-written v2 protocol for vp-inject.c, signatures cross-checked
+       against /usr/include/hyprland/protocols/wlr-virtual-pointer-unstable-v1.hpp
+       (CZwlrVirtualPointerV1 requests: motion, motionAbsolute, button, axis,
+        frame, axisSource, axisStop, axisDiscrete, destroy;
+        manager: createVirtualPointer, destroy, createVirtualPointerWithOutput).
+       Binding v1 is NOT safe against wlroots: the server parses opcode 5
+       as axis_source, so a v1 client's destroy (opcode 5) is a protocol
+       error. We bind manager v2 and use the full opcode table. -->
+  <interface name="zwlr_virtual_pointer_manager_v1" version="2">
+    <request name="create_virtual_pointer">
+      <description summary="create a virtual pointer">
+        Create a virtual pointer. If seat is not null, the virtual pointer
+        will be bound to that seat; otherwise it will be bound to the
+        compositor's default seat.
+      </description>
+      <arg name="seat" type="object" interface="wl_seat" allow-null="true"/>
+      <arg name="id" type="new_id" interface="zwlr_virtual_pointer_v1"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+    <request name="create_virtual_pointer_with_output" since="2">
+      <arg name="seat" type="object" interface="wl_seat" allow-null="true"/>
+      <arg name="output" type="object" interface="wl_output"/>
+      <arg name="id" type="new_id" interface="zwlr_virtual_pointer_v1"/>
+    </request>
+  </interface>
+
+  <interface name="zwlr_virtual_pointer_v1" version="2">
+    <request name="motion">
+      <arg name="time" type="uint"/>
+      <arg name="x" type="fixed"/>
+      <arg name="y" type="fixed"/>
+    </request>
+    <request name="motion_absolute">
+      <arg name="time" type="uint"/>
+      <arg name="x" type="uint"/>
+      <arg name="y" type="uint"/>
+      <arg name="x_extent" type="uint"/>
+      <arg name="y_extent" type="uint"/>
+    </request>
+    <request name="button">
+      <arg name="time" type="uint"/>
+      <arg name="button" type="uint"/>
+      <arg name="state" type="uint" enum="wl_pointer.button_state"/>
+    </request>
+    <request name="axis">
+      <arg name="time" type="uint"/>
+      <arg name="axis" type="uint" enum="wl_pointer.axis"/>
+      <arg name="value" type="fixed"/>
+    </request>
+    <request name="frame"/>
+    <request name="axis_source" since="2">
+      <arg name="axis_source" type="uint"/>
+    </request>
+    <request name="axis_stop" since="2">
+      <arg name="time" type="uint"/>
+      <arg name="axis" type="uint" enum="wl_pointer.axis"/>
+    </request>
+    <request name="axis_discrete" since="2">
+      <arg name="time" type="uint"/>
+      <arg name="axis" type="uint" enum="wl_pointer.axis"/>
+      <arg name="value" type="fixed"/>
+      <arg name="discrete" type="int"/>
+    </request>
+    <request name="destroy" type="destructor"/>
+    <enum name="error">
+      <entry name="invalid_axis" value="0"/>
+      <entry name="invalid_axis_source" value="1"/>
+    </enum>
+  </interface>
+</protocol>

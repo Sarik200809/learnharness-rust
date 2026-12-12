@@ -651,6 +651,94 @@ Next queue: S2b native leg, S2c consumers, question-layout two-column
 solver port (unblocks D97 measuring + adaptive widening), D97 paint-mode
 probe, scroll-handle exposure in question_card (wheel forwarding).
 
+**Wave 10 (10 Dec 2026):** waves 8+9 committed `d8deb2b`, stage-verified
+(clean lh-stage: lh-core 374, lh-app 149, lh-server 126+3+17, lh-http
+56+27, pi crates, sidecar 72), pushed fork `loop`/`main`. Disk pruned
+again after shared-target verify (12G free). Queue (3 agents, jobs=2):
+S2b native subscription leg (sidecar native bridge/stream/owner + main
+engine branch + native-cause completion decision), S2c Rust consumers
+(annotation-gated usage, durable commitStaged, restoreAutomatic wake,
+consent re-pump — lh-server only), QLAYOUT pure question-layout solver
+port in lh-core (solveColumns/stackedWidth/geometry; GPUI two-column
+wiring is the follow-up slice, unblocks D97 measuring + adaptive widening).
+Delegated defaults: S2b completes plugin-authority classification in JS
+only if the spike's injectable-seam alternative isn't cleaner (agent
+decides from spike §S2b, records choice); QLAYOUT is pure-only this slice.
+
+**Session-end (10 Dec 2026):** owner stopped the loop. Committed/pushed:
+fork `loop`+`main` at `d8deb2b` (waves 8+9: S2a, dictation settings row,
+reconcile+D89 doors, Batch C completion — plan DAG/dock G11/D105/D97-blocked,
+G10/G11 rows updated, D129–D137 recorded). Wave 10 (S2b/S2c/QLAYOUT)
+halted mid-flight by STOP; partials uncommitted in the local tree and NOT
+part of the push: S2b — `sidecar/pi-host/src/main.mjs` + `native-cause.mjs`
+modified, new `native-bridge.mjs`/`native-owner.mjs`/`native-stream.mjs`
+untracked; QLAYOUT — `crates/lh-core/src/question_layout.rs` modified;
+S2c — no files touched yet (read/plan phase only). This PORT-PLAN wave-10
+note + session-end note are also uncommitted (correct per stop protocol;
+they ride the resume commit). Tree may not compile mid-wave-10 by design —
+no verify build was run after the STOP. Installed app
+(`~/.local/share/lh-rust`, Dec 10 08:26 build) untouched by stopping, and
+predates waves 7–9 (contains ≤ `64e902e`-era code + wave-6-era rebuild per
+earlier session note — do not mistake it for current tree). Upstream PR #1
+frozen, untouched. Disk 12G free after newest-10 hash-dir prune.
+Resume: invoke `autopilot-loop` / say restart the loop; next session
+audits the wave-10 partials first (finish S2b/QLayout from partials,
+relaunch S2c), then stage-verifies before committing.
+
+**Resumed (11 Dec 2026):** audit — QLAYOUT accepted as landed (solver
+pre-existed in lh-core; wave-10 added gated `Option` hook layer +
+`layout_width` + fingerprint join; orchestrator re-ran lh-core
+question_layout 26 + dock_state 18 green). S2b partial compiles against
+the 72-test sidecar baseline (re-run green by orchestrator); native
+modules + main branch exist, tests missing. Wave 10 resumed: S2b-finish
+(tests + spike audit), S2c implement (lh-server consumers), QGW
+(question_card two-column consumption of the solver + dock adaptedW
+input — the GPUI slice QLAYOUT deferred). Disk 11G free.
+
+**Session-end (11 Dec 2026):** owner stopped the loop. Committed/pushed
+remains `d8deb2b` (fork `loop`+`main`, waves 8+9) — wave 10 is NOT
+committed. Completed-but-uncommitted in tree: S2b (native leg, sidecar
+110/110 incl. 38 new tests), S2c (Rust consumers, lh-server 340 green;
+G1 discharged + D70/D14 narrowed centrally in spec), VIS3 harness
+(`scripts/headless-shot.sh` injection flags + `vp-inject.c`/`wlr-...xml`;
+collapsed bar + graph zoom VIS PASS, plan popup defect found).
+Halted partials (STOP sent, one-line statuses received): QGW —
+`question_layout_gpui.rs` (new) + `question_card.rs`/`composer.rs`/
+`app_view.rs`/`main.rs`; lh-app test compile BLOCKED on `#[test]`
+recursion-limit/stack overflow at `question_layout_gpui.rs:680`
+(limit raised to 4096 in main.rs as workaround; resume = bisect/shrink
+the test module or card restructure rather than ship the big limit;
+final verification run interrupted). Popup-fix — `plan_view.rs` +
+`transcript.rs` popup region + `app_view.rs` planDAG; definite-height
+fix done and VIS-proven (560px card paints, wheel/step/X live), lh-app
+test run interrupted mid-compile. S3a — protocol/pi-client/sidecar/
+lh-server wires implemented (`subscription-change.mjs` +
+`subscription-wires` tests new), sidecar test run in flight at halt,
+Rust suites not yet run, registry flip NOT taken (audit pending).
+Spec/PORT-PLAN edits for wave 10 uncommitted (ride resume commit).
+Tree may not compile (QGW test-blocker) — no verify build after STOP.
+Installed app (`~/.local/share/lh-rust`, Dec 10 08:26) untouched and
+predates waves 7–10. Upstream PR #1 frozen. Disk 7.8G free (prune
+hash dirs at resume before heavy builds).
+Resume: invoke `autopilot-loop` / say restart the loop; next session
+audits partials first (finish QGW compile blocker + popup-fix tests,
+complete S3a suites + flip audit), then stage-verifies before committing.
+
+**Wave 10 completed (12 Dec 2026):** QGW blocker root-caused — gpui-kit
+`#[test]` macro glob-shadowed std's in the new test module (`use super::*`
+pulled `gpui_kit::*`), rustc stack-overflowed in macro expansion;
+`recursion_limit=4096` removed, explicit imports per in-repo precedent,
+lh-app 157 green (149 + 6 QGW + 2 popup). S3a: native-protocol hang fixed
+(harness `events[]` polluted by `subscription.change` `{}` frames; filter +
+kill-all `after()`), sidecar 113/113, lh-server 340 re-verified with S3a
+present. Flip audit verdict **keep OFF** (D140): no status-snapshot RPC,
+no App-held registry, key leg hardcoded false, catalog merge + owner
+control plane missing — S3 remainder is the next slice. Deviations
+D138–D140 added; G1 residual discharged (S3a substrate), D57/D137 updated.
+Next queue: S3 remainder (status RPC + App-held registry + key leg +
+catalog merge → flip), D97 paint-mode probe, scroll-handle exposure in
+question_card, VIS re-run of plan popup + two-column question card.
+
 **C2 route B + C4 step 1 done (10 Dec 2026):** lh-app math plugin wired
 (transcript 5 sites + question_card 6 sites + 2 option labels; hand-rolled
 inline/block `MarkdownPlugin`s over `lh-ui-math` + `ratex-render` PNG cache,

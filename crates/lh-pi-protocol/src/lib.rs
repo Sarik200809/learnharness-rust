@@ -59,6 +59,11 @@ pub mod method {
     pub const AGENT_RUN: &str = "agent.run";
     pub const AGENT_ABORT: &str = "agent.abort";
     pub const AGENT_STEER: &str = "agent.steer";
+    /// S3a substrate wire: drop every unconsumed steering message queued
+    /// for one live run (TS `agent.clearSteeringQueue()`,
+    /// learnharness/src/server/jobs.ts:395,663 — Pi's steering queue only;
+    /// follow-ups are untouched, exactly as TS). Host → sidecar request.
+    pub const AGENT_CLEAR_STEERING_QUEUE: &str = "agent.clearSteeringQueue";
     // sidecar → host
     pub const TOOL_EXECUTE: &str = "tool.execute";
     pub const HOOK_FINISH_TURN: &str = "hook.finishTurn";
@@ -73,6 +78,14 @@ pub mod method {
     pub const HOOK_COMMIT_STAGED: &str = "hook.commitStaged";
     pub const HOOK_RESTORE_AUTOMATIC: &str = "hook.restoreAutomatic";
     pub const AGENT_EVENT: &str = "agent.event";
+    /// S3a substrate wire: a subscription connection changed (sidecar
+    /// bridge `onChange` fired). TS `onSubscriptionChange`
+    /// (subscription-connections.ts:20-23; listener jobs.ts:656-671) is
+    /// a no-argument synchronous in-process callback with no debounce,
+    /// so this is a no-id notification with empty params, forwarded
+    /// synchronously by the sidecar. The host re-reads connection state
+    /// itself when it handles the notification.
+    pub const SUBSCRIPTION_CHANGE: &str = "subscription.change";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -275,6 +288,24 @@ pub struct AgentRunParams {
     /// pre-S1 payloads, and pre-S1 payloads (no field) read `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub background: bool,
+}
+
+/// `agent.clearSteeringQueue` params (S3a): the live run whose Pi
+/// steering queue is dropped. Unconsumed messages only — Pi's queue
+/// holds nothing already injected, so clearing it can never remove a
+/// delivered steer (TS jobs.ts:395,663 clear exactly this queue).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearSteeringQueueParams {
+    pub run_id: String,
+}
+
+/// `agent.clearSteeringQueue` result: `ok` is false when no live run
+/// with that id exists sidecar-side (mirrors `agent.steer`/`agent.abort`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearSteeringQueueResult {
+    pub ok: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +549,14 @@ pub struct RestoreAutomaticParams {
     pub automatic_ids: Vec<String>,
     pub retained_ids: Vec<String>,
 }
+
+/// `subscription.change` notification params (S3a): deliberately
+/// empty — TS listeners take no payload (`() => void`,
+/// subscription-connections.ts:20) and re-read bridge state
+/// synchronously. The host does the same against its consent reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionChangeParams {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -849,6 +888,35 @@ mod tests {
         let back: RestoreAutomaticParams = serde_json::from_value(v).unwrap();
         assert_eq!(back.automatic_ids, vec!["auto".to_string()]);
         assert_eq!(back.retained_ids, vec!["keep".to_string()]);
+    }
+
+    // parity: learnharness/src/server/jobs.ts:395,663 — `clearSteeringQueue`
+    // rides the wire as an additive camelCase host → sidecar method; the
+    // subscription-change notification mirrors TS's no-argument listener
+    // (subscription-connections.ts:20-23) with empty params.
+    #[test]
+    fn steering_clear_and_subscription_change_wire_shapes() {
+        use serde_json::json;
+        assert_eq!(
+            method::AGENT_CLEAR_STEERING_QUEUE,
+            "agent.clearSteeringQueue"
+        );
+        assert_eq!(method::SUBSCRIPTION_CHANGE, "subscription.change");
+
+        let clear = ClearSteeringQueueParams {
+            run_id: "r1".into(),
+        };
+        let v = serde_json::to_value(&clear).unwrap();
+        assert_eq!(v, json!({"runId": "r1"}));
+        let back: ClearSteeringQueueParams = serde_json::from_value(v).unwrap();
+        assert_eq!(back.run_id, "r1");
+        let result = ClearSteeringQueueResult { ok: true };
+        assert_eq!(serde_json::to_value(&result).unwrap(), json!({"ok": true}));
+
+        let change = SubscriptionChangeParams {};
+        assert_eq!(serde_json::to_value(&change).unwrap(), json!({}));
+        let back: SubscriptionChangeParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(back, change);
     }
 
     #[test]

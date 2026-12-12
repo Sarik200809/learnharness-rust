@@ -15,6 +15,7 @@ mod math_plugin;
 mod mermaid_plugin;
 mod plan_view;
 mod question_card;
+mod question_layout_gpui;
 mod runtime;
 mod settings;
 mod sidebar;
